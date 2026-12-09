@@ -1,0 +1,25 @@
+# Go build artifacts
+*.exe
+*.test
+*.out
+*.log
+
+# Test output
+coverage.txt
+coverage.out
+
+# Local workspace artifacts
+dist/
+build/
+tmp/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Environment files
+.env
+.env.*
+!.env.example
