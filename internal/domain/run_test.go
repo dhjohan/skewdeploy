@@ -1,0 +1,549 @@
+package domain
+
+import (
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+var allRunStatuses = []RunStatus{
+	RunStatusCreated,
+	RunStatusRunning,
+	RunStatusCancelling,
+	RunStatusCompleted,
+	RunStatusFailed,
+	RunStatusCancelled,
+	RunStatusError,
+}
+
+func TestValidateRunTransitionMatrix(t *testing.T) {
+	t.Parallel()
+
+	for _, from := range allRunStatuses {
+		for _, to := range allRunStatuses {
+			err := ValidateRunTransition(from, to)
+
+			allowed := false
+			for _, candidate := range runTransitions[from] {
+				if candidate == to {
+					allowed = true
+					break
+				}
+			}
+
+			if allowed {
+				if err != nil {
+					t.Fatalf("ValidateRunTransition(%s, %s) = %v, want nil", from, to, err)
+				}
+				continue
+			}
+
+			var runErr *RunError
+			if !errors.As(err, &runErr) {
+				t.Fatalf("ValidateRunTransition(%s, %s) error type = %T, want *RunError", from, to, err)
+			}
+			want := ErrorKindInvalidTransition
+			if from.IsTerminal() {
+				want = ErrorKindTerminalImmutable
+			}
+			if runErr.Kind != want {
+				t.Fatalf("ValidateRunTransition(%s, %s) kind = %q, want %q", from, to, runErr.Kind, want)
+			}
+		}
+	}
+}
+
+func TestValidateRunTransitionRejectsUnknownStatus(t *testing.T) {
+	t.Parallel()
+
+	var runErr *RunError
+	if err := ValidateRunTransition(RunStatus("PAUSED"), RunStatusRunning); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidTransition {
+		t.Fatalf("unknown source err = %v, want INVALID_TRANSITION", err)
+	}
+	if err := ValidateRunTransition(RunStatusRunning, RunStatus("DONE")); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidTransition {
+		t.Fatalf("unknown target err = %v, want INVALID_TRANSITION", err)
+	}
+}
+
+func TestTerminalStatusIsImmutable(t *testing.T) {
+	t.Parallel()
+
+	terminal := []RunStatus{RunStatusCompleted, RunStatusFailed, RunStatusCancelled, RunStatusError}
+	for _, from := range terminal {
+		if !from.IsTerminal() {
+			t.Fatalf("%s must be terminal", from)
+		}
+		for _, to := range allRunStatuses {
+			if from.AllowsTransition(to) {
+				t.Fatalf("%s must not allow transition to %s", from, to)
+			}
+			var runErr *RunError
+			if err := ValidateRunTransition(from, to); !errors.As(err, &runErr) || runErr.Kind != ErrorKindTerminalImmutable {
+				t.Fatalf("ValidateRunTransition(%s, %s) = %v, want TERMINAL_IMMUTABLE", from, to, err)
+			}
+		}
+	}
+
+	nonTerminal := []RunStatus{RunStatusCreated, RunStatusRunning, RunStatusCancelling}
+	for _, from := range nonTerminal {
+		if from.IsTerminal() {
+			t.Fatalf("%s must not be terminal", from)
+		}
+	}
+}
+
+func TestCreatedCannotSkipToCompleted(t *testing.T) {
+	t.Parallel()
+
+	// Falsification case: CREATED must not be closable as a success outcome.
+	var runErr *RunError
+	if err := ValidateRunTransition(RunStatusCreated, RunStatusCompleted); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidTransition {
+		t.Fatalf("CREATED -> COMPLETED = %v, want INVALID_TRANSITION", err)
+	}
+	if err := ValidateRunTransition(RunStatusCancelled, RunStatusCompleted); !errors.As(err, &runErr) || runErr.Kind != ErrorKindTerminalImmutable {
+		t.Fatalf("CANCELLED -> COMPLETED = %v, want TERMINAL_IMMUTABLE", err)
+	}
+}
+
+func TestRunOutcomeStatusMapping(t *testing.T) {
+	t.Parallel()
+
+	cases := map[RunOutcome]RunStatus{
+		RunOutcomeCompleted: RunStatusCompleted,
+		RunOutcomeFailed:    RunStatusFailed,
+		RunOutcomeCancelled: RunStatusCancelled,
+		RunOutcomeError:     RunStatusError,
+	}
+	for outcome, want := range cases {
+		if !outcome.IsValid() {
+			t.Fatalf("outcome %s must be valid", outcome)
+		}
+		if got := outcome.Status(); got != want {
+			t.Fatalf("outcome %s status = %s, want %s", outcome, got, want)
+		}
+		if !want.IsTerminal() {
+			t.Fatalf("outcome %s maps to non-terminal status %s", outcome, want)
+		}
+	}
+	if RunOutcome("SKIPPED").IsValid() {
+		t.Fatal("unknown outcome must not be valid")
+	}
+}
+
+func TestNormalizeRunID(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{
+		"0123456789abcdef",
+		"run-0123456789abcdef",
+		strings.Repeat("a", RunIDMaxLen),
+	}
+	for _, id := range valid {
+		got, err := NormalizeRunID(id)
+		if err != nil {
+			t.Fatalf("NormalizeRunID(%q) = %v, want nil", id, err)
+		}
+		if got != id {
+			t.Fatalf("NormalizeRunID(%q) = %q", id, got)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"short",
+		strings.Repeat("a", RunIDMaxLen+1),
+		"UPPERCASEID",
+		"-leadinghyphen",
+		"trailinghyphen-",
+		"../escape",
+		"with/slash",
+		`back\slash`,
+		"with space",
+		"with.dot",
+		"dot..dot",
+		"tab\tid",
+	}
+	for _, id := range invalid {
+		var runErr *RunError
+		if _, err := NormalizeRunID(id); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRunID {
+			t.Fatalf("NormalizeRunID(%q) = %v, want INVALID_RUN_ID", id, err)
+		}
+	}
+}
+
+func testLease(t *testing.T) Lease {
+	t.Helper()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	return Lease{
+		Holder:          "holder-0123456789abcdef",
+		AcquiredAt:      now,
+		LastHeartbeatAt: now,
+		ExpiresAt:       now.Add(time.Minute),
+		Generation:      1,
+	}
+}
+
+func TestValidateLease(t *testing.T) {
+	t.Parallel()
+
+	valid := testLease(t)
+	if err := ValidateLease(&valid); err != nil {
+		t.Fatalf("ValidateLease: %v", err)
+	}
+
+	var runErr *RunError
+	if err := ValidateLease(nil); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("nil lease = %v, want INVALID_LEASE", err)
+	}
+
+	badHolder := testLease(t)
+	badHolder.Holder = "Bad_Holder"
+	if err := ValidateLease(&badHolder); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("bad holder = %v, want INVALID_LEASE", err)
+	}
+
+	zeroGen := testLease(t)
+	zeroGen.Generation = 0
+	if err := ValidateLease(&zeroGen); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("zero generation = %v, want INVALID_LEASE", err)
+	}
+
+	heartbeatFirst := testLease(t)
+	heartbeatFirst.LastHeartbeatAt = heartbeatFirst.AcquiredAt.Add(-time.Second)
+	if err := ValidateLease(&heartbeatFirst); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("heartbeat before acquire = %v, want INVALID_LEASE", err)
+	}
+
+	expiredEarly := testLease(t)
+	expiredEarly.ExpiresAt = expiredEarly.LastHeartbeatAt.Add(-time.Second)
+	if err := ValidateLease(&expiredEarly); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("expiry before heartbeat = %v, want INVALID_LEASE", err)
+	}
+
+	zeroTime := testLease(t)
+	zeroTime.ExpiresAt = time.Time{}
+	if err := ValidateLease(&zeroTime); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("zero expiry = %v, want INVALID_LEASE", err)
+	}
+}
+
+func TestLeaseExpiryUsesInjectedClock(t *testing.T) {
+	t.Parallel()
+
+	lease := testLease(t)
+	now := lease.AcquiredAt
+
+	if lease.Expired(now) {
+		t.Fatal("a lease acquired at now must not be expired at now")
+	}
+	if lease.Expired(lease.LastHeartbeatAt) {
+		t.Fatal("a lease must not be expired at its last heartbeat")
+	}
+	if !lease.Expired(lease.ExpiresAt) {
+		t.Fatal("a lease must be expired at its expiry instant")
+	}
+	if !lease.Expired(lease.ExpiresAt.Add(time.Nanosecond)) {
+		t.Fatal("a lease must be expired after its expiry instant")
+	}
+}
+
+func TestNewRunRecordAndValidate(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	record, err := NewRunRecord("0123456789abcdef", now)
+	if err != nil {
+		t.Fatalf("NewRunRecord: %v", err)
+	}
+	if record.Status != RunStatusCreated {
+		t.Fatalf("status = %s, want CREATED", record.Status)
+	}
+	if err := ValidateRunRecord(record); err != nil {
+		t.Fatalf("ValidateRunRecord: %v", err)
+	}
+
+	var runErr *RunError
+	if _, err := NewRunRecord("../escape", now); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRunID {
+		t.Fatalf("NewRunRecord bad id = %v, want INVALID_RUN_ID", err)
+	}
+	if _, err := NewRunRecord("0123456789abcdef", time.Time{}); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("NewRunRecord zero time = %v, want INVALID_RECORD", err)
+	}
+
+	badVersion := record
+	badVersion.SchemaVersion = "skewdeploy.run.v0"
+	if err := ValidateRunRecord(badVersion); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("bad version = %v, want INVALID_RECORD", err)
+	}
+
+	badTimes := record
+	badTimes.UpdatedAt = record.CreatedAt.Add(-time.Second)
+	if err := ValidateRunRecord(badTimes); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("updatedAt before createdAt = %v, want INVALID_RECORD", err)
+	}
+
+	statusNoLease := record
+	statusNoLease.Status = RunStatusRunning
+	if err := ValidateRunRecord(statusNoLease); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("running without lease = %v, want INVALID_RECORD", err)
+	}
+}
+
+func TestValidateRunRecordTerminalConsistency(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	record, err := NewRunRecord("0123456789abcdef", now)
+	if err != nil {
+		t.Fatalf("NewRunRecord: %v", err)
+	}
+
+	// A terminal status without a terminal record is infrastructure failure.
+	terminalNoRecord := record
+	terminalNoRecord.Status = RunStatusCompleted
+	var runErr *RunError
+	if err := ValidateRunRecord(terminalNoRecord); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("terminal without record = %v, want INVALID_RECORD", err)
+	}
+
+	// A terminal record on a non-terminal status is also infrastructure failure.
+	nonTerminal := record
+	nonTerminal.Status = RunStatusRunning
+	nonTerminal.Lease = &Lease{
+		Holder:          "holder-0123456789abcdef",
+		AcquiredAt:      now,
+		LastHeartbeatAt: now,
+		ExpiresAt:       now.Add(time.Minute),
+		Generation:      1,
+	}
+	nonTerminal.Terminal = &TerminalRecord{Outcome: RunOutcomeCompleted, FinishedAt: now}
+	if err := ValidateRunRecord(nonTerminal); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("non-terminal with terminal record = %v, want INVALID_RECORD", err)
+	}
+
+	// A terminal status must not carry a lease.
+	withLease := record
+	withLease.Status = RunStatusError
+	withLease.Terminal = &TerminalRecord{Outcome: RunOutcomeError, FinishedAt: now}
+	withLease.Lease = nonTerminal.Lease
+	if err := ValidateRunRecord(withLease); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidLease {
+		t.Fatalf("terminal with lease = %v, want INVALID_LEASE", err)
+	}
+
+	// A mismatched outcome must never be persisted as that status.
+	mismatch := withLease
+	mismatch.Lease = nil
+	mismatch.Terminal = &TerminalRecord{Outcome: RunOutcomeCompleted, FinishedAt: now}
+	if err := ValidateRunRecord(mismatch); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("outcome mismatch = %v, want INVALID_RECORD", err)
+	}
+
+	finishedEarly := withLease
+	finishedEarly.Lease = nil
+	finishedEarly.Terminal = &TerminalRecord{Outcome: RunOutcomeError, FinishedAt: now.Add(-time.Minute)}
+	if err := ValidateRunRecord(finishedEarly); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("finishedAt before createdAt = %v, want INVALID_RECORD", err)
+	}
+}
+
+func TestValidateRunEventSequence(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	from := RunStatusCreated
+	to := RunStatusRunning
+
+	valid := RunEvent{
+		Seq:      3,
+		TS:       ts,
+		Type:     RunEventStatusChanged,
+		From:     &from,
+		To:       &to,
+		Detail:   "created by CLI",
+		Redacted: true,
+	}
+	if err := ValidateRunEvent(valid, 2); err != nil {
+		t.Fatalf("ValidateRunEvent: %v", err)
+	}
+
+	var runErr *RunError
+	if err := ValidateRunEvent(valid, 4); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("non-contiguous sequence = %v, want INVALID_RECORD", err)
+	}
+	if err := ValidateRunEvent(valid, 2+1); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("sequence duplicate = %v, want INVALID_RECORD", err)
+	}
+
+	zeroSeq := valid
+	zeroSeq.Seq = 0
+	if err := ValidateRunEvent(zeroSeq, 0); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("zero sequence = %v, want INVALID_RECORD", err)
+	}
+
+	notRedacted := valid
+	notRedacted.Redacted = false
+	if err := ValidateRunEvent(notRedacted, 2); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("unredacted event = %v, want INVALID_RECORD", err)
+	}
+
+	unbounded := valid
+	unbounded.Detail = strings.Repeat("x", MaxEventDetailLen+1)
+	if err := ValidateRunEvent(unbounded, 2); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("unbounded detail = %v, want INVALID_RECORD", err)
+	}
+
+	unknownType := valid
+	unknownType.Type = RunEventType("RUN_MAGIC")
+	if err := ValidateRunEvent(unknownType, 2); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("unknown event type = %v, want INVALID_RECORD", err)
+	}
+
+	unknownStatus := valid
+	bad := RunStatus("PAUSED")
+	unknownStatus.To = &bad
+	if err := ValidateRunEvent(unknownStatus, 2); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("unknown event status = %v, want INVALID_RECORD", err)
+	}
+
+	zeroTime := valid
+	zeroTime.TS = time.Time{}
+	if err := ValidateRunEvent(zeroTime, 2); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("zero timestamp = %v, want INVALID_RECORD", err)
+	}
+}
+
+func TestValidateLedgerResource(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	removed := now.Add(time.Minute)
+
+	valid := LedgerResource{
+		Key:       "snapshot:0123456789abcdef",
+		Kind:      "snapshot",
+		CreatedAt: now,
+		DependsOn: []string{"index:0123456789abcdef"},
+	}
+	if err := ValidateLedgerResource(valid); err != nil {
+		t.Fatalf("ValidateLedgerResource: %v", err)
+	}
+
+	verified := valid
+	verified.RemovedAt = &removed
+	verified.VerifiedRemoved = true
+	if err := ValidateLedgerResource(verified); err != nil {
+		t.Fatalf("ValidateLedgerResource verified: %v", err)
+	}
+
+	var runErr *RunError
+	verifiedWithoutTime := verified
+	verifiedWithoutTime.RemovedAt = nil
+	if err := ValidateLedgerResource(verifiedWithoutTime); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("verified without removedAt = %v, want INVALID_RECORD", err)
+	}
+
+	unverified := verified
+	unverified.VerifiedRemoved = false
+	if err := ValidateLedgerResource(unverified); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("removedAt without verification = %v, want INVALID_RECORD", err)
+	}
+
+	selfDep := valid
+	selfDep.DependsOn = []string{selfDep.Key}
+	if err := ValidateLedgerResource(selfDep); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("self dependency = %v, want INVALID_RECORD", err)
+	}
+
+	tooMany := valid
+	tooMany.DependsOn = make([]string, MaxLedgerDependencies+1)
+	if err := ValidateLedgerResource(tooMany); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("dependency overflow = %v, want INVALID_RECORD", err)
+	}
+
+	badKey := valid
+	badKey.Key = "../escape"
+	if err := ValidateLedgerResource(badKey); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("unsafe key = %v, want INVALID_RECORD", err)
+	}
+
+	badKind := valid
+	badKind.Kind = "kind with spaces"
+	if err := ValidateLedgerResource(badKind); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("unsafe kind = %v, want INVALID_RECORD", err)
+	}
+}
+
+func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	record, err := NewRunRecord("0123456789abcdef", now)
+	if err != nil {
+		t.Fatalf("NewRunRecord: %v", err)
+	}
+	record.Status = RunStatusCompleted
+	record.Terminal = &TerminalRecord{Outcome: RunOutcomeCompleted, FinishedAt: now, Reason: "run finished"}
+
+	reports := []RunReport{
+		NewRunReport(record),
+		NewRunErrorReport("0123456789abcdef", ErrorKindRecordNotFound, "run not found"),
+	}
+
+	for _, report := range reports {
+		encoded, err := json.Marshal(report)
+		if err != nil {
+			t.Fatalf("marshal report: %v", err)
+		}
+		text := string(encoded)
+		for _, forbidden := range []string{`"PASS"`, `"FAIL"`, `"verdict"`, `"skew"`, `"COMPATIBLE"`, `"INCOMPATIBLE"`} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("run report contains forbidden field/value %q: %s", forbidden, text)
+			}
+		}
+		if strings.Contains(text, `C:\`) || strings.Contains(text, `\`) {
+			t.Fatalf("run report contains a host path: %s", text)
+		}
+		if report.SchemaVersion != RunReportSchemaVersion {
+			t.Fatalf("schema version = %q, want %q", report.SchemaVersion, RunReportSchemaVersion)
+		}
+	}
+
+	// Structural falsification: no durable contract field may name a verdict.
+	for _, sample := range []any{
+		RunRecord{}, RunEvent{}, LedgerResource{}, RunReport{}, Lease{}, TerminalRecord{},
+	} {
+		rt := reflect.TypeOf(sample)
+		for i := 0; i < rt.NumField(); i++ {
+			name := strings.ToLower(rt.Field(i).Name)
+			for _, forbidden := range []string{"verdict", "pass", "skew", "compatible"} {
+				if strings.Contains(name, forbidden) {
+					t.Fatalf("field %s.%s names a verdict concept", rt.Name(), rt.Field(i).Name)
+				}
+			}
+		}
+	}
+}
+
+func TestRunErrorIsBoundedAndClassified(t *testing.T) {
+	t.Parallel()
+
+	var runErr *RunError
+	err := error(newRunError(ErrorKindStoreLocked, "state directory is locked"))
+	if !errors.As(err, &runErr) {
+		t.Fatalf("error type = %T, want *RunError", err)
+	}
+	if runErr.Kind != ErrorKindStoreLocked {
+		t.Fatalf("kind = %q, want STORE_LOCKED", runErr.Kind)
+	}
+	if strings.Contains(runErr.Error(), "\n") {
+		t.Fatalf("run error must be single-line: %q", runErr.Error())
+	}
+
+	empty := &RunError{Kind: ErrorKindRecordNotFound}
+	if empty.Error() != opRun {
+		t.Fatalf("empty detail error = %q, want %q", empty.Error(), opRun)
+	}
+}
