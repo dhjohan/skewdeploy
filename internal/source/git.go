@@ -160,7 +160,7 @@ func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (com
 			return commandResult{}, &Error{
 				Kind:   domain.ErrorKindOutputLimit,
 				Op:     "git " + args[0],
-				Detail: "bounded output limit exceeded",
+				Detail: detailBoundedOutputLimit,
 				Err:    err,
 			}
 		}
@@ -170,7 +170,7 @@ func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (com
 		return commandResult{}, &Error{
 			Kind:   domain.ErrorKindOutputLimit,
 			Op:     "git " + args[0],
-			Detail: "bounded output limit exceeded",
+			Detail: detailBoundedOutputLimit,
 		}
 	}
 	return result, nil

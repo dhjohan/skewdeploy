@@ -35,7 +35,7 @@ func TestRunGateEmitsVersionedJSONWithoutVerdict(t *testing.T) {
 
 	evaluator := &fakeGateEvaluator{report: domain.NewRunRequiredReport([]string{"db/migrations/001_init.sql"}, false)}
 	var stdout, stderr bytes.Buffer
-	code := RunGate(context.Background(), []string{"--repo", "example-repo"}, testDeps(evaluator), &stdout, &stderr)
+	code := RunGate(context.Background(), []string{flagRepo, "example-repo"}, testDeps(evaluator), &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 	}

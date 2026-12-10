@@ -35,6 +35,17 @@ The gate reads Git status without mutating the target repository and decides whe
 
 The contract is recorded in [`docs/adr/0001-tier0-diff-gate.md`](./docs/adr/0001-tier0-diff-gate.md).
 
+## Isolated snapshot capture (M0B deliverable)
+
+```bash
+go run ./cmd/skewdeploy snapshot \
+  --repo . \
+  --base origin/main \
+  --out /path/to/empty/snapshot-parent
+```
+
+This creates an isolated snapshot directory containing `manifest.json`, an isolated `objects/` and `index`, `wt-base/`, and `wt-head/`. It excludes credential-like paths, rejects symlinks/submodules/unsafe paths, bounds capture size, and never mutates the source repository. The report is path-free and contains no compatibility verdict. See [`docs/adr/0002-isolated-snapshot-capture.md`](./docs/adr/0002-isolated-snapshot-capture.md).
+
 ## Roadmap summary
 
 | Milestone | Outcome |
