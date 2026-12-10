@@ -1,0 +1,10 @@
+# Default owner for all repository paths.
+* @dhjohan
+
+# Governance and security files require the repository owner's review.
+/.github/ @dhjohan
+/AGENTS.md @dhjohan
+/LICENSE @dhjohan
+/SECURITY.md @dhjohan
+/.gitleaks.toml @dhjohan
+/.githooks/ @dhjohan
