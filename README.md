@@ -53,4 +53,14 @@ Secret scanning runs locally through `.githooks/pre-commit` and in CI against bo
 
 ## License
 
-Proprietary. See [`LICENSE`](./LICENSE). Replace this with an intended open-source license before public distribution of feature binaries or libraries.
+This repository is licensed under the Apache License, Version 2.0.
+
+You may obtain a copy of the License at:
+
+```text
+http://www.apache.org/licenses/LICENSE-2.0
+```
+
+See [`LICENSE`](./LICENSE) for the full license text.
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
