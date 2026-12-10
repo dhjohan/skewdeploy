@@ -1,0 +1,522 @@
+package domain
+
+import (
+	"strings"
+	"time"
+)
+
+// Durable run state schema versions for the M1 contract layer. The run
+// record, the append-only event ledger, the resource ledger, and the public
+// run report are versioned independently so a later tier can migrate one
+// without freezing the others.
+const (
+	RunSchemaVersion       = "skewdeploy.run.v1"
+	RunEventsSchemaVersion = "skewdeploy.run-events.v1"
+	LedgerSchemaVersion    = "skewdeploy.ledger.v1"
+	RunReportSchemaVersion = "skewdeploy.run-report.v1"
+)
+
+// Bounded field limits for durable run state. Every persisted string is
+// bounded so unbounded untrusted text cannot be serialized into state.
+const (
+	RunIDMinLen = 8
+	RunIDMaxLen = 64
+
+	MaxLeaseHolderLen     = 64
+	MaxEventDetailLen     = 512
+	MaxTerminalReasonLen  = 512
+	MaxLedgerKeyLen       = 128
+	MaxLedgerKindLen      = 64
+	MaxLedgerDependencies = 32
+	MaxEventsPerRun       = 4096
+)
+
+// Additional stable infrastructure error kinds for durable run state.
+const (
+	ErrorKindInvalidRunID      ErrorKind = "INVALID_RUN_ID"
+	ErrorKindInvalidTransition ErrorKind = "INVALID_TRANSITION"
+	ErrorKindTerminalImmutable ErrorKind = "TERMINAL_IMMUTABLE"
+	ErrorKindLeaseNotOwned     ErrorKind = "LEASE_NOT_OWNED"
+	ErrorKindLeaseExpired      ErrorKind = "LEASE_EXPIRED"
+	ErrorKindRecordNotFound    ErrorKind = "RECORD_NOT_FOUND"
+	ErrorKindStoreLocked       ErrorKind = "STORE_LOCKED"
+	ErrorKindStaleLease        ErrorKind = "STALE_LEASE"
+	ErrorKindInvalidLease      ErrorKind = "INVALID_LEASE"
+	ErrorKindInvalidRecord     ErrorKind = "INVALID_RECORD"
+	ErrorKindRunExists         ErrorKind = "RUN_EXISTS"
+)
+
+// opRun is the stable operation name used by classified run failures.
+const opRun = "run"
+
+// RunStatus is the durable lifecycle status of one run. COMPLETED, FAILED,
+// CANCELLED, and ERROR are terminal. A terminal status describes run
+// ownership only and is never a compatibility verdict.
+type RunStatus string
+
+const (
+	RunStatusCreated    RunStatus = "CREATED"
+	RunStatusRunning    RunStatus = "RUNNING"
+	RunStatusCancelling RunStatus = "CANCELLING"
+	RunStatusCompleted  RunStatus = "COMPLETED"
+	RunStatusFailed     RunStatus = "FAILED"
+	RunStatusCancelled  RunStatus = "CANCELLED"
+	RunStatusError      RunStatus = "ERROR"
+)
+
+// runTransitions is the complete allowed-transition table. Any pair absent
+// from this table fails closed.
+var runTransitions = map[RunStatus][]RunStatus{
+	RunStatusCreated:    {RunStatusRunning},
+	RunStatusRunning:    {RunStatusCancelling, RunStatusCompleted, RunStatusFailed, RunStatusError},
+	RunStatusCancelling: {RunStatusCancelled, RunStatusError},
+}
+
+// IsTerminal reports whether the status is immutable once durably written.
+func (s RunStatus) IsTerminal() bool {
+	switch s {
+	case RunStatusCompleted, RunStatusFailed, RunStatusCancelled, RunStatusError:
+		return true
+	case RunStatusCreated, RunStatusRunning, RunStatusCancelling:
+		return false
+	default:
+		return false
+	}
+}
+
+// IsValid reports whether the status is a known lifecycle status.
+func (s RunStatus) IsValid() bool {
+	switch s {
+	case RunStatusCreated, RunStatusRunning, RunStatusCancelling,
+		RunStatusCompleted, RunStatusFailed, RunStatusCancelled, RunStatusError:
+		return true
+	default:
+		return false
+	}
+}
+
+// AllowsTransition reports whether the table permits from -> to. Terminal
+// sources never allow a transition.
+func (s RunStatus) AllowsTransition(to RunStatus) bool {
+	if s.IsTerminal() {
+		return false
+	}
+	for _, allowed := range runTransitions[s] {
+		if allowed == to {
+			return true
+		}
+	}
+	return false
+}
+
+// RunOutcome is the durable terminal outcome recorded by Run.Close.
+type RunOutcome string
+
+const (
+	RunOutcomeCompleted RunOutcome = "COMPLETED"
+	RunOutcomeFailed    RunOutcome = "FAILED"
+	RunOutcomeCancelled RunOutcome = "CANCELLED"
+	RunOutcomeError     RunOutcome = "ERROR"
+)
+
+// IsValid reports whether the outcome is a known terminal outcome.
+func (o RunOutcome) IsValid() bool {
+	switch o {
+	case RunOutcomeCompleted, RunOutcomeFailed, RunOutcomeCancelled, RunOutcomeError:
+		return true
+	default:
+		return false
+	}
+}
+
+// Status returns the terminal status that owns this outcome.
+func (o RunOutcome) Status() RunStatus {
+	switch o {
+	case RunOutcomeCompleted:
+		return RunStatusCompleted
+	case RunOutcomeFailed:
+		return RunStatusFailed
+	case RunOutcomeCancelled:
+		return RunStatusCancelled
+	case RunOutcomeError:
+		return RunStatusError
+	default:
+		return RunStatusError
+	}
+}
+
+// RunError is a classified durable-run failure. Infrastructure failure is
+// never serialized as run success.
+type RunError struct {
+	Kind   ErrorKind
+	Op     string
+	Detail string
+}
+
+// Error renders a bounded, single-line failure message. The message is never
+// empty so a failure cannot be mistaken for success.
+func (e *RunError) Error() string {
+	op := e.Op
+	if op == "" {
+		op = opRun
+	}
+	if e.Detail == "" {
+		return op
+	}
+	return op + ": " + e.Detail
+}
+
+func newRunError(kind ErrorKind, detail string) *RunError {
+	return &RunError{Kind: kind, Op: opRun, Detail: detail}
+}
+
+// ValidateRunTransition classifies one requested status transition. A
+// transition away from a terminal status returns TERMINAL_IMMUTABLE; any
+// other disallowed pair returns INVALID_TRANSITION.
+func ValidateRunTransition(from, to RunStatus) error {
+	if !from.IsValid() {
+		return newRunError(ErrorKindInvalidTransition, "unknown source status "+string(from))
+	}
+	if !to.IsValid() {
+		return newRunError(ErrorKindInvalidTransition, "unknown target status "+string(to))
+	}
+	if from.IsTerminal() {
+		return newRunError(ErrorKindTerminalImmutable, "terminal status "+string(from)+" is immutable")
+	}
+	if !from.AllowsTransition(to) {
+		return newRunError(ErrorKindInvalidTransition, string(from)+" cannot transition to "+string(to))
+	}
+	return nil
+}
+
+// NormalizeRunID validates one server-generated run identifier. Identifiers
+// are single lowercase path segments; anything that could escape the run
+// directory is rejected.
+func NormalizeRunID(id string) (string, error) {
+	if len(id) < RunIDMinLen || len(id) > RunIDMaxLen {
+		return "", newRunError(ErrorKindInvalidRunID, "run id length is out of bounds")
+	}
+	if id != strings.ToLower(id) {
+		return "", newRunError(ErrorKindInvalidRunID, "run id must be lowercase")
+	}
+	if strings.HasPrefix(id, "-") || strings.HasSuffix(id, "-") {
+		return "", newRunError(ErrorKindInvalidRunID, "run id must not start or end with a hyphen")
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+		default:
+			return "", newRunError(ErrorKindInvalidRunID, "run id contains an unsupported character")
+		}
+	}
+	return id, nil
+}
+
+// Lease is the durable ownership record for a live run. It is produced by
+// atomic directory creation, never by trusting a process id.
+type Lease struct {
+	Holder          string    `json:"holder"`
+	AcquiredAt      time.Time `json:"acquiredAt"`
+	LastHeartbeatAt time.Time `json:"lastHeartbeatAt"`
+	ExpiresAt       time.Time `json:"expiresAt"`
+	Generation      uint64    `json:"generation"`
+}
+
+// Expired reports whether the lease lapsed at the given instant.
+func (l Lease) Expired(now time.Time) bool {
+	return !now.Before(l.ExpiresAt)
+}
+
+// ValidateLease classifies a malformed or unbounded lease.
+func ValidateLease(l *Lease) error {
+	if l == nil {
+		return newRunError(ErrorKindInvalidLease, "lease is required")
+	}
+	if len(l.Holder) == 0 || len(l.Holder) > MaxLeaseHolderLen {
+		return newRunError(ErrorKindInvalidLease, "lease holder is missing or out of bounds")
+	}
+	for _, r := range l.Holder {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+		default:
+			return newRunError(ErrorKindInvalidLease, "lease holder contains an unsupported character")
+		}
+	}
+	if l.AcquiredAt.IsZero() || l.LastHeartbeatAt.IsZero() || l.ExpiresAt.IsZero() {
+		return newRunError(ErrorKindInvalidLease, "lease timestamps are incomplete")
+	}
+	if l.LastHeartbeatAt.Before(l.AcquiredAt) {
+		return newRunError(ErrorKindInvalidLease, "lease heartbeat precedes acquisition")
+	}
+	if !l.ExpiresAt.After(l.LastHeartbeatAt) {
+		return newRunError(ErrorKindInvalidLease, "lease expiry must follow the last heartbeat")
+	}
+	if l.Generation == 0 {
+		return newRunError(ErrorKindInvalidLease, "lease generation must be positive")
+	}
+	return nil
+}
+
+// TerminalRecord is the immutable terminal outcome of a run. Reconciled is
+// set only by crash reconciliation and never by a normal close.
+type TerminalRecord struct {
+	Outcome    RunOutcome `json:"outcome"`
+	FinishedAt time.Time  `json:"finishedAt"`
+	Reason     string     `json:"reason,omitempty"`
+	Reconciled bool       `json:"reconciled,omitempty"`
+}
+
+// RunRecord is the durable run record persisted as run.json.
+type RunRecord struct {
+	SchemaVersion string          `json:"schemaVersion"`
+	RunID         string          `json:"runId"`
+	Status        RunStatus       `json:"status"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
+	Lease         *Lease          `json:"lease,omitempty"`
+	Terminal      *TerminalRecord `json:"terminal,omitempty"`
+	Error         *ReportError    `json:"error,omitempty"`
+}
+
+// NewRunRecord returns the initial CREATED record for one run identifier.
+func NewRunRecord(runID string, now time.Time) (RunRecord, error) {
+	normalized, err := NormalizeRunID(runID)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if now.IsZero() {
+		return RunRecord{}, newRunError(ErrorKindInvalidRecord, "creation time is required")
+	}
+	return RunRecord{
+		SchemaVersion: RunSchemaVersion,
+		RunID:         normalized,
+		Status:        RunStatusCreated,
+		CreatedAt:     now.UTC(),
+		UpdatedAt:     now.UTC(),
+	}, nil
+}
+
+// ValidateRunRecord classifies a record read back from durable state. A
+// record that fails validation is treated as infrastructure failure, never
+// as a usable run.
+func ValidateRunRecord(r RunRecord) error {
+	if _, err := NormalizeRunID(r.RunID); err != nil {
+		return err
+	}
+	if r.SchemaVersion != RunSchemaVersion {
+		return newRunError(ErrorKindInvalidRecord, "unexpected run schema version")
+	}
+	if !r.Status.IsValid() {
+		return newRunError(ErrorKindInvalidRecord, "unknown run status")
+	}
+	if r.CreatedAt.IsZero() || r.UpdatedAt.IsZero() {
+		return newRunError(ErrorKindInvalidRecord, "run timestamps are incomplete")
+	}
+	if r.UpdatedAt.Before(r.CreatedAt) {
+		return newRunError(ErrorKindInvalidRecord, "updatedAt precedes createdAt")
+	}
+	if r.Terminal == nil && r.Status.IsTerminal() {
+		return newRunError(ErrorKindInvalidRecord, "terminal status requires a terminal record")
+	}
+	if r.Terminal != nil {
+		if !r.Status.IsTerminal() {
+			return newRunError(ErrorKindInvalidRecord, "terminal record on a non-terminal status")
+		}
+		if !r.Terminal.Outcome.IsValid() {
+			return newRunError(ErrorKindInvalidRecord, "unknown terminal outcome")
+		}
+		if r.Terminal.Outcome.Status() != r.Status {
+			return newRunError(ErrorKindInvalidRecord, "terminal outcome does not match status")
+		}
+		if r.Terminal.FinishedAt.IsZero() {
+			return newRunError(ErrorKindInvalidRecord, "terminal finishedAt is required")
+		}
+		if r.Terminal.FinishedAt.Before(r.CreatedAt) {
+			return newRunError(ErrorKindInvalidRecord, "terminal finishedAt precedes createdAt")
+		}
+		if len(r.Terminal.Reason) > MaxTerminalReasonLen {
+			return newRunError(ErrorKindInvalidRecord, "terminal reason is out of bounds")
+		}
+	} else if r.Lease == nil && r.Status != RunStatusCreated {
+		return newRunError(ErrorKindInvalidRecord, "non-terminal non-created status requires a lease")
+	}
+	if r.Lease != nil {
+		if r.Status.IsTerminal() {
+			return newRunError(ErrorKindInvalidLease, "terminal status must not carry a lease")
+		}
+		if err := ValidateLease(r.Lease); err != nil {
+			return err
+		}
+	}
+	if r.Error != nil && len(r.Error.Message) > MaxEventDetailLen {
+		return newRunError(ErrorKindInvalidRecord, "run error message is out of bounds")
+	}
+	return nil
+}
+
+// RunEventType is the stable event ledger type.
+type RunEventType string
+
+const (
+	RunEventCreated        RunEventType = "RUN_CREATED"
+	RunEventStatusChanged  RunEventType = "RUN_STATUS_CHANGED"
+	RunEventLeaseAcquired  RunEventType = "LEASE_ACQUIRED"
+	RunEventLeaseHeartbeat RunEventType = "LEASE_HEARTBEAT"
+	RunEventLeaseReclaimed RunEventType = "LEASE_RECLAIMED"
+	RunEventResourceAdded  RunEventType = "LEDGER_RESOURCE_ADDED"
+	RunEventResourceRemove RunEventType = "LEDGER_RESOURCE_REMOVED"
+	RunEventCloseStarted   RunEventType = "RUN_CLOSE_STARTED"
+	RunEventCloseFinished  RunEventType = "RUN_CLOSE_FINISHED"
+	RunEventReconciled     RunEventType = "RUN_RECONCILED"
+)
+
+// IsValid reports whether the event type is known.
+func (t RunEventType) IsValid() bool {
+	switch t {
+	case RunEventCreated, RunEventStatusChanged, RunEventLeaseAcquired,
+		RunEventLeaseHeartbeat, RunEventLeaseReclaimed, RunEventResourceAdded,
+		RunEventResourceRemove, RunEventCloseStarted, RunEventCloseFinished,
+		RunEventReconciled:
+		return true
+	default:
+		return false
+	}
+}
+
+// RunEvent is one append-only ledger line. Detail is caller-supplied
+// untrusted text and must be redacted and bounded before persistence.
+type RunEvent struct {
+	Seq      uint64       `json:"seq"`
+	TS       time.Time    `json:"ts"`
+	Type     RunEventType `json:"type"`
+	From     *RunStatus   `json:"from,omitempty"`
+	To       *RunStatus   `json:"to,omitempty"`
+	Detail   string       `json:"detail,omitempty"`
+	Redacted bool         `json:"redacted"`
+}
+
+// ValidateRunEvent classifies one ledger line. prevSeq is the last persisted
+// sequence number for the run, or zero when the ledger is empty.
+func ValidateRunEvent(e RunEvent, prevSeq uint64) error {
+	if e.Seq == 0 {
+		return newRunError(ErrorKindInvalidRecord, "event sequence must be positive")
+	}
+	if e.Seq != prevSeq+1 {
+		return newRunError(ErrorKindInvalidRecord, "event sequence is not contiguous")
+	}
+	if e.TS.IsZero() {
+		return newRunError(ErrorKindInvalidRecord, "event timestamp is required")
+	}
+	if !e.Type.IsValid() {
+		return newRunError(ErrorKindInvalidRecord, "unknown event type")
+	}
+	if len(e.Detail) > MaxEventDetailLen {
+		return newRunError(ErrorKindInvalidRecord, "event detail is out of bounds")
+	}
+	if !e.Redacted {
+		return newRunError(ErrorKindInvalidRecord, "event detail must be marked redacted")
+	}
+	if e.From != nil && !e.From.IsValid() {
+		return newRunError(ErrorKindInvalidRecord, "unknown event source status")
+	}
+	if e.To != nil && !e.To.IsValid() {
+		return newRunError(ErrorKindInvalidRecord, "unknown event target status")
+	}
+	return nil
+}
+
+// LedgerResource is one durable resource entry. An entry exists before the
+// resource is created and is only marked removed after verified cleanup.
+type LedgerResource struct {
+	Key             string       `json:"key"`
+	Kind            string       `json:"kind"`
+	CreatedAt       time.Time    `json:"createdAt"`
+	RemovedAt       *time.Time   `json:"removedAt,omitempty"`
+	VerifiedRemoved bool         `json:"verifiedRemoved"`
+	CloseError      *ReportError `json:"closeError,omitempty"`
+	DependsOn       []string     `json:"dependsOn,omitempty"`
+}
+
+// ValidateLedgerResource classifies one ledger entry.
+func ValidateLedgerResource(r LedgerResource) error {
+	if len(r.Key) == 0 || len(r.Key) > MaxLedgerKeyLen {
+		return newRunError(ErrorKindInvalidRecord, "ledger key is missing or out of bounds")
+	}
+	for _, ch := range r.Key {
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9', ch == '-', ch == '_', ch == ':':
+		default:
+			return newRunError(ErrorKindInvalidRecord, "ledger key contains an unsupported character")
+		}
+	}
+	if len(r.Kind) == 0 || len(r.Kind) > MaxLedgerKindLen {
+		return newRunError(ErrorKindInvalidRecord, "ledger kind is missing or out of bounds")
+	}
+	for _, ch := range r.Kind {
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9', ch == '-', ch == '_':
+		default:
+			return newRunError(ErrorKindInvalidRecord, "ledger kind contains an unsupported character")
+		}
+	}
+	if r.CreatedAt.IsZero() {
+		return newRunError(ErrorKindInvalidRecord, "ledger createdAt is required")
+	}
+	if len(r.DependsOn) > MaxLedgerDependencies {
+		return newRunError(ErrorKindInvalidRecord, "ledger dependency count is out of bounds")
+	}
+	for _, dep := range r.DependsOn {
+		if dep == r.Key {
+			return newRunError(ErrorKindInvalidRecord, "ledger entry cannot depend on itself")
+		}
+	}
+	if r.RemovedAt != nil {
+		if r.RemovedAt.Before(r.CreatedAt) {
+			return newRunError(ErrorKindInvalidRecord, "ledger removedAt precedes createdAt")
+		}
+		if !r.VerifiedRemoved {
+			return newRunError(ErrorKindInvalidRecord, "removed ledger entry must be verified")
+		}
+	}
+	if r.VerifiedRemoved && r.RemovedAt == nil {
+		return newRunError(ErrorKindInvalidRecord, "verified removal requires removedAt")
+	}
+	if r.CloseError != nil && len(r.CloseError.Message) > MaxEventDetailLen {
+		return newRunError(ErrorKindInvalidRecord, "ledger close error is out of bounds")
+	}
+	return nil
+}
+
+// RunReport is the public, path-free run report. It never contains a host
+// path, a credential, or a compatibility verdict.
+type RunReport struct {
+	SchemaVersion string          `json:"schemaVersion"`
+	RunID         string          `json:"runId"`
+	Status        RunStatus       `json:"status"`
+	Lease         *Lease          `json:"lease,omitempty"`
+	Terminal      *TerminalRecord `json:"terminal,omitempty"`
+	Error         *ReportError    `json:"error,omitempty"`
+}
+
+// NewRunReport projects a durable record into the public report shape.
+func NewRunReport(r RunRecord) RunReport {
+	return RunReport{
+		SchemaVersion: RunReportSchemaVersion,
+		RunID:         r.RunID,
+		Status:        r.Status,
+		Lease:         r.Lease,
+		Terminal:      r.Terminal,
+		Error:         r.Error,
+	}
+}
+
+// NewRunErrorReport returns an infrastructure failure report. It is never a
+// compatibility verdict.
+func NewRunErrorReport(runID string, kind ErrorKind, message string) RunReport {
+	return RunReport{
+		SchemaVersion: RunReportSchemaVersion,
+		RunID:         runID,
+		Status:        RunStatusError,
+		Error:         &ReportError{Kind: kind, Message: message},
+	}
+}

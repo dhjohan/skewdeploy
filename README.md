@@ -35,6 +35,20 @@ The gate reads Git status without mutating the target repository and decides whe
 
 The contract is recorded in [`docs/adr/0001-tier0-diff-gate.md`](./docs/adr/0001-tier0-diff-gate.md).
 
+## Durable run state (M1, contract layer)
+
+M1 adds the durable foundation for later execution tiers: a run lifecycle
+state machine, a lease/heartbeat ownership model, an append-only event ledger,
+a resource ledger, and a single shutdown path.
+
+At this point only the pure contract layer exists: `internal/domain/run.go`
+(statuses, the closed transition table, lease and ledger contracts, run
+reports) and `internal/redact` (fail-closed sanitization of untrusted text).
+There is no run CLI surface yet, and no run performs migration work or emits a
+compatibility verdict.
+
+The contract is recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md).
+
 ## Roadmap summary
 
 | Milestone | Outcome |
