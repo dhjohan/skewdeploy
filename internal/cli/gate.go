@@ -57,6 +57,8 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "gate":
 		return RunGate(signalCtx, args[1:], DefaultGateDeps(), stdout, stderr)
+	case "snapshot":
+		return RunSnapshot(signalCtx, args[1:], DefaultSnapshotDeps(), stdout, stderr)
 	case "help", "-h", "--help":
 		writeUsage(stdout)
 		return 0
@@ -119,5 +121,7 @@ func exitCodeForError(err error) int {
 }
 
 func writeUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: skewdeploy gate [--repo DIR] [--format json]")
+	_, _ = fmt.Fprintln(w, "usage:")
+	_, _ = fmt.Fprintln(w, "  skewdeploy gate [--repo DIR] [--format json]")
+	_, _ = fmt.Fprintln(w, "  skewdeploy snapshot --repo DIR --base REF --out PARENT [--format json]")
 }

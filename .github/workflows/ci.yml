@@ -46,7 +46,7 @@ jobs:
         run: go test ./... -count=1
 
       - name: Repeated core tests
-        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli -count=5
+        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot -count=5
 
       - name: Race tests
         run: go test ./... -race -count=1
