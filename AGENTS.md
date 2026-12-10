@@ -18,6 +18,7 @@ git config core.hooksPath .githooks
 gofmt -l .
 go vet ./...
 go test ./... -count=1
+go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli -count=5
 go test ./... -race -count=1
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --timeout 10m
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
@@ -46,6 +47,8 @@ git diff --check
 - `internal/version` is Phase 0 baseline only; do not add product behavior there.
 - `cmd/...` may wire dependencies but must not hold domain rules.
 - Dependency direction is toward `domain`-style pure code, not away from it.
+- M0A layering is `cmd -> cli -> diffgate -> {domain, source}`; `domain` imports no I/O or external-process packages.
+- `internal/source` is the only package allowed to execute Git in M0A, and only through fixed read-only argument arrays.
 - No target-repository mutation: never run `git checkout`, `reset`, `stash`, `update-ref`, or disable user worktrees to collect a diff.
 - Evidence and verdicts are separate types. Infrastructure failure can never be serialized as compatibility success.
 - Generated or vendored code must not be hand-edited. Mark generated directory boundaries in the owning package documentation.

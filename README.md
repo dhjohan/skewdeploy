@@ -19,13 +19,21 @@ The goal is to catch common database migration skew *before* rollout by combinin
 
 ## Current status
 
-This repository is initialized with the full engineering plan in [`PLAN.md`](./PLAN.md) and repository guardrails in [`AGENTS.md`](./AGENTS.md).
+This repository contains the full engineering plan in [`PLAN.md`](./PLAN.md), repository guardrails in [`AGENTS.md`](./AGENTS.md), and the first product vertical slice: a read-only Tier 0 diff gate.
 
-Phase 0 adds production-ready public-repository hygiene: exact CI commands, pinned tooling, secret scanning, governance files, and branch protection requirements. Feature implementation remains gated by explicit approval.
+Phase 0 added public-repository hygiene: exact CI commands, pinned tooling, secret scanning, governance files, and an Apache-2.0 license.
 
-The plan document records the intended architecture, architectural decisions, milestone gates, failure modes, security boundaries, verification matrix, golden corpus, and engineering protocol.
+`internal/version` remains a minimal baseline package only. It is not product functionality.
 
-`internal/version` is a minimal baseline package only. It is not product functionality.
+## Tier 0 diff gate (M0A)
+
+```bash
+go run ./cmd/skewdeploy gate --repo . --format json
+```
+
+The gate reads Git status without mutating the target repository and decides whether configured raw-SQL schema paths changed. It returns `RUN_REQUIRED`, `SKIPPED_NO_SCHEMA_TOUCH`, `ERROR`, or `CANCELLED`. These are execution statuses, not compatibility verdicts; the gate never emits `PASS`.
+
+The contract is recorded in [`docs/adr/0001-tier0-diff-gate.md`](./docs/adr/0001-tier0-diff-gate.md).
 
 ## Roadmap summary
 
