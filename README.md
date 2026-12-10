@@ -19,9 +19,13 @@ The goal is to catch common database migration skew *before* rollout by combinin
 
 ## Current status
 
-This repository is initialized with the full engineering plan in [`PLAN.md`](./PLAN.md).
+This repository is initialized with the full engineering plan in [`PLAN.md`](./PLAN.md) and repository guardrails in [`AGENTS.md`](./AGENTS.md).
 
-That document records the intended architecture, architectural decisions, milestone gates, failure modes, security boundaries, verification matrix, golden corpus, and engineering protocol.
+Phase 0 adds production-ready public-repository hygiene: exact CI commands, pinned tooling, secret scanning, governance files, and branch protection requirements. Feature implementation remains gated by explicit approval.
+
+The plan document records the intended architecture, architectural decisions, milestone gates, failure modes, security boundaries, verification matrix, golden corpus, and engineering protocol.
+
+`internal/version` is a minimal baseline package only. It is not product functionality.
 
 ## Roadmap summary
 
@@ -41,6 +45,12 @@ That document records the intended architecture, architectural decisions, milest
 
 See [`PLAN.md`](./PLAN.md) for the complete milestone gates and implementation details.
 
+## Verification and security
+
+Run the canonical verification and security commands from [`AGENTS.md`](./AGENTS.md) before opening a pull request.
+
+Secret scanning runs locally through `.githooks/pre-commit` and in CI against both the working tree and complete Git history. Report security findings privately as documented in [`SECURITY.md`](./SECURITY.md).
+
 ## License
 
-License to be decided.
+Proprietary. See [`LICENSE`](./LICENSE). Replace this with an intended open-source license before public distribution of feature binaries or libraries.
