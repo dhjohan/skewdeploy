@@ -1,0 +1,16 @@
+title = "skewdeploy gitleaks configuration"
+
+[extend]
+# Inherit the official Gitleaks v8 ruleset. The pinned version in CI and the
+# pre-commit hook is the compatibility surface for this configuration.
+useDefault = true
+
+[[allowlists]]
+description = "Configuration file itself"
+paths = [
+  '''^\.gitleaks\.toml$''',
+]
+regexTarget = "match"
+regexes = [
+  '''https://github\.com/''',
+]
