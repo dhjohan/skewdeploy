@@ -52,13 +52,17 @@ M1 adds the durable foundation for later execution tiers: a run lifecycle
 state machine, a lease/heartbeat ownership model, an append-only event ledger,
 a resource ledger, and a single shutdown path.
 
-At this point only the pure contract layer exists: `internal/domain/run.go`
+At this point the pure contract layer exists — `internal/domain/run.go`
 (statuses, the closed transition table, lease and ledger contracts, run
-reports) and `internal/redact` (fail-closed sanitization of untrusted text).
+reports) and `internal/redact` (fail-closed sanitization of untrusted text) —
+along with the durable store primitives in `internal/runstore`: atomically
+replaced `run.json` records, a bounded two-file append-only event ledger, and
+per-run locking, all confined to an `os.Root` beneath the state root.
+
 There is no run CLI surface yet, and no run performs migration work or emits a
 compatibility verdict.
 
-The contract is recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md).
+The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md) and [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md).
 
 ## Roadmap summary
 

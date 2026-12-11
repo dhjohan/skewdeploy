@@ -1,0 +1,187 @@
+# ADR 0004 — Durable run store primitives
+
+- Status: accepted for the M1 PR 2 deliverable
+- Date: 2026-12-10
+
+## Context
+
+M1 PR 1 froze the pure run contracts. PR 2 turns those contracts into durable
+files: one atomically replaced run record and one append-only, bounded event
+ledger per run, guarded by a per-run lock.
+
+The store must survive a crashed process and a concurrent second process
+without ever presenting a partial record, an escaped path, or a silently
+discarded corruption event as success. It adds no run manager, no lease, and
+no shutdown path; it is a primitives layer for M1 PR 3-5.
+
+## Decision
+
+### Package boundary
+
+`internal/runstore` is the only package permitted to create, atomically
+replace, or remove durable run state files. It never mutates the target
+repository, never executes a process, and never renders a host path or a
+credential in an error.
+
+### Layout
+
+```text
+<state-root>/
+└── runs/
+    └── <run-id>/
+        ├── run.json
+        ├── events.jsonl
+        ├── events.previous.jsonl
+        └── lock/
+```
+
+Run identifiers are validated by `domain.NormalizeRunID`. Internal names are
+constants; callers cannot select them. Every access below the state root goes
+through an `os.Root`. Run directories and state files that are symlinks are
+rejected, as are non-directory run paths and non-regular state files.
+
+### State-root containment
+
+`ValidateStateRoot` resolves both the state root and the repository root to
+absolute, symlink-resolved form and rejects a state root equal to or beneath
+the repository root. A state root that is a parent of the repository is
+allowed. A comparison that cannot be resolved fails closed, except for paths
+on different Windows volumes, which genuinely cannot contain each other.
+
+### Permissions
+
+Directories `0700`, files `0600`. Mode bits are asserted by tests on platforms
+that enforce them; Linux CI is authoritative and Windows asserts creation
+success rather than bits.
+
+### Atomic record writes
+
+`run.json` is replaced by same-directory rename of a store-owned
+`.skewdeploy-<hex>.tmp` file:
+
+1. Create the temp file with `O_CREATE|O_EXCL` and mode `0600`.
+2. Write the full payload and verify the byte count.
+3. `Sync` the temp file, then close it, propagating close errors.
+4. Rename the temp file onto `run.json` in the same directory.
+5. Sync the containing directory on POSIX.
+
+Replacement is never implemented as remove-then-rename, because that creates a
+window in which no durable record exists. If a rename cannot replace the
+destination safely, the write fails and reports the error; there is no
+destructive fallback. On failure only the temp file created by that attempt is
+removed, so unrelated files are never touched.
+
+### Record reads
+
+Reads are bounded and strict. A genuine absence is `RECORD_NOT_FOUND`. A
+document that is empty, truncated, malformed, carries trailing content, uses
+unknown fields, or whose top-level value is not a JSON object is corruption:
+`null`, arrays, and scalars decode successfully into zero-value structs, so
+they are rejected before validation ever runs. A decoded record is validated
+with `domain.ValidateRunRecord` and must match the requested run id; a
+read-time validation failure is classified as `INVALID_RECORD` even when the
+underlying domain kind is `INVALID_RUN_ID`, because durable state that fails
+validation is corrupt rather than caller input. A zero-value record is never
+returned with a nil error.
+
+### Event ledger
+
+`events.jsonl` is append-only:
+
+- Each line is one JSON object plus exactly one newline, bounded per line, and
+  carries `Redacted = true`.
+- The sequence is contiguous and continues across rotation.
+- Appends write with `O_APPEND|O_CREATE|O_WRONLY`, verify the full write,
+  `Sync`, and close before reporting success.
+- The ledger is bounded by two-file rotation: when the active file reaches
+  `domain.MaxEventsPerRun`, it is atomically renamed to
+  `events.previous.jsonl`, replacing any older retained file, so retained
+  history stays bounded at roughly twice that count.
+- A failed rotation fails the append and leaves existing files valid; it never
+  resets sequence numbering and never reports the log as empty.
+- The last sequence is recomputed from the active file, then the previous file,
+  so a crash after rotation but before the next append cannot rewind it.
+- Before an append is permitted, the previous ledger must end exactly one
+  sequence below the active ledger's first entry, so a rolled-back ledger is
+  refused rather than quietly resumed.
+- A corrupt interior or final line, a missing trailing newline, an empty
+  interior line, an unknown field, duplicate keys, two objects on one line,
+  CRLF endings, whitespace after the closing brace, a present zero-length
+  chunk, a previous ledger that outruns the active one, or an oversized
+  line are all classified failures. Readers never silently truncate and never
+  return partial success.
+
+`encoding/json` would accept a carriage return and trailing whitespace as
+JSON whitespace. The store only ever writes `}\n`, and after a rotation the
+active file is absent rather than empty, so those shapes are proof of a
+foreign writer, a text-mode transfer, or a tampering attempt instead of a
+store artefact.
+
+### Locking
+
+Two layers:
+
+- In-process, a per-run slot holds one buffered acquisition token. Goroutines
+  sharing a `Store` wait on the token, so there is no polling and no sleep;
+  context cancellation releases a waiter and leaves the held lock untouched.
+- Cross-process, `runs/<run-id>/lock/` is created with atomic `Mkdir` only
+  after the in-process slot is held. An existing lock yields `STORE_LOCKED`.
+
+No process id is trusted. This PR does not steal or reclaim stale locks; that
+belongs to the lease reaper in M1 PR 4. `Unlock` removes the cross-process
+directory and then returns the token, so a waiter never observes a stale lock
+directory; a duplicate `Unlock` is a no-op and can never remove a lock
+directory acquired by another holder.
+
+Lock ordering is fixed: acquire, then read/append/write and sync, then
+release. Caller resource code never runs while a lock is held.
+
+### Errors
+
+`runstore.Error{Kind, Op, Detail, Err}` wraps exactly one cause, and its
+rendered message is bounded, single-line, and redacted. Classification used by
+later PRs:
+
+| Condition | Kind |
+|---|---|
+| Unsafe run id, state root, or symlinked state path | `INVALID_RUN_ID`, `PATH_ESCAPE` |
+| Run or run directory absent | `RECORD_NOT_FOUND` |
+| Lock directory already exists | `STORE_LOCKED` |
+| Corrupt or malformed durable document, invalid event/log | `INVALID_RECORD` |
+| Caller-supplied record that fails validation on write | underlying domain kind |
+| Size, line, or event-count bound exceeded | `CAPTURE_LIMIT` |
+| Filesystem I/O failure, permission failure, sync/rename/close failure | `MALFORMED_OUTPUT` |
+| Context cancellation or deadline | `CANCELLED`, `TIMEOUT` |
+
+Corruption and I/O failure are deliberately distinct kinds: a later reconciler
+must act on `INVALID_RECORD` and must never treat an `MALFORMED_OUTPUT` I/O
+failure as evidence that a durable document is damaged.
+
+### Fault injection
+
+Unexported no-op hooks (`beforeRename`, `afterRename`, `beforeRotate`,
+`afterAppend`) let tests inject failures at durability boundaries without
+sleeps. They are nil in a `Store` returned by `Open` and cannot be set through
+the public API.
+
+## Failure modes that must fail closed
+
+| Failure | Required behavior |
+|---|---|
+| Crash during temp write | Old `run.json` remains valid |
+| Crash after rename | Readable record is complete old or new JSON |
+| Injected pre-rename failure | Error returned, previous record unchanged |
+| Injected post-append failure | Error returned, no false success |
+| `null`/array/scalar document | Corruption, not a zero-value record |
+| Corrupt JSONL line | Classified failure, never an empty ledger |
+| Rotation failure | Append fails; sequence does not reset |
+| Lock held | `STORE_LOCKED`; no lock stealing |
+| Symlinked run dir, record, or lock-as-file | Rejected, never followed |
+| Leftover temp file | Ignored by readers, never parsed |
+| Oversized record or line | Bound failure before writing |
+
+## Non-goals
+
+No run manager, create/inspect orchestration, lease, heartbeat, reaper,
+`Run.Close`, ledger resource lifecycle, CLI surface, Git execution, snapshot
+integration, or compatibility verdicts.

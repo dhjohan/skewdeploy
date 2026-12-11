@@ -1,0 +1,107 @@
+package runstore
+
+import (
+	"errors"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dhjohan/skewdeploy/internal/domain"
+)
+
+const testRunID = "run-0001-abcd"
+
+// newTestStore opens a Store on a fresh temporary state root.
+func newTestStore(t *testing.T, opts Options) (*Store, string) {
+	t.Helper()
+	root := t.TempDir()
+	s, err := Open(root, opts)
+	if err != nil {
+		t.Fatalf("Open(%q) = %v, want nil", root, err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, root
+}
+
+func testTime() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) }
+
+func testRecord(t *testing.T, runID string) domain.RunRecord {
+	t.Helper()
+	rec, err := domain.NewRunRecord(runID, testTime())
+	if err != nil {
+		t.Fatalf("NewRunRecord(%q) = %v, want nil", runID, err)
+	}
+	return rec
+}
+
+// runningRecord returns a valid CREATED -> RUNNING transition of rec.
+func runningRecord(rec domain.RunRecord) domain.RunRecord {
+	out := rec
+	out.Status = domain.RunStatusRunning
+	out.UpdatedAt = rec.CreatedAt.Add(time.Minute)
+	out.Lease = &domain.Lease{
+		Holder:          "holder-1",
+		AcquiredAt:      rec.CreatedAt,
+		LastHeartbeatAt: rec.CreatedAt.Add(time.Minute),
+		ExpiresAt:       rec.CreatedAt.Add(time.Hour),
+		Generation:      1,
+	}
+	return out
+}
+
+func testEvent(seq uint64) domain.RunEvent {
+	return domain.RunEvent{
+		Seq:      seq,
+		TS:       testTime(),
+		Type:     domain.RunEventLeaseHeartbeat,
+		Detail:   "heartbeat ok",
+		Redacted: true,
+	}
+}
+
+// requireKind asserts that err is a *Error carrying the wanted domain kind.
+func requireKind(t *testing.T, err error, want domain.ErrorKind) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want kind %q", want)
+	}
+	var storeErr *Error
+	if !errors.As(err, &storeErr) {
+		t.Fatalf("err type = %T, want *Error (err=%v)", err, err)
+	}
+	if storeErr.Kind != want {
+		t.Fatalf("kind = %q, want %q (err=%v)", storeErr.Kind, want, err)
+	}
+}
+
+// runDirOnDisk returns the on-disk path of one run directory for tests that
+// need to plant raw fixtures.
+func runDirOnDisk(root, id string) string { return filepath.Join(root, runsDirName, id) }
+
+// readRunFile reads one file inside the test run directory through the
+// store's os.Root, avoiding host-path file reads in tests.
+func readRunFile(t *testing.T, s *Store, name string) []byte {
+	t.Helper()
+	data, err := s.root.ReadFile(path.Join(runsDirName, testRunID, name))
+	if err != nil {
+		t.Fatalf("root.ReadFile(%q) = %v, want nil", name, err)
+	}
+	return data
+}
+
+// requireNoTempFiles asserts that no atomic-write temp file was left behind.
+func requireNoTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q) = %v, want nil", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), tempFilePrefix) {
+			t.Fatalf("leftover temp file %q in run directory", e.Name())
+		}
+	}
+}
