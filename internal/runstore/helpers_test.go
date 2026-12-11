@@ -35,7 +35,7 @@ func newTestStore(t *testing.T, opts Options) (*Store, string) {
 	// leaving the removal to TempDir would make tests intermittently fail on
 	// this platform for reasons unrelated to the store. No sleeps are used.
 	t.Cleanup(func() {
-		_ = s.Close()
+		_ = s.Close(testBackground)
 		_ = os.RemoveAll(filepath.Join(root, runsDirName))
 	})
 	return s, root

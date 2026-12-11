@@ -45,6 +45,12 @@ const (
 	ErrorKindInvalidRecord     ErrorKind = "INVALID_RECORD"
 	ErrorKindRunExists         ErrorKind = "RUN_EXISTS"
 	ErrorKindStoreIOFailed     ErrorKind = "STORE_IO_FAILED"
+
+	// ErrorKindStoreClosed is returned by every run-store operation once its
+	// Store has been closed, so a caller that holds a stale handle gets a
+	// classified failure instead of an unclassified filesystem error from a
+	// closed state root.
+	ErrorKindStoreClosed ErrorKind = "STORE_CLOSED"
 )
 
 // opRun is the stable operation name used by classified run failures.

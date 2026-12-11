@@ -123,7 +123,7 @@ func TestOpenRejectsStateRootInsideRepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(outside) = %v, want nil", err)
 	}
-	if err := s.Close(); err != nil {
+	if err := s.Close(testBackground); err != nil {
 		t.Fatalf("Close = %v, want nil", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestOpenCreatesRootAndRunsDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open = %v, want nil", err)
 	}
-	defer func() { _ = s.Close() }()
+	defer func() { _ = s.Close(testBackground) }()
 	for _, rel := range []string{".", "runs"} {
 		info, err := os.Stat(filepath.Join(root, rel))
 		if err != nil {
@@ -290,7 +290,7 @@ func TestOpenTightensPreExistingDirectoryModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(func() { _ = s.Close(testBackground) })
 
 	// A run directory that already existed is recreated through the store on
 	// first use, which must also tighten it.

@@ -198,6 +198,36 @@ directory acquired by another holder.
 Lock ordering is fixed: acquire, then read/append/write and sync, then
 release. Caller resource code never runs while a lock is held.
 
+A slot is discarded once nothing is queued on it: the entry carries a waiter
+count, a release with no waiter removes the slot from the map, and a release
+with a waiter hands the token back instead. The slot map is therefore bounded
+by concurrency, not by the number of runs a long-lived store ever touched.
+
+### Closing the store
+
+`Store.Close(ctx)` shuts the state root down in three ordered steps: reject
+new operations, wait for the operations already in flight, then close the root.
+
+- Every public operation admits itself once, under the store mutex, before its
+  first filesystem use. `Close` sets `closed` under the same mutex, so no
+  admission can start once `Close` has begun; that is what makes waiting on
+  the in-flight group safe, and it is why a closed store answers
+  `STORE_CLOSED` instead of an unclassified error from a closed root.
+- The drain is bounded by `ctx`. A `Close` that times out returns the
+  classified context failure and leaves the root open. `closed` is never
+  reset, so new work is rejected from the first `Close` onward and a store
+  never re-opens; a later `Close` retries the drain and releases the root.
+- The root itself is closed exactly once. A `Close` performed concurrently
+  with operations, or another `Close`, is still safe, and a duplicate `Close`
+  on a drained store is a no-op.
+- `WithLock` transfers its admission to the returned handle, so `Close` waits
+  for a caller's whole held critical section rather than only for the
+  acquisition.
+
+`Close` therefore never cuts a critical section in half, and never leaks a
+lock slot: the shutdown path is exercised by hooking the append boundary so
+one operation is provably still in flight when `Close` starts waiting.
+
 ### Errors
 
 `runstore.Error{Kind, Op, Detail, Err}` wraps exactly one cause, and its
@@ -214,6 +244,7 @@ later PRs:
 | Size, line, or event-count bound exceeded | `CAPTURE_LIMIT` |
 | Filesystem I/O failure, permission failure, sync/rename/close failure | `STORE_IO_FAILED` |
 | Context cancellation or deadline | `CANCELLED`, `TIMEOUT` |
+| Operation on a closed store | `STORE_CLOSED` |
 
 Corruption and I/O failure are deliberately distinct kinds: a later reconciler
 must act on `INVALID_RECORD` and must never treat an `MALFORMED_OUTPUT` I/O
@@ -241,6 +272,9 @@ the public API.
 | Symlinked run dir, record, or lock-as-file | Rejected, never followed |
 | Leftover temp file | Ignored by readers, never parsed |
 | Oversized record or line | Bound failure before writing |
+| Close with in-flight work | Drain, then close; never a cut critical section |
+| Close that cannot drain in time | `TIMEOUT`, new work already rejected, root retriable |
+| Operation after close | `STORE_CLOSED`, never an unclassified filesystem error |
 
 ## Non-goals
 

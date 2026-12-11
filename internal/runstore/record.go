@@ -14,6 +14,10 @@ import (
 // the record size bound.
 func (s *Store) WriteRecord(ctx context.Context, runID string, rec domain.RunRecord) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opWriteRecord); err != nil {
+		return err
+	}
+	defer s.release()
 	id, err := validateRunID(opWriteRecord, runID)
 	if err != nil {
 		return err
@@ -53,6 +57,10 @@ func (s *Store) WriteRecord(ctx context.Context, runID string, rec domain.RunRec
 // RECORD_NOT_FOUND rather than a silently created run directory.
 func (s *Store) CreateRun(ctx context.Context, rec domain.RunRecord) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opCreateRun); err != nil {
+		return err
+	}
+	defer s.release()
 	id, err := validateRunID(opCreateRun, rec.RunID)
 	if err != nil {
 		return err
@@ -162,6 +170,10 @@ func (s *Store) requireRunDirAndRecord(id string) (string, error) {
 // record is never returned with a nil error.
 func (s *Store) ReadRecord(ctx context.Context, runID string) (domain.RunRecord, error) {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opReadRecord); err != nil {
+		return domain.RunRecord{}, err
+	}
+	defer s.release()
 	id, err := validateRunID(opReadRecord, runID)
 	if err != nil {
 		return domain.RunRecord{}, err

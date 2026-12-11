@@ -90,10 +90,18 @@ func TestPublicAPISmoke(t *testing.T) {
 		t.Fatalf("ValidateStateRoot(root, repo) = %v, want nil", err)
 	}
 
-	if err := s.Close(); err != nil {
+	if err := s.Close(externalBackground); err != nil {
 		t.Fatalf("Close = %v, want nil", err)
 	}
-	if err := s.Close(); err != nil {
+	if err := s.Close(externalBackground); err != nil {
 		t.Fatalf("second Close = %v, want nil (idempotent)", err)
+	}
+
+	// A closed store fails classified on a stale handle rather than with an
+	// unclassified error from the closed state root.
+	_, err = s.ReadRecord(externalBackground, id)
+	var closedErr *runstore.Error
+	if !errors.As(err, &closedErr) || closedErr.Kind != domain.ErrorKindStoreClosed {
+		t.Fatalf("ReadRecord after Close: kind = %v, want %q", err, domain.ErrorKindStoreClosed)
 	}
 }
