@@ -84,6 +84,51 @@ underlying domain kind is `INVALID_RUN_ID`, because durable state that fails
 validation is corrupt rather than caller input. A zero-value record is never
 returned with a nil error.
 
+### Transactional mutation
+
+`Store.Mutate(ctx, runID, fn)` runs `fn` while the per-run lock is held and is
+the only way to compose more than one durable write atomically. The public
+methods each acquire and release the lock themselves, so two calls cannot
+span a critical section, and calling them from `fn` deadlocks on the
+in-process token.
+
+Mutate guarantees an atomic critical section, not a rollback: each write is
+atomic, no other process can interleave a partial group, and a write that
+completed stays durable when a later step fails, because each durable write
+is a completed rename. A caller that needs "both or neither" reads the
+current record first and writes it back if a later step fails.
+
+`RunLock` is not reentrant. Go cannot attribute a blocked acquisition to a
+caller, so a re-entrant call deadlocks rather than erroring; every public
+method takes a `context.Context` so the wait can be cancelled. `fn` must not
+close run resources: a cleanup failure under the lock would block the state
+machine instead of reaching a terminal outcome.
+
+### Bounded ledger reads
+
+The append path derives its view of the ledger from bounded head and tail
+reads, so appending is O(1) in the size of the ledger instead of O(n) in the
+number of retained events. Two files are read at most `maxEventBytes + 2`
+bytes each, which always contains a legal first and last line.
+
+`parseLedgerLine` is the single definition of an acceptable ledger line and
+is shared by the read path and the bounded readers, so the append path cannot
+accept a shape `ReadEvents` would reject. The head and tail lines are also
+validated against the full domain contract, so a zero sequence, an unknown
+type, or an unredacted line at either end fails the append.
+
+The trade-off is documented rather than hidden: the append path validates the
+first and last line of each file and not their interior, while `ReadEvents`
+parses and strictly validates every retained line and fails closed. Corrupt
+bytes in the middle are therefore still detected on every read and on any
+append that rotates, and a batch of appends no longer pays O(n) to validate
+unaffected history each time.
+
+Rotation is keyed on `ActiveCount`, derived from the first and last
+sequences, so it triggers at exactly the same boundary as a full parse. The
+previous ledger must end exactly one sequence below the active ledger's first
+entry, or the append is refused.
+
 ### Event ledger
 
 `events.jsonl` is append-only:
@@ -150,7 +195,7 @@ later PRs:
 | Corrupt or malformed durable document, invalid event/log | `INVALID_RECORD` |
 | Caller-supplied record that fails validation on write | underlying domain kind |
 | Size, line, or event-count bound exceeded | `CAPTURE_LIMIT` |
-| Filesystem I/O failure, permission failure, sync/rename/close failure | `MALFORMED_OUTPUT` |
+| Filesystem I/O failure, permission failure, sync/rename/close failure | `STORE_IO_FAILED` |
 | Context cancellation or deadline | `CANCELLED`, `TIMEOUT` |
 
 Corruption and I/O failure are deliberately distinct kinds: a later reconciler

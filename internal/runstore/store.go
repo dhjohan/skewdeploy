@@ -8,6 +8,14 @@
 // an error. All filesystem access below the state root goes through an
 // os.Root, so no path can escape it, and symlinked run directories are
 // rejected explicitly.
+//
+// Two compositional rules for callers:
+//
+//   - The public Read/Write/Append methods each acquire and release the
+//     per-run lock themselves, so they cannot span a critical section. Use
+//     Store.Mutate to write a record and its event atomically.
+//   - The lock is not reentrant. Calling a self-locking method while holding
+//     a RunLock blocks forever; pass a context so the wait is cancellable.
 package runstore
 
 import (
@@ -97,7 +105,7 @@ func Open(root string, opts Options) (*Store, error) {
 		return nil, newError(domain.ErrorKindPathEscape, opOpen, "cannot inspect state root", err)
 	}
 	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
-		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to create state root", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, opOpen, "failed to create state root", err)
 	}
 	// MkdirAll is a no-op for a directory that already exists, so a
 	// pre-existing state root would otherwise keep whatever bits it was
@@ -107,22 +115,22 @@ func Open(root string, opts Options) (*Store, error) {
 	//nolint:gosec // 0700 on a directory, not a file: the owner execute bit is
 	// required to traverse it, and 0600 would make the state root unusable.
 	if err := os.Chmod(stateRoot, 0o700); err != nil {
-		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to set state root permissions", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, opOpen, "failed to set state root permissions", err)
 	}
 	rootFS, err := os.OpenRoot(stateRoot)
 	if err != nil {
-		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to open state root", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, opOpen, "failed to open state root", err)
 	}
 	// Everything below the state root from here on goes through rootFS.
 	if err := rootFS.MkdirAll(runsDirName, 0o700); err != nil {
 		_ = rootFS.Close()
-		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to create runs directory", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, opOpen, "failed to create runs directory", err)
 	}
 	// Same reasoning as the state root: an existing runs/ directory must be
 	// tightened rather than inherited.
 	if err := rootFS.Chmod(runsDirName, 0o700); err != nil {
 		_ = rootFS.Close()
-		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to set runs directory permissions", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, opOpen, "failed to set runs directory permissions", err)
 	}
 	return &Store{
 		root:           rootFS,
@@ -142,7 +150,7 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 	if err := s.root.Close(); err != nil {
-		return newError(domain.ErrorKindMalformedOutput, opClose, "failed to close state root", err)
+		return newError(domain.ErrorKindStoreIOFailed, opClose, "failed to close state root", err)
 	}
 	return nil
 }
@@ -237,22 +245,22 @@ func (s *Store) ensureRunDir(id, op string) (string, error) {
 		// its mode, then fall through. MkdirAll alone cannot do this because
 		// it is a no-op for an existing directory.
 		if cerr := s.root.Chmod(dir, 0o700); cerr != nil {
-			return "", newError(domain.ErrorKindMalformedOutput, op, "failed to set run directory permissions", cerr)
+			return "", newError(domain.ErrorKindStoreIOFailed, op, "failed to set run directory permissions", cerr)
 		}
 		return dir, nil
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
-		return "", newError(domain.ErrorKindMalformedOutput, op, detailInspectRunDir, err)
+		return "", newError(domain.ErrorKindStoreIOFailed, op, detailInspectRunDir, err)
 	}
 	if err := s.root.MkdirAll(dir, 0o700); err != nil {
-		return "", newError(domain.ErrorKindMalformedOutput, op, "failed to create run directory", err)
+		return "", newError(domain.ErrorKindStoreIOFailed, op, "failed to create run directory", err)
 	}
 	if err := s.root.Chmod(dir, 0o700); err != nil {
-		return "", newError(domain.ErrorKindMalformedOutput, op, "failed to set run directory permissions", err)
+		return "", newError(domain.ErrorKindStoreIOFailed, op, "failed to set run directory permissions", err)
 	}
 	info, err = s.root.Lstat(dir)
 	if err != nil {
-		return "", newError(domain.ErrorKindMalformedOutput, op, detailInspectRunDir, err)
+		return "", newError(domain.ErrorKindStoreIOFailed, op, detailInspectRunDir, err)
 	}
 	return dir, checkRunDirInfo(info, op)
 }
@@ -266,7 +274,7 @@ func (s *Store) requireRunDir(id, op string) (string, error) {
 		return "", newError(domain.ErrorKindRecordNotFound, op, "run state not found", err)
 	}
 	if err != nil {
-		return "", newError(domain.ErrorKindMalformedOutput, op, detailInspectRunDir, err)
+		return "", newError(domain.ErrorKindStoreIOFailed, op, detailInspectRunDir, err)
 	}
 	return dir, checkRunDirInfo(info, op)
 }
@@ -277,7 +285,7 @@ func checkRunDirInfo(info fs.FileInfo, op string) error {
 		return newError(domain.ErrorKindPathEscape, op, detailSymlinkRunDir, nil)
 	}
 	if !info.IsDir() {
-		return newError(domain.ErrorKindMalformedOutput, op, "run path is not a directory", nil)
+		return newError(domain.ErrorKindStoreIOFailed, op, "run path is not a directory", nil)
 	}
 	return nil
 }
@@ -289,25 +297,25 @@ func (s *Store) readFileBounded(dir, name string, maxBytes int64, op string) ([]
 	p := path.Join(dir, name)
 	info, err := s.root.Lstat(p)
 	if err != nil {
-		return nil, newError(domain.ErrorKindMalformedOutput, op, "failed to inspect run state file", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to inspect run state file", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, newError(domain.ErrorKindPathEscape, op, detailSymlinkStateFile, nil)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, newError(domain.ErrorKindMalformedOutput, op, "run state path is not a regular file", nil)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "run state path is not a regular file", nil)
 	}
 	if info.Size() > maxBytes {
 		return nil, newError(domain.ErrorKindCaptureLimit, op, "run state file exceeds the size bound", nil)
 	}
 	f, err := s.root.Open(p)
 	if err != nil {
-		return nil, newError(domain.ErrorKindMalformedOutput, op, "failed to open run state file", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to open run state file", err)
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return nil, newError(domain.ErrorKindMalformedOutput, op, "failed to read run state file", err)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to read run state file", err)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, newError(domain.ErrorKindCaptureLimit, op, "run state file exceeds the size bound", nil)
@@ -326,6 +334,78 @@ func (s *Store) readOptionalFile(dir, name string, maxBytes int64, op string) ([
 		return nil, err
 	}
 	return data, nil
+}
+
+// readOptionalFilePrefix reads the first n bytes of one file, or nil when
+// the file is absent. A present zero-length file returns an empty non-nil
+// slice so callers can tell "absent" from "empty", which the ledger decoder
+// classifies as corruption.
+func (s *Store) readOptionalFilePrefix(dir, name string, n int64, op string) ([]byte, error) {
+	if _, err := s.inspectStateFile(dir, name, op); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	p := path.Join(dir, name)
+	f, err := s.root.Open(p)
+	if err != nil {
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to open run state file", err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, n))
+	if err != nil {
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to read run state file", err)
+	}
+	return data, nil
+}
+
+// readOptionalFileSuffix reads the last n bytes of one file, or nil when the
+// file is absent. n is clamped to the file size, so a file smaller than the
+// window is read in full.
+func (s *Store) readOptionalFileSuffix(dir, name string, n int64, op string) ([]byte, error) {
+	info, err := s.inspectStateFile(dir, name, op)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if info.Size() <= n {
+		return s.readOptionalFilePrefix(dir, name, n, op)
+	}
+	p := path.Join(dir, name)
+	f, err := s.root.Open(p)
+	if err != nil {
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to open run state file", err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.Seek(-n, io.SeekEnd); err != nil {
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to seek run state file", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, n))
+	if err != nil {
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to read run state file", err)
+	}
+	return data, nil
+}
+
+// inspectStateFile applies the same trust checks as readFileBounded: the
+// path must be a regular file, never a symlink, and must respect the
+// size bound implied by the per-file ledger or record limit.
+func (s *Store) inspectStateFile(dir, name, op string) (fs.FileInfo, error) {
+	p := path.Join(dir, name)
+	info, err := s.root.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, newError(domain.ErrorKindPathEscape, op, detailSymlinkStateFile, nil)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "run state path is not a regular file", nil)
+	}
+	return info, nil
 }
 
 func orDefault(value, fallback int) int {

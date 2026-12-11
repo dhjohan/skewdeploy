@@ -13,4 +13,5 @@ const (
 	opLock         = "runstore lock"
 	opUnlock       = "runstore unlock"
 	opAtomicWrite  = "runstore atomic-write"
+	opMutate       = "runstore mutate"
 )
