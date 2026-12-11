@@ -18,7 +18,12 @@ import (
 // number (1 when the log is empty), must be marked redacted, its detail must
 // fit domain.MaxEventDetailLen, and its encoded line must fit the per-line
 // size bound.
-func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent) error {
+//
+// The append is fenced against the durable lease, so a writer whose lease was
+// reclaimed gets STALE_LEASE instead of appending into a run it no longer
+// owns. Fencing reads the record, which supersedes the earlier stat-only
+// record check: ownership cannot be verified without the stored lease.
+func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lease, e domain.RunEvent) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	if err := s.admit(opAppendEvent); err != nil {
 		return err
@@ -34,7 +39,7 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent
 	if err != nil {
 		return err
 	}
-	aerr := s.appendLocked(id, e)
+	aerr := s.appendLocked(id, lease, e)
 	uerr := lock.Unlock()
 	if aerr != nil {
 		return aerr
@@ -45,12 +50,17 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent
 // appendLocked performs the append while the per-run lock is held by the
 // caller. The run's record must already exist: an event is a fact about a run,
 // so appending one for a run that was never created is RECORD_NOT_FOUND
-// rather than a silently created run directory.
-func (s *Store) appendLocked(id string, e domain.RunEvent) error {
-	dir, err := s.requireRunDirAndRecord(id, opAppendEvent)
+// rather than a silently created run directory. The record also carries the
+// durable lease the append is fenced against.
+func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent) error {
+	rec, err := s.readRecordLocked(id)
 	if err != nil {
 		return err
 	}
+	if err := fencedWriteGuard(rec.Lease, lease, s.now(), opAppendEvent); err != nil {
+		return err
+	}
+	dir := runDir(id)
 	state, err := s.ledgerState(dir)
 	if err != nil {
 		return err
@@ -329,12 +339,15 @@ func (s *Store) ReadEvents(ctx context.Context, runID string) ([]domain.RunEvent
 	if err != nil {
 		return nil, err
 	}
-	lock, err := s.withLock(ctx, id, opReadEvents, false)
+	lock, err := s.readLock(ctx, id, opReadEvents)
 	if err != nil {
 		return nil, err
 	}
 	events, rerr := s.readEventsLocked(id)
-	uerr := lock.Unlock()
+	var uerr error
+	if lock != nil {
+		uerr = lock.Unlock()
+	}
 	if rerr != nil {
 		return nil, rerr
 	}

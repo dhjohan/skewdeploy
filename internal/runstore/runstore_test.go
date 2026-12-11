@@ -30,7 +30,7 @@ func TestPublicAPISmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRunRecord = %v, want nil", err)
 	}
-	if err := s.WriteRecord(externalBackground, id, rec); err != nil {
+	if err := s.WriteRecord(externalBackground, id, nil, rec); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
 	got, err := s.ReadRecord(externalBackground, id)
@@ -48,7 +48,7 @@ func TestPublicAPISmoke(t *testing.T) {
 		Detail:   "created",
 		Redacted: true,
 	}
-	if err := s.AppendEvent(externalBackground, id, event); err != nil {
+	if err := s.AppendEvent(externalBackground, id, nil, event); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	events, err := s.ReadEvents(externalBackground, id)
@@ -72,12 +72,27 @@ func TestPublicAPISmoke(t *testing.T) {
 
 	// Repair is part of the external surface too: a healthy ledger is a
 	// no-op that reports the retained sequence as the resume point.
-	repair, err := s.RepairLedger(externalBackground, id)
+	repair, err := s.RepairLedger(externalBackground, id, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger = %v, want nil", err)
 	}
 	if repair.LastSeq != 1 || repair.TruncatedBytes != 0 || repair.RemovedActive {
 		t.Fatalf("repair = %+v, want a no-op retaining seq 1", repair)
+	}
+
+	// The lease lifecycle is external surface too: acquire, renew, release.
+	lease, err := s.AcquireLease(externalBackground, id, "holder-1", time.Hour)
+	if err != nil {
+		t.Fatalf("AcquireLease = %v, want nil", err)
+	}
+	if lease.Generation != 1 || lease.Holder != "holder-1" {
+		t.Fatalf("lease = %+v, want generation 1 holder-1", lease)
+	}
+	if err := s.Heartbeat(externalBackground, id, lease, time.Hour); err != nil {
+		t.Fatalf("Heartbeat = %v, want nil", err)
+	}
+	if err := s.ReleaseLease(externalBackground, id, lease); err != nil {
+		t.Fatalf("ReleaseLease = %v, want nil", err)
 	}
 
 	// Public errors are classified and never contain the state root.

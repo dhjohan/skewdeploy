@@ -18,7 +18,7 @@ func TestAppendEventContiguousSequence(t *testing.T) {
 	id := testRunID
 	const n = 5
 	for seq := uint64(1); seq <= n; seq++ {
-		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(seq=%d) = %v, want nil", seq, err)
 		}
 	}
@@ -52,12 +52,12 @@ func TestAppendEventRejectsDuplicateAndSkippedSeq(t *testing.T) {
 	s, _ := newTestStore(t, Options{})
 	seedRunRecord(t, s)
 	id := testRunID
-	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, id, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent(1) = %v, want nil", err)
 	}
-	requireKind(t, s.AppendEvent(testBackground, id, testEvent(1)), domain.ErrorKindInvalidRecord)
-	requireKind(t, s.AppendEvent(testBackground, id, testEvent(3)), domain.ErrorKindInvalidRecord)
-	requireKind(t, s.AppendEvent(testBackground, id, testEvent(0)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, nil, testEvent(1)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, nil, testEvent(3)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, nil, testEvent(0)), domain.ErrorKindInvalidRecord)
 
 	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
@@ -77,11 +77,11 @@ func TestAppendEventRejectsUnredactedAndOversizedDetail(t *testing.T) {
 
 	unredacted := testEvent(1)
 	unredacted.Redacted = false
-	requireKind(t, s.AppendEvent(testBackground, id, unredacted), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, nil, unredacted), domain.ErrorKindInvalidRecord)
 
 	oversized := testEvent(1)
 	oversized.Detail = strings.Repeat("x", domain.MaxEventDetailLen+1)
-	requireKind(t, s.AppendEvent(testBackground, id, oversized), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, nil, oversized), domain.ErrorKindInvalidRecord)
 
 	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
@@ -97,7 +97,7 @@ func TestAppendEventRejectsOversizedEncodedLine(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{MaxEventBytes: 64})
 	seedRunRecord(t, s)
-	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(1)), domain.ErrorKindCaptureLimit)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(1)), domain.ErrorKindCaptureLimit)
 }
 
 func TestEventRotationKeepsTwoBoundedContiguousFiles(t *testing.T) {
@@ -108,7 +108,7 @@ func TestEventRotationKeepsTwoBoundedContiguousFiles(t *testing.T) {
 	id := testRunID
 	const n = 7
 	for seq := uint64(1); seq <= n; seq++ {
-		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(seq=%d) = %v, want nil", seq, err)
 		}
 	}
@@ -156,12 +156,12 @@ func TestRotationFailureKeepsOldLogReadableAndSequenceIntact(t *testing.T) {
 	s, _ := newTestStore(t, Options{MaxEvents: 1})
 	seedRunRecord(t, s)
 	id := testRunID
-	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, id, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent(1) = %v, want nil", err)
 	}
 
 	s.beforeRotate = func() error { return errors.New("injected rotation fault") }
-	err := s.AppendEvent(testBackground, id, testEvent(2))
+	err := s.AppendEvent(testBackground, id, nil, testEvent(2))
 	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 
 	// The failed rotation must not damage the old log or the sequence.
@@ -179,7 +179,7 @@ func TestRotationFailureKeepsOldLogReadableAndSequenceIntact(t *testing.T) {
 
 	// Once the fault is gone the append succeeds and the sequence continues.
 	s.beforeRotate = nil
-	if err := s.AppendEvent(testBackground, id, testEvent(2)); err != nil {
+	if err := s.AppendEvent(testBackground, id, nil, testEvent(2)); err != nil {
 		t.Fatalf("AppendEvent(2) after clearing fault = %v, want nil", err)
 	}
 	events, rerr = s.ReadEvents(testBackground, id)
@@ -248,13 +248,13 @@ func TestReadEventsCorruptLedgerIsClassifiedError(t *testing.T) {
 			// The fixture plants a ledger without a record, so seed one now:
 			// the append assertion below pins corruption classification, not
 			// the record-before-events guard.
-			if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
+			if err := s.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
 				t.Fatalf("seed WriteRecord = %v, want nil", err)
 			}
 
 			// Appending onto the corrupt log must fail and leave it unchanged.
 			before := readRunFile(t, s, eventsFileName)
-			requireKind(t, s.AppendEvent(testBackground, id, testEvent(2)), domain.ErrorKindInvalidRecord)
+			requireKind(t, s.AppendEvent(testBackground, id, nil, testEvent(2)), domain.ErrorKindInvalidRecord)
 			after := readRunFile(t, s, eventsFileName)
 			if string(before) != string(after) {
 				t.Fatalf("corrupt ledger was modified by a failed append")

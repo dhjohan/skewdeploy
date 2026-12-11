@@ -87,12 +87,14 @@ context, then closes the root, while reclaiming per-run lock slots so a
 long-lived store's map is bounded by concurrency rather than by runs touched;
 and the deterministic, idempotent `RepairLedger`, which recovers a crash-torn
 ledger tail by dropping at most one incomplete final line and validating the
-retained history with the same code the read path uses.
+retained history with the same code the read path uses; and the lease layer —
+`AcquireLease`, `Heartbeat`, and generation-fenced writes on every mutating
+path, with stale-lock reclamation gated on the durable lease and reads that
+stay inspectable after a crash.
 
-Still open in dependency order: lease with generation as a fencing token,
-heartbeat, and stale-lock reclamation; then `internal/run` plus the
-`skewdeploy run create` and `inspect` CLI surface. The ledger-tail repair and
-the lease work are fault findings on the store primitives, not new product
+Still open: `internal/run` plus the `skewdeploy run create` and `inspect` CLI
+surface, consuming the store primitives above. The ledger-tail repair and the
+lease work are fault findings on the store primitives, not new product
 behaviour.
 
 ## 4. Execution detail (your steps, hardened by as-built mechanics)

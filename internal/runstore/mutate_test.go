@@ -23,18 +23,27 @@ func TestMutateHoldsTheRunLockForTheWholeTransaction(t *testing.T) {
 	t.Cleanup(func() { _ = other.Close(testBackground) })
 
 	id := testRunID
+	if err := s.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+	lease := acquireTestLease(t, s, id)
 	inside := make(chan struct{})
 	release := make(chan struct{})
 
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Mutate(testBackground, id, func(tx *RunTx) error {
-			rec := testRecord(t, id)
+		done <- s.Mutate(testBackground, id, lease, func(tx *RunTx) error {
+			rec, err := tx.ReadRecord()
+			if err != nil {
+				return err
+			}
 			next := runningRecord(rec)
 			if err := tx.WriteRecord(next); err != nil {
 				return err
 			}
-			if err := tx.AppendEvent(testEvent(1)); err != nil {
+			// Seq 1 is the acquisition's own audit event, so the transaction's
+			// first event is seq 2.
+			if err := tx.AppendEvent(testEvent(2)); err != nil {
 				return err
 			}
 			// Signal that we are inside the critical section, then wait so
@@ -47,7 +56,7 @@ func TestMutateHoldsTheRunLockForTheWholeTransaction(t *testing.T) {
 
 	<-inside
 	// A second store must not be able to enter this run while fn is running.
-	if err := other.AppendEvent(testBackground, id, testEvent(1)); err == nil {
+	if err := other.AppendEvent(testBackground, id, nil, testEvent(1)); err == nil {
 		t.Fatal("second store appended during an open transaction, want STORE_LOCKED")
 	} else {
 		requireKind(t, err, domain.ErrorKindStoreLocked)
@@ -68,8 +77,8 @@ func TestMutateHoldsTheRunLockForTheWholeTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
-	if len(events) != 1 || events[0].Seq != 1 {
-		t.Fatalf("events = %+v, want exactly [seq 1]", events)
+	if len(events) != 2 || events[0].Seq != 1 || events[1].Seq != 2 {
+		t.Fatalf("events = %+v, want the acquire audit event at seq 1 and the transaction event at seq 2", events)
 	}
 }
 
@@ -82,12 +91,13 @@ func TestMutateCriticalSectionIsAtomic(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{})
 	id := testRunID
-	if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
+	if err := s.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
 		t.Fatalf("seed WriteRecord = %v, want nil", err)
 	}
+	lease := acquireTestLease(t, s, id)
 
 	attempt := func(failOn int, seq uint64) error {
-		return s.Mutate(testBackground, id, func(tx *RunTx) error {
+		return s.Mutate(testBackground, id, lease, func(tx *RunTx) error {
 			// Read first so a later failure can be compensated.
 			previous, err := tx.ReadRecord()
 			if err != nil {
@@ -113,7 +123,7 @@ func TestMutateCriticalSectionIsAtomic(t *testing.T) {
 		})
 	}
 
-	if err := attempt(2, 1); err == nil {
+	if err := attempt(2, 2); err == nil {
 		t.Fatal("Mutate with an injected failure succeeded, want an error")
 	}
 	_ = errors.New
@@ -132,12 +142,12 @@ func TestMutateCriticalSectionIsAtomic(t *testing.T) {
 	// appended before the failure is still durable: an append cannot be
 	// un-appended. The caller's job was to leave a *consistent* pair, which
 	// it did: the run is back to CREATED with one recorded attempt, not
-	// silently RUNNING.
-	if len(events) != 1 || events[0].Seq != 1 {
-		t.Fatalf("events = %+v, want the single attempted event", events)
+	// silently RUNNING. Seq 1 is the acquisition's own audit event.
+	if len(events) != 2 || events[0].Seq != 1 || events[1].Seq != 2 {
+		t.Fatalf("events = %+v, want the acquire audit event and the attempted event", events)
 	}
 
-	if err := attempt(0, 2); err != nil {
+	if err := attempt(0, 3); err != nil {
 		t.Fatalf("Mutate = %v, want nil", err)
 	}
 	rec, err = s.ReadRecord(testBackground, id)
@@ -151,8 +161,8 @@ func TestMutateCriticalSectionIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
-	if len(events) != 2 || events[0].Seq != 1 || events[1].Seq != 2 {
-		t.Fatalf("events = %+v, want seqs 1 and 2", events)
+	if len(events) != 3 || events[0].Seq != 1 || events[1].Seq != 2 || events[2].Seq != 3 {
+		t.Fatalf("events = %+v, want contiguous seqs 1, 2 and 3", events)
 	}
 }
 
@@ -170,7 +180,7 @@ func TestMutateContextCancelReturnsClassifiedError(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(testBackground)
 	cancel()
-	err = s.Mutate(ctx, id, func(tx *RunTx) error {
+	err = s.Mutate(ctx, id, nil, func(tx *RunTx) error {
 		t.Fatal("fn must not run when the context is already cancelled")
 		return nil
 	})
@@ -201,8 +211,8 @@ func TestPublicMethodsAcceptContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(testBackground)
 	cancel()
-	requireKind(t, s.WriteRecord(ctx, id, testRecord(t, id)), domain.ErrorKindCancelled)
-	requireKind(t, s.AppendEvent(ctx, id, testEvent(1)), domain.ErrorKindCancelled)
+	requireKind(t, s.WriteRecord(ctx, id, nil, testRecord(t, id)), domain.ErrorKindCancelled)
+	requireKind(t, s.AppendEvent(ctx, id, nil, testEvent(1)), domain.ErrorKindCancelled)
 	if _, err := s.ReadRecord(ctx, id); err == nil {
 		t.Fatal("ReadRecord with a cancelled context succeeded, want CANCELLED")
 	} else {
@@ -220,7 +230,7 @@ func TestPublicMethodsAcceptContext(t *testing.T) {
 		t.Fatalf("Unlock = %v, want nil", err)
 	}
 	//nolint:staticcheck // SA1012: passing a nil context is the documented tolerance being asserted here.
-	if err := s.WriteRecord(nil, id, testRecord(t, id)); err != nil {
+	if err := s.WriteRecord(nil, id, nil, testRecord(t, id)); err != nil {
 		t.Fatalf("WriteRecord(nil ctx) = %v, want nil", err)
 	}
 	//nolint:staticcheck // SA1012: same deliberate nil-context tolerance as above.
@@ -233,7 +243,7 @@ func TestMutateRejectsInvalidRunID(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
-	err := s.Mutate(testBackground, "../escape", func(tx *RunTx) error {
+	err := s.Mutate(testBackground, "../escape", nil, func(tx *RunTx) error {
 		t.Fatal("fn must not run for an invalid run id")
 		return nil
 	})
@@ -249,7 +259,7 @@ func TestMutateLeavesNoTempFilesAcrossSequentialTransactions(t *testing.T) {
 	s, root := newTestStore(t, Options{MaxEvents: 3})
 	id := testRunID
 
-	err := s.Mutate(testBackground, id, func(tx *RunTx) error {
+	err := s.Mutate(testBackground, id, nil, func(tx *RunTx) error {
 		// The record is created inside the same critical section, so this
 		// transaction is also the record-before-events happy path.
 		if err := tx.WriteRecord(testRecord(t, id)); err != nil {

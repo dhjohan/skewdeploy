@@ -16,4 +16,7 @@ const (
 	opAtomicWrite  = "runstore atomic-write"
 	opMutate       = "runstore mutate"
 	opRepairLedger = "runstore repair-ledger"
+	opAcquireLease = "runstore acquire-lease"
+	opHeartbeat    = "runstore heartbeat"
+	opReleaseLease = "runstore release-lease"
 )

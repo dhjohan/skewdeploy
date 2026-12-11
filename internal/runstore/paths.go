@@ -38,6 +38,18 @@ func runDir(runID string) string { return path.Join(runsDirName, runID) }
 // lockDirPath returns the root-relative path of the cross-process lock.
 func lockDirPath(runID string) string { return path.Join(runsDirName, runID, lockDirName) }
 
+// reclaimedLockPath returns a unique path to move a stale lock directory
+// aside to during lease reclamation. Moving it aside is what lets one
+// reclaimer prove it removed the original: a contender that loses the rename
+// race sees the source path gone and must win the subsequent Mkdir instead.
+func reclaimedLockPath(runID string) (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return path.Join(runDir(runID), lockDirName+".reclaim-"+hex.EncodeToString(b[:])), nil
+}
+
 // tempFileName returns a fresh, unpredictable temp file name for one atomic
 // write attempt inside a run directory. The caller creates it with
 // O_CREATE|O_EXCL so the name can never collide with an existing file.

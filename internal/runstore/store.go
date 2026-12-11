@@ -16,6 +16,11 @@
 //     Store.Mutate to write a record and its event atomically.
 //   - The lock is not reentrant. Calling a self-locking method while holding
 //     a RunLock blocks forever; pass a context so the wait is cancellable.
+//   - Every mutating operation is fenced against the lease stored in the
+//     run's record: pass the lease returned by AcquireLease, or nil when the
+//     run was never leased. A writer whose generation has moved on gets
+//     STALE_LEASE instead of writing into a run it no longer owns. Reads
+//     take no lease.
 //   - Close(ctx) rejects new operations first, waits for the operations
 //     already in flight, and only then closes the state root. It never cuts a
 //     critical section in half, and a store never re-opens. A Close that
@@ -33,6 +38,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -77,6 +83,12 @@ type Store struct {
 	wg           sync.WaitGroup
 	closeOnce    sync.Once
 	rootCloseErr error
+
+	// now is the store's clock, and the only source of time for lease expiry
+	// and lease event timestamps. It is time.Now in a Store returned by Open;
+	// package-internal tests replace it, exactly like the fault hooks below,
+	// so lease behavior is deterministic and never sleeps.
+	now func() time.Time
 
 	// Fault hooks are unexported and nil in a Store returned by Open, so
 	// callers of the public API can never inject faults. Only
@@ -148,6 +160,7 @@ func Open(root string, opts Options) (*Store, error) {
 		maxRecordBytes: orDefault64(opts.MaxRecordBytes, DefaultMaxRecordBytes),
 		maxEventBytes:  orDefault(opts.MaxEventBytes, DefaultMaxEventBytes),
 		locks:          make(map[string]*lockSlot),
+		now:            time.Now,
 	}, nil
 }
 

@@ -18,7 +18,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 	t.Run("absent ledgers report an empty view", func(t *testing.T) {
 		t.Parallel()
 		s, _ := newTestStore(t, Options{})
-		if err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
+		if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
 			t.Fatalf("WriteRecord = %v, want nil", err)
 		}
 		state, err := s.ledgerState(runDir(testRunID))
@@ -138,7 +138,7 @@ func TestAppendSequenceStaysContiguousAtScale(t *testing.T) {
 	id := testRunID
 	const total = maxEvents * 4
 	for seq := uint64(1); seq <= total; seq++ {
-		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(%d) = %v, want nil", seq, err)
 		}
 	}
@@ -171,7 +171,7 @@ func TestReadEventsStillDetectsMidFileCorruption(t *testing.T) {
 	seedRunRecord(t, s)
 	id := testRunID
 	for seq := uint64(1); seq <= 8; seq++ {
-		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(%d) = %v, want nil", seq, err)
 		}
 	}

@@ -28,10 +28,10 @@ func TestReadRecordInvalidRunID(t *testing.T) {
 	_, err := s.ReadRecord(testBackground, "../escape")
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 
-	err = s.WriteRecord(testBackground, "../escape", testRecord(t, testRunID))
+	err = s.WriteRecord(testBackground, "../escape", nil, testRecord(t, testRunID))
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 
-	err = s.AppendEvent(testBackground, "../escape", testEvent(1))
+	err = s.AppendEvent(testBackground, "../escape", nil, testEvent(1))
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 
 	_, err = s.ReadEvents(testBackground, "../escape")
@@ -43,7 +43,7 @@ func TestWriteRecordRejectsMismatchedRunID(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{})
 	other := testRecord(t, "run-0002-efgh")
-	err := s.WriteRecord(testBackground, testRunID, other)
+	err := s.WriteRecord(testBackground, testRunID, nil, other)
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 }
 
@@ -53,7 +53,7 @@ func TestWriteRecordRejectsInvalidRecord(t *testing.T) {
 	s, _ := newTestStore(t, Options{})
 	rec := testRecord(t, testRunID)
 	rec.SchemaVersion = "skewdeploy.run.v999"
-	err := s.WriteRecord(testBackground, testRunID, rec)
+	err := s.WriteRecord(testBackground, testRunID, nil, rec)
 	requireKind(t, err, domain.ErrorKindInvalidRecord)
 }
 
@@ -61,7 +61,7 @@ func TestWriteRecordRejectsOversizedPayload(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{MaxRecordBytes: 32})
-	err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID))
+	err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID))
 	requireKind(t, err, domain.ErrorKindCaptureLimit)
 }
 
@@ -147,8 +147,12 @@ func TestRecordRoundTrip(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{})
 	id := testRunID
+	if err := s.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+	lease := acquireTestLease(t, s, id)
 	rec := runningRecord(testRecord(t, id))
-	if err := s.WriteRecord(testBackground, id, rec); err != nil {
+	if err := s.WriteRecord(testBackground, id, lease, rec); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
 	got, err := s.ReadRecord(testBackground, id)

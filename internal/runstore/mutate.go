@@ -39,7 +39,10 @@ import (
 // write it back if a later step fails; the store cannot undo a completed
 // write without introducing the very window atomic replacement exists to
 // prevent.
-func (s *Store) Mutate(ctx context.Context, runID string, fn func(*RunTx) error) error {
+// The transaction carries lease as its identity for the whole critical
+// section: RunTx.WriteRecord and RunTx.AppendEvent are fenced with it, and fn
+// cannot present a different one per call.
+func (s *Store) Mutate(ctx context.Context, runID string, lease *domain.Lease, fn func(*RunTx) error) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	if err := s.admit(opMutate); err != nil {
 		return err
@@ -53,7 +56,7 @@ func (s *Store) Mutate(ctx context.Context, runID string, fn func(*RunTx) error)
 	if err != nil {
 		return err
 	}
-	tx := &RunTx{store: s, runID: id, dir: runDir(id)}
+	tx := &RunTx{store: s, runID: id, dir: runDir(id), lease: lease}
 	merr := fn(tx)
 	uerr := lock.Unlock()
 	if merr != nil {
@@ -69,6 +72,7 @@ type RunTx struct {
 	store   *Store
 	runID   string
 	dir     string
+	lease   *domain.Lease
 	ledger  LedgerState
 	haveLed bool
 }
@@ -98,7 +102,7 @@ func (tx *RunTx) WriteRecord(rec domain.RunRecord) error {
 	if int64(len(payload)) > tx.store.maxRecordBytes {
 		return newError(domain.ErrorKindCaptureLimit, opWriteRecord, "encoded run record exceeds the size bound", nil)
 	}
-	return tx.store.writeRecordLocked(tx.runID, payload)
+	return tx.store.writeRecordGuardedLocked(tx.runID, tx.lease, rec, payload, opWriteRecord)
 }
 
 // AppendEvent appends one event to the ledger. It is the locked half of
@@ -107,6 +111,13 @@ func (tx *RunTx) WriteRecord(rec domain.RunRecord) error {
 // contiguous without re-reading the durable file each time.
 func (tx *RunTx) AppendEvent(e domain.RunEvent) error {
 	if err := tx.store.requireRunRecord(tx.dir, opAppendEvent); err != nil {
+		return err
+	}
+	durable, err := tx.store.durableLease(tx.runID)
+	if err != nil {
+		return err
+	}
+	if err := fencedWriteGuard(durable, tx.lease, tx.store.now(), opAppendEvent); err != nil {
 		return err
 	}
 	state, err := tx.ledgerState()
