@@ -1,0 +1,123 @@
+package runstore_test
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/runstore"
+)
+
+// TestPublicErrorsAreClassifiedAndLabelled is the architectural guard for the
+// store's error surface. Every public operation must fail with the store's
+// own classified error type, never a raw filesystem error, and the operation
+// label must be the operation the caller actually invoked — a shared helper
+// must never relabel it as its own.
+func TestPublicErrorsAreClassifiedAndLabelled(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	s, err := runstore.Open(root, runstore.Options{})
+	if err != nil {
+		t.Fatalf("Open = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = s.Close(externalBackground) })
+
+	const missingRun = "run-9999-zzzz"
+	cases := map[string]struct {
+		op   string
+		call func() error
+	}{
+		"create-run": {
+			op:   "runstore create-run",
+			call: func() error { return s.CreateRun(externalBackground, domain.RunRecord{}) },
+		},
+		"write-record": {
+			op:   "runstore write-record",
+			call: func() error { return s.WriteRecord(externalBackground, missingRun, nil, domain.RunRecord{}) },
+		},
+		"read-record": {
+			op: "runstore read-record",
+			call: func() error {
+				_, err := s.ReadRecord(externalBackground, missingRun)
+				return err
+			},
+		},
+		// This case is the regression guard for the op label: AppendEvent
+		// reads the record through a shared helper, and the error must still
+		// be labelled append-event, not read-record.
+		"append-event": {
+			op:   "runstore append-event",
+			call: func() error { return s.AppendEvent(externalBackground, missingRun, nil, domain.RunEvent{}) },
+		},
+		"read-events": {
+			op: "runstore read-events",
+			call: func() error {
+				_, err := s.ReadEvents(externalBackground, missingRun)
+				return err
+			},
+		},
+		"mutate": {
+			op: "runstore mutate",
+			call: func() error {
+				return s.Mutate(externalBackground, "../escape", nil, func(tx *runstore.RunTx) error { return nil })
+			},
+		},
+		"with-lock": {
+			op: "runstore lock",
+			call: func() error {
+				lock, err := s.WithLock(externalBackground, "../escape")
+				if err != nil {
+					return err
+				}
+				return lock.Unlock()
+			},
+		},
+		"repair-ledger": {
+			op: "runstore repair-ledger",
+			call: func() error {
+				_, err := s.RepairLedger(externalBackground, missingRun, nil)
+				return err
+			},
+		},
+		"acquire-lease": {
+			op: "runstore acquire-lease",
+			call: func() error {
+				_, err := s.AcquireLease(externalBackground, missingRun, "holder-1", time.Hour)
+				return err
+			},
+		},
+		"heartbeat": {
+			op:   "runstore heartbeat",
+			call: func() error { return s.Heartbeat(externalBackground, missingRun, nil, time.Hour) },
+		},
+		"release-lease": {
+			op:   "runstore release-lease",
+			call: func() error { return s.ReleaseLease(externalBackground, missingRun, nil) },
+		},
+	}
+
+	for name, tc := range cases {
+		err := tc.call()
+		if err == nil {
+			t.Fatalf("%s succeeded, want a classified failure", name)
+		}
+		var storeErr *runstore.Error
+		if !errors.As(err, &storeErr) {
+			t.Fatalf("%s returned %T (%v), want *runstore.Error (an unclassified error leaks the filesystem)", name, err, err)
+		}
+		if storeErr.Kind == "" {
+			t.Fatalf("%s returned an error with no domain kind: %+v", name, storeErr)
+		}
+		if storeErr.Op != tc.op {
+			t.Fatalf("%s error op = %q, want %q (a shared helper relabelled the caller's operation)", name, storeErr.Op, tc.op)
+		}
+		if storeErr.Error() == "" {
+			t.Fatalf("%s rendered an empty message, which reads as success", name)
+		}
+		if len(storeErr.Error()) > 512 {
+			t.Fatalf("%s rendered an unbounded message (%d bytes)", name, len(storeErr.Error()))
+		}
+	}
+}

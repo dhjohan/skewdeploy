@@ -68,6 +68,12 @@ git diff --check
 - Don't use sleep-based tests. Instead inject clocks/events and use synchronization. Because sleep tests flap under CI contention.
 - Don't add a dependency without verifying its stable module path, owner history, license, and security posture. Instead pin exactly and update `go.mod`/`go.sum` in the same PR. Because supply-chain risk is release risk.
 - Don't commit scratchpads, prompt logs, local machine paths, private URLs, or one-off reproduction cases. Instead derive a deterministic minimal fixture. Because public history is permanent.
+- Don't land scripted or bulk file edits without immediately running `go build ./...`, `go vet ./...`, and reviewing `git diff --numstat`. Because line-based regeneration silently drops declarations, and the diff is the cheapest way to see it before the compiler does.
+- Don't let a test block on a channel that only the success path signals. Instead select on the operation's error channel so a broken fixture fails immediately. Because a fixture that errors before the signal turns a fast failure into a multi-minute hang.
+
+## Architectural guards
+
+`internal/arch` holds AST-based tests that enforce the boundaries in this file mechanically: process execution only in `internal/source`, the `cmd -> cli -> run -> {domain, runstore, redact}` layering, no `time.Sleep` in tests, no unjustified `t.Skip`, no `panic` in product code, and no `time.Now` in runstore (the store clock is injected). `internal/runstore` additionally pins its behavioral invariants in one canonical place each: `TestEveryMutatingMethodIsFenced` (every mutating method rejects a stale lease), `TestAdmissionIsBalancedAcrossPublicAPI` (every operation retires its admission exactly once), and `TestPublicErrorsAreClassifiedAndLabelled` (every failure is a classified `*runstore.Error` labelled with the caller's operation). When you add a public store method, extend those three tables and the closed-store table in `close_test.go`; they fail if the new method is unfenced, unbalanced, or unclassified. The arch guards are allowlists: a new exception needs a written justification in the guard itself.
 
 ## Git and PR rules
 

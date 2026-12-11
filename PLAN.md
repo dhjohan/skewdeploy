@@ -100,6 +100,15 @@ critical section), and `Inspect` with a derived lease state — and on the
 repair and the lease work are fault findings on the store primitives, not new
 product behaviour.
 
+The defects found while building the store are now guarded mechanically, not
+just fixed: `internal/arch` enforces the process boundary, the M1 layering,
+no-sleep and justified-skip test rules, no panics in product code, and the
+injected store clock, all by parsing real sources with `go/ast`. The store's
+own invariants have one canonical test each — every mutating method is fenced,
+every operation retires its admission exactly once, and every failure is a
+classified error labelled with the caller's operation — so a new public method
+that breaks one of those contracts fails a named test.
+
 ## 4. Execution detail (your steps, hardened by as-built mechanics)
 
 ### Step 1 — Zero-destructive dirty-tree materialization

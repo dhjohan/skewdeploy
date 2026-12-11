@@ -188,7 +188,7 @@ func (s *Store) ReadRecord(ctx context.Context, runID string) (domain.RunRecord,
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
-	rec, rerr := s.readRecordLocked(id)
+	rec, rerr := s.readRecordLocked(id, opReadRecord)
 	var uerr error
 	if lock != nil {
 		uerr = lock.Unlock()
@@ -200,31 +200,34 @@ func (s *Store) ReadRecord(ctx context.Context, runID string) (domain.RunRecord,
 }
 
 // readRecordLocked performs the record read while the per-run lock is held.
-func (s *Store) readRecordLocked(id string) (domain.RunRecord, error) {
-	dir, err := s.requireRunDir(id, opReadRecord)
+// op is the public operation the caller is performing, so an error is always
+// labelled with the operation the caller actually invoked rather than with
+// this shared helper's name.
+func (s *Store) readRecordLocked(id, op string) (domain.RunRecord, error) {
+	dir, err := s.requireRunDir(id, op)
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
-	data, err := s.readFileBounded(dir, recordFileName, s.maxRecordBytes, opReadRecord)
+	data, err := s.readFileBounded(dir, recordFileName, s.maxRecordBytes, op)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return domain.RunRecord{}, newError(domain.ErrorKindRecordNotFound, opReadRecord, "run record not found", err)
+			return domain.RunRecord{}, newError(domain.ErrorKindRecordNotFound, op, "run record not found", err)
 		}
 		return domain.RunRecord{}, err
 	}
 	var rec domain.RunRecord
 	if err := decodeJSONValue(data, &rec); err != nil {
-		return domain.RunRecord{}, newError(domain.ErrorKindInvalidRecord, opReadRecord, "run record is corrupt", err)
+		return domain.RunRecord{}, newError(domain.ErrorKindInvalidRecord, op, "run record is corrupt", err)
 	}
 	// A durable document that fails validation is corrupt state, not a
 	// caller-supplied mistake, so a read always classifies it as
 	// INVALID_RECORD even when the underlying domain kind is INVALID_RUN_ID.
 	// A write keeps the domain kind because there the record is caller input.
 	if err := domain.ValidateRunRecord(rec); err != nil {
-		return domain.RunRecord{}, newError(domain.ErrorKindInvalidRecord, opReadRecord, "run record failed validation", err)
+		return domain.RunRecord{}, newError(domain.ErrorKindInvalidRecord, op, "run record failed validation", err)
 	}
 	if rec.RunID != id {
-		return domain.RunRecord{}, newError(domain.ErrorKindInvalidRecord, opReadRecord, "run record id does not match the run directory", nil)
+		return domain.RunRecord{}, newError(domain.ErrorKindInvalidRecord, op, "run record id does not match the run directory", nil)
 	}
 	return rec, nil
 }

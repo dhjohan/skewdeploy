@@ -3,6 +3,7 @@ package runstore
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -384,6 +385,88 @@ func TestReclaimLockDirRaceHasOneWinner(t *testing.T) {
 	requireKind(t, s1.AppendEvent(testBackground, testRunID, old, testEvent(99)), domain.ErrorKindStaleLease)
 	if lease2.Generation != old.Generation+1 {
 		t.Fatalf("generation = %d, want %d", lease2.Generation, old.Generation+1)
+	}
+}
+
+// TestEveryMutatingMethodIsFenced is the canonical fencing table. When you
+// add a mutating store method, add it here: if it is not fenced, this test
+// fails. A zombie holding an earlier generation must get STALE_LEASE on every
+// mutating path, and no fenced attempt may change durable state.
+func TestEveryMutatingMethodIsFenced(t *testing.T) {
+	t.Parallel()
+
+	s, _, now := newClockedStore(t)
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+	old, err := s.AcquireLease(testBackground, testRunID, testHolder, testTTL)
+	if err != nil {
+		t.Fatalf("AcquireLease = %v, want nil", err)
+	}
+	*now = now.Add(2 * testTTL)
+	reclaimed, err := s.AcquireLease(testBackground, testRunID, "holder-2", testTTL)
+	if err != nil {
+		t.Fatalf("AcquireLease after expiry = %v, want nil", err)
+	}
+	current, err := s.ReadRecord(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadRecord = %v, want nil", err)
+	}
+
+	calls := map[string]func() error{
+		"write-record": func() error {
+			return s.WriteRecord(testBackground, testRunID, old, current)
+		},
+		"append-event": func() error {
+			return s.AppendEvent(testBackground, testRunID, old, testEvent(99))
+		},
+		"tx-write-record": func() error {
+			return s.Mutate(testBackground, testRunID, old, func(tx *RunTx) error {
+				return tx.WriteRecord(current)
+			})
+		},
+		"tx-append-event": func() error {
+			return s.Mutate(testBackground, testRunID, old, func(tx *RunTx) error {
+				return tx.AppendEvent(testEvent(99))
+			})
+		},
+		"repair-ledger": func() error {
+			_, err := s.RepairLedger(testBackground, testRunID, old)
+			return err
+		},
+		"heartbeat": func() error {
+			return s.Heartbeat(testBackground, testRunID, old, testTTL)
+		},
+		"release-lease": func() error {
+			return s.ReleaseLease(testBackground, testRunID, old)
+		},
+	}
+	for name, call := range calls {
+		requireKind(t, call(), domain.ErrorKindStaleLease)
+		_ = name
+	}
+
+	// Nothing the zombie tried landed: the record is still the reclaimed
+	// lease and the ledger still holds only the two acquisitions and the
+	// reclaim.
+	after, err := s.ReadRecord(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadRecord = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(after, current) {
+		t.Fatalf("record changed under a fenced write:\nbefore %+v\nafter  %+v", current, after)
+	}
+	events, err := s.ReadEvents(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("events = %+v, want only ACQUIRED, RECLAIMED, ACQUIRED", events)
+	}
+
+	// The fence is not a blanket refusal: the current holder still writes.
+	if err := s.AppendEvent(testBackground, testRunID, reclaimed, testEvent(4)); err != nil {
+		t.Fatalf("AppendEvent with the current lease = %v, want nil", err)
 	}
 }
 
