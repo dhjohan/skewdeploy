@@ -1,0 +1,96 @@
+package runstore_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/runstore"
+)
+
+// TestPublicAPISmoke exercises the public API from outside the package, the
+// way the M1 run layer will consume it.
+func TestPublicAPISmoke(t *testing.T) {
+	root := t.TempDir()
+	repo := t.TempDir()
+
+	s, err := runstore.Open(root, runstore.Options{RepoDir: repo})
+	if err != nil {
+		t.Fatalf("Open = %v, want nil", err)
+	}
+
+	id := "run-0002-efgh"
+	rec, err := domain.NewRunRecord(id, time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("NewRunRecord = %v, want nil", err)
+	}
+	if err := s.WriteRecord(id, rec); err != nil {
+		t.Fatalf("WriteRecord = %v, want nil", err)
+	}
+	got, err := s.ReadRecord(id)
+	if err != nil {
+		t.Fatalf("ReadRecord = %v, want nil", err)
+	}
+	if got.RunID != id || got.Status != domain.RunStatusCreated {
+		t.Fatalf("ReadRecord = %+v, want CREATED %q", got, id)
+	}
+
+	event := domain.RunEvent{
+		Seq:      1,
+		TS:       time.Date(2026, 12, 10, 12, 1, 0, 0, time.UTC),
+		Type:     domain.RunEventCreated,
+		Detail:   "created",
+		Redacted: true,
+	}
+	if err := s.AppendEvent(id, event); err != nil {
+		t.Fatalf("AppendEvent = %v, want nil", err)
+	}
+	events, err := s.ReadEvents(id)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	if len(events) != 1 || events[0].Seq != 1 {
+		t.Fatalf("events = %+v, want [seq 1]", events)
+	}
+
+	lock, err := s.WithLock(context.Background(), id)
+	if err != nil {
+		t.Fatalf("WithLock = %v, want nil", err)
+	}
+	if lock.RunID() != id {
+		t.Fatalf("RunID() = %q, want %q", lock.RunID(), id)
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("Unlock = %v, want nil", err)
+	}
+
+	// Public errors are classified and never contain the state root.
+	_, err = s.ReadRecord("run-9999-zzzz")
+	var storeErr *runstore.Error
+	if !errors.As(err, &storeErr) {
+		t.Fatalf("ReadRecord error type = %T, want *runstore.Error", err)
+	}
+	if storeErr.Kind != domain.ErrorKindRecordNotFound {
+		t.Fatalf("kind = %q, want RECORD_NOT_FOUND", storeErr.Kind)
+	}
+	if strings.Contains(err.Error(), root) {
+		t.Fatalf("error message leaks the state root: %q", err.Error())
+	}
+
+	if err := runstore.ValidateStateRoot(root, root); err == nil {
+		t.Fatalf("ValidateStateRoot(root, root) = nil, want error")
+	}
+	if err := runstore.ValidateStateRoot(root, repo); err != nil {
+		t.Fatalf("ValidateStateRoot(root, repo) = %v, want nil", err)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil (idempotent)", err)
+	}
+}

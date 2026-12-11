@@ -18,7 +18,7 @@ git config core.hooksPath .githooks
 gofmt -l .
 go vet ./...
 go test ./... -count=1
-go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact -count=5
+go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore -count=5
 go test ./... -race -count=1
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --timeout 10m
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

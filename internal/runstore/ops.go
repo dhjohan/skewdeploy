@@ -1,0 +1,16 @@
+package runstore
+
+// Stable operation names keep rendered errors and lint output consistent.
+const (
+	opStore        = "runstore"
+	opOpen         = "runstore open"
+	opClose        = "runstore close"
+	opValidateRoot = "runstore validate-root"
+	opWriteRecord  = "runstore write-record"
+	opReadRecord   = "runstore read-record"
+	opAppendEvent  = "runstore append-event"
+	opReadEvents   = "runstore read-events"
+	opLock         = "runstore lock"
+	opUnlock       = "runstore unlock"
+	opAtomicWrite  = "runstore atomic-write"
+)

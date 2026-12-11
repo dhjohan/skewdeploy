@@ -6,7 +6,7 @@
 set -euo pipefail
 
 if ! command -v go >/dev/null 2>&1; then
-  echo "pre-commit: Go is required to run the pinned secret scanner; install Go 1.27.4" >&2
+  echo "pre-commit: Go is required to run the pinned secret scanner; install Go 1.27.5" >&2
   exit 1
 fi
 
