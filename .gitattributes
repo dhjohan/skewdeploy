@@ -1,0 +1,19 @@
+# Committed blobs in this repository are LF. core.autocrlf=true on a Windows
+# worktree was converting them to CRLF on checkout, which made `gofmt -l .`
+# and golangci-lint report false positives on files nobody had edited, and
+# made `git status` report phantom modifications. Force LF in the worktree for
+# every text file the Go toolchain and the docs pipeline read, so local
+# verification means the same thing as CI verification.
+*.go        text eol=lf
+*.mod       text eol=lf
+*.sum       text eol=lf
+*.md        text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.toml      text eol=lf
+*.json      text eol=lf
+*.txt       text eol=lf
+.gitignore  text eol=lf
+
+# Anything not matched above is left alone rather than guessed at: binary
+# artefacts must never be normalized.
