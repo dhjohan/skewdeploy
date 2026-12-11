@@ -65,6 +65,11 @@ type Options struct {
 	// MaxEventBytes bounds one encoded event line. Defaults to
 	// DefaultMaxEventBytes.
 	MaxEventBytes int
+	// Now is the store's clock for lease expiry and lease event timestamps.
+	// Nil means time.Now. Production callers leave it nil; tests and the run
+	// manager inject a fixed or manually advanced clock so lease behavior is
+	// deterministic without sleeping.
+	Now func() time.Time
 }
 
 // Store is an opened durable run-state root. It is safe for concurrent use by
@@ -154,14 +159,18 @@ func Open(root string, opts Options) (*Store, error) {
 		_ = rootFS.Close()
 		return nil, newError(domain.ErrorKindStoreIOFailed, opOpen, "failed to set runs directory permissions", err)
 	}
-	return &Store{
+	s := &Store{
 		root:           rootFS,
 		maxEvents:      orDefault(opts.MaxEvents, domain.MaxEventsPerRun),
 		maxRecordBytes: orDefault64(opts.MaxRecordBytes, DefaultMaxRecordBytes),
 		maxEventBytes:  orDefault(opts.MaxEventBytes, DefaultMaxEventBytes),
 		locks:          make(map[string]*lockSlot),
 		now:            time.Now,
-	}, nil
+	}
+	if opts.Now != nil {
+		s.now = opts.Now
+	}
+	return s, nil
 }
 
 // Close rejects new operations, waits for the operations already in flight,

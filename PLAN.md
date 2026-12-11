@@ -92,10 +92,13 @@ retained history with the same code the read path uses; and the lease layer —
 path, with stale-lock reclamation gated on the durable lease and reads that
 stay inspectable after a crash.
 
-Still open: `internal/run` plus the `skewdeploy run create` and `inspect` CLI
-surface, consuming the store primitives above. The ledger-tail repair and the
-lease work are fault findings on the store primitives, not new product
-behaviour.
+Still open: later milestones build on the lifecycle manager in `internal/run`
+— `Create`, `Start`, `Heartbeat`, `Finish` (the one shutdown path, which also
+releases the lease), `Reclaim` (new generation plus ledger repair in one
+critical section), and `Inspect` with a derived lease state — and on the
+`skewdeploy run create` and `inspect` commands that expose it. The ledger-tail
+repair and the lease work are fault findings on the store primitives, not new
+product behaviour.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,

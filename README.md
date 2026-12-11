@@ -87,8 +87,23 @@ lock directory left by a crash is reclaimed by `AcquireLease` once the lease
 lapses, and reads bypass it so a crashed run stays inspectable. All lease time
 comes from the store's injected clock.
 
-There is no run CLI surface yet, and no run performs migration work or emits a
-compatibility verdict.
+`internal/run` is the lifecycle manager over those primitives: `Create`,
+`Start` (CREATED → RUNNING with a new lease generation), `Heartbeat`, `Finish`
+(the one shutdown path, which also releases the lease), `Reclaim` (crash
+recovery: new generation plus ledger repair in one critical section), and
+`Inspect` (record, retained events, and a derived `NONE`/`ACTIVE`/`EXPIRED`
+lease state). Nothing lifecycle-critical lives in memory — the durable record
+and ledger are the state — so one manager per command invocation is enough.
+
+Two commands expose it, with JSON output and the state root defaulting to the
+OS user cache directory (outside the target repository):
+
+```text
+skewdeploy run create RUN_ID [--state-root DIR]
+skewdeploy run inspect RUN_ID [--state-root DIR]
+```
+
+No run performs migration work or emits a compatibility verdict yet.
 
 The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md) and [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md).
 

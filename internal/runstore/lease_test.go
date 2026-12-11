@@ -331,20 +331,34 @@ func TestStaleLockDirIsReclaimedAfterCrash(t *testing.T) {
 	requireKind(t, err, domain.ErrorKindLeaseNotOwned)
 }
 
-func TestReclaimLockDirRaceHasOneWinner(t *testing.T) {
-	t.Parallel()
-
+// openSharedRootStores opens two stores on one shared root, applying the same
+// cleanup newTestStore applies: the run tree is removed explicitly before
+// TempDir's own RemoveAll walks it, because on Windows a directory whose
+// entries were just unlinked can still read as non-empty while the OS unwinds
+// the asynchronous unlink.
+func openSharedRootStores(t *testing.T) (*Store, *Store, string) {
+	t.Helper()
 	root := t.TempDir()
 	s1, err := Open(root, Options{})
 	if err != nil {
 		t.Fatalf("Open(s1) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s1.Close(testBackground) })
 	s2, err := Open(root, Options{})
 	if err != nil {
 		t.Fatalf("Open(s2) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s2.Close(testBackground) })
+	t.Cleanup(func() {
+		_ = s1.Close(testBackground)
+		_ = s2.Close(testBackground)
+		_ = os.RemoveAll(filepath.Join(root, runsDirName))
+	})
+	return s1, s2, root
+}
+
+func TestReclaimLockDirRaceHasOneWinner(t *testing.T) {
+	t.Parallel()
+
+	s1, s2, root := openSharedRootStores(t)
 
 	now := testTime()
 	s1.now = func() time.Time { return now }
@@ -585,6 +599,30 @@ func TestReleaseLeaseOnStartedRunPointsAtTerminalWrite(t *testing.T) {
 		t.Fatalf("record = %+v, want a terminal record with no lease", final)
 	}
 	requireKind(t, s.AppendEvent(testBackground, testRunID, lease, testEvent(3)), domain.ErrorKindStaleLease)
+}
+
+// TestLeaseOperationsWithoutLeaseAreNotOwned pins that renewing or releasing
+// on an unleased run is a classified failure, not a nil dereference and not a
+// silent no-op write.
+func TestLeaseOperationsWithoutLeaseAreNotOwned(t *testing.T) {
+	t.Parallel()
+
+	s, _, _ := newClockedStore(t)
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+	requireKind(t, s.Heartbeat(testBackground, testRunID, nil, testTTL), domain.ErrorKindLeaseNotOwned)
+	requireKind(t, s.ReleaseLease(testBackground, testRunID, nil), domain.ErrorKindLeaseNotOwned)
+
+	// A lease that names a generation the record never had is stale, not owned.
+	ghost := &domain.Lease{
+		Holder:          testHolder,
+		AcquiredAt:      testTime(),
+		LastHeartbeatAt: testTime(),
+		ExpiresAt:       testTime().Add(testTTL),
+		Generation:      1,
+	}
+	requireKind(t, s.Heartbeat(testBackground, testRunID, ghost, testTTL), domain.ErrorKindStaleLease)
 }
 
 func TestLeaseValidationFlowsFromDomain(t *testing.T) {

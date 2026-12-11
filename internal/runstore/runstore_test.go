@@ -3,6 +3,8 @@ package runstore_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +26,14 @@ func TestPublicAPISmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open = %v, want nil", err)
 	}
+	// Same Windows-specific cleanup newTestStore applies: a directory whose
+	// entries were just unlinked can still read as non-empty while the OS
+	// unwinds the asynchronous unlink, so remove the run tree here rather
+	// than leaving it to TempDir's own RemoveAll. LIFO cleanup order puts
+	// this before TempDir's removal.
+	t.Cleanup(func() {
+		_ = os.RemoveAll(filepath.Join(root, "runs"))
+	})
 
 	id := "run-0002-efgh"
 	rec, err := domain.NewRunRecord(id, time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
