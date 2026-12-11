@@ -29,6 +29,11 @@ const (
 	MaxLedgerKindLen      = 64
 	MaxLedgerDependencies = 32
 	MaxEventsPerRun       = 4096
+
+	// MaxResourcesPerRun bounds the durable resource set of one run. The set is
+	// persisted as one whole-set document, so the bound keeps both the encoded
+	// file and the recovery work per run bounded.
+	MaxResourcesPerRun = 64
 )
 
 // Additional stable infrastructure error kinds for durable run state.
@@ -490,6 +495,37 @@ func ValidateLedgerResource(r LedgerResource) error {
 	}
 	if r.CloseError != nil && len(r.CloseError.Message) > MaxEventDetailLen {
 		return newRunError(ErrorKindInvalidRecord, "ledger close error is out of bounds")
+	}
+	return nil
+}
+
+// ValidateLedgerResourceSet classifies one whole durable resource set. It
+// enforces the per-entry contract through ValidateLedgerResource and adds the
+// set-level rules that cannot be decided per entry: the count bound, key
+// uniqueness, and dependency existence. A dependency is created before the
+// resource that depends on it, so a DependsOn entry naming a key the set does
+// not contain is a state-machine defect rather than a tolerable ordering
+// detail.
+func ValidateLedgerResourceSet(set []LedgerResource) error {
+	if len(set) > MaxResourcesPerRun {
+		return newRunError(ErrorKindCaptureLimit, "resource set is out of bounds")
+	}
+	keys := make(map[string]struct{}, len(set))
+	for _, r := range set {
+		if err := ValidateLedgerResource(r); err != nil {
+			return err
+		}
+		if _, dup := keys[r.Key]; dup {
+			return newRunError(ErrorKindInvalidRecord, "resource set contains a duplicate key")
+		}
+		keys[r.Key] = struct{}{}
+	}
+	for _, r := range set {
+		for _, dep := range r.DependsOn {
+			if _, known := keys[dep]; !known {
+				return newRunError(ErrorKindInvalidRecord, "resource depends on a key the set does not contain")
+			}
+		}
 	}
 	return nil
 }

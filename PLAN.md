@@ -92,13 +92,24 @@ retained history with the same code the read path uses; and the lease layer —
 path, with stale-lock reclamation gated on the durable lease and reads that
 stay inspectable after a crash.
 
-Still open: later milestones build on the lifecycle manager in `internal/run`
-— `Create`, `Start`, `Heartbeat`, `Finish` (the one shutdown path, which also
-releases the lease), `Reclaim` (new generation plus ledger repair in one
-critical section), and `Inspect` with a derived lease state — and on the
-`skewdeploy run create` and `inspect` commands that expose it. The ledger-tail
-repair and the lease work are fault findings on the store primitives, not new
-product behaviour.
+Landed in `internal/run`: the lifecycle manager — `Create`, `Start`,
+`Heartbeat`, `Finish` (the one shutdown path, which also releases the lease),
+`Reclaim` (new generation plus ledger repair in one critical section), and
+`Inspect` with a derived lease state — behind the `skewdeploy run create` and
+`inspect` commands. Landed in `internal/runstore`: the resource ledger — a
+bounded, atomically replaced `resources.json` set per run (see
+`docs/adr/0005-resource-ledger.md`), with `AddResource` recording an entry
+under a stable key before the resource exists, `RemoveResource` marking a
+removal only after verified cleanup and idempotently afterwards, and
+`LEDGER_RESOURCE_ADDED`/`REMOVED` audit events appended in the same fenced
+critical section as the write.
+
+Still open: the shutdown path *over* resources — `Run.Close` closing them in
+reverse dependency order, recording close errors instead of dropping resources
+— the heartbeat loop, crash reconciliation writing terminal `ERROR` records,
+and the `run list`/`reconcile` commands. Those consume the ledger that just
+landed; they do not change it. The ledger-tail repair and the lease work are
+fault findings on the store primitives, not new product behaviour.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,

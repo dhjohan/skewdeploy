@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -473,6 +474,56 @@ func TestValidateLedgerResource(t *testing.T) {
 	badKind.Kind = "kind with spaces"
 	if err := ValidateLedgerResource(badKind); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
 		t.Fatalf("unsafe kind = %v, want INVALID_RECORD", err)
+	}
+}
+
+func TestValidateLedgerResourceSet(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	base := LedgerResource{Key: "index:0123456789abcdef", Kind: "index", CreatedAt: now}
+	dependent := LedgerResource{
+		Key:       "snapshot:0123456789abcdef",
+		Kind:      "snapshot",
+		CreatedAt: now,
+		DependsOn: []string{base.Key},
+	}
+
+	// An empty set is valid: a run may legitimately record no resource.
+	if err := ValidateLedgerResourceSet(nil); err != nil {
+		t.Fatalf("ValidateLedgerResourceSet(nil) = %v, want nil", err)
+	}
+	if err := ValidateLedgerResourceSet([]LedgerResource{base, dependent}); err != nil {
+		t.Fatalf("ValidateLedgerResourceSet = %v, want nil", err)
+	}
+
+	var runErr *RunError
+	if err := ValidateLedgerResourceSet([]LedgerResource{dependent}); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("dangling dependency = %v, want INVALID_RECORD (a dependency is created before its dependent)", err)
+	}
+
+	dup := []LedgerResource{base, base}
+	if err := ValidateLedgerResourceSet(dup); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("duplicate key = %v, want INVALID_RECORD", err)
+	}
+
+	badEntry := base
+	badEntry.Kind = "kind with spaces"
+	if err := ValidateLedgerResourceSet([]LedgerResource{badEntry}); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("per-entry violation = %v, want the per-entry INVALID_RECORD to propagate", err)
+	}
+
+	overflow := make([]LedgerResource, MaxResourcesPerRun+1)
+	for i := range overflow {
+		overflow[i] = LedgerResource{
+			Key:       fmt.Sprintf("volume:%032d", i),
+			Kind:      "volume",
+			CreatedAt: now,
+		}
+	}
+	if err := ValidateLedgerResourceSet(overflow); !errors.As(err, &runErr) || runErr.Kind != ErrorKindCaptureLimit {
+		t.Fatalf("over-count = %v, want CAPTURE_LIMIT", err)
 	}
 }
 

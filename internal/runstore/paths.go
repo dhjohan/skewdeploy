@@ -15,6 +15,7 @@ import (
 const (
 	runsDirName            = "runs"
 	recordFileName         = "run.json"
+	resourcesFileName      = "resources.json"
 	eventsFileName         = "events.jsonl"
 	eventsPreviousFileName = "events.previous.jsonl"
 	lockDirName            = "lock"
