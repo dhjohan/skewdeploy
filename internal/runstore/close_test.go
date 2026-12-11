@@ -54,6 +54,10 @@ func TestClosedStoreRejectsEveryOperation(t *testing.T) {
 		"mutate": func() error {
 			return s.Mutate(testBackground, testRunID, func(tx *RunTx) error { return nil })
 		},
+		"repair-ledger": func() error {
+			_, err := s.RepairLedger(testBackground, testRunID)
+			return err
+		},
 		"with-lock": func() error {
 			lock, err := s.WithLock(testBackground, testRunID)
 			if err != nil {

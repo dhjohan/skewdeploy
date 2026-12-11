@@ -84,13 +84,16 @@ record-first invariant, under which `CreateRun` is the only entry point that
 creates durable run state; and the single shutdown path — `Close(ctx)` rejects
 new work with `STORE_CLOSED`, drains in-flight operations within the given
 context, then closes the root, while reclaiming per-run lock slots so a
-long-lived store's map is bounded by concurrency rather than by runs touched.
+long-lived store's map is bounded by concurrency rather than by runs touched;
+and the deterministic, idempotent `RepairLedger`, which recovers a crash-torn
+ledger tail by dropping at most one incomplete final line and validating the
+retained history with the same code the read path uses.
 
-Still open in dependency order: the deterministic, idempotent repair of a
-partial ledger tail; lease with generation as a fencing token, heartbeat, and
-stale-lock reclamation; then `internal/run` plus the `skewdeploy run create` and
-`inspect` CLI surface. The ledger-tail repair and the lease work are fault
-findings on the store primitives, not new product behaviour.
+Still open in dependency order: lease with generation as a fencing token,
+heartbeat, and stale-lock reclamation; then `internal/run` plus the
+`skewdeploy run create` and `inspect` CLI surface. The ledger-tail repair and
+the lease work are fault findings on the store primitives, not new product
+behaviour.
 
 ## 4. Execution detail (your steps, hardened by as-built mechanics)
 

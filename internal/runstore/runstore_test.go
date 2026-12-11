@@ -70,6 +70,16 @@ func TestPublicAPISmoke(t *testing.T) {
 		t.Fatalf("Unlock = %v, want nil", err)
 	}
 
+	// Repair is part of the external surface too: a healthy ledger is a
+	// no-op that reports the retained sequence as the resume point.
+	repair, err := s.RepairLedger(externalBackground, id)
+	if err != nil {
+		t.Fatalf("RepairLedger = %v, want nil", err)
+	}
+	if repair.LastSeq != 1 || repair.TruncatedBytes != 0 || repair.RemovedActive {
+		t.Fatalf("repair = %+v, want a no-op retaining seq 1", repair)
+	}
+
 	// Public errors are classified and never contain the state root.
 	_, err = s.ReadRecord(externalBackground, "run-9999-zzzz")
 	var storeErr *runstore.Error

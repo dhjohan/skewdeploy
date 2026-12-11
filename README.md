@@ -72,6 +72,13 @@ shutdown can never cut a durable critical section in half. Per-run lock slots
 are reclaimed when a run finishes, so a long-lived store's slot map is bounded
 by concurrency rather than by the number of runs it ever touched.
 
+A crash that tears the final ledger line no longer wedges the run.
+`RepairLedger(ctx, runID)` drops at most that one incomplete line, validates
+the retained history with the same code the read path uses, and commits
+atomically — so it is deterministic, idempotent, and leaves interior
+corruption fatal. Reads never repair on their own, and the report carries the
+last retained sequence as the caller's resume point.
+
 There is no run CLI surface yet, and no run performs migration work or emits a
 compatibility verdict.
 
