@@ -69,7 +69,7 @@ func TestRepairLedgerTruncatesOnlyPartialTail(t *testing.T) {
 	s, root := newTestStore(t, Options{})
 	seedRunRecord(t, s)
 	for seq := uint64(1); seq <= 3; seq++ {
-		if err := s.AppendEvent(testBackground, testRunID, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(%d) = %v, want nil", seq, err)
 		}
 	}
@@ -78,9 +78,9 @@ func TestRepairLedgerTruncatesOnlyPartialTail(t *testing.T) {
 	// Before repair the ledger fails closed, on reads and on appends.
 	_, rerr := s.ReadEvents(testBackground, testRunID)
 	requireKind(t, rerr, domain.ErrorKindInvalidRecord)
-	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(4)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(4)), domain.ErrorKindInvalidRecord)
 
-	report, err := s.RepairLedger(testBackground, testRunID)
+	report, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger = %v, want nil", err)
 	}
@@ -102,7 +102,7 @@ func TestRepairLedgerTruncatesOnlyPartialTail(t *testing.T) {
 		t.Fatalf("events = %+v, want exactly seq 1..3", events)
 	}
 	// The append path is unwedged and resumes at the reported sequence.
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(report.LastSeq+1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(report.LastSeq+1)); err != nil {
 		t.Fatalf("AppendEvent after repair = %v, want nil", err)
 	}
 	requireNoTempFiles(t, runDirOnDisk(root, testRunID))
@@ -113,17 +113,17 @@ func TestRepairLedgerIsIdempotent(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	seedRunRecord(t, s)
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	appendTornTail(t, root)
 
-	if _, err := s.RepairLedger(testBackground, testRunID); err != nil {
+	if _, err := s.RepairLedger(testBackground, testRunID, nil); err != nil {
 		t.Fatalf("first RepairLedger = %v, want nil", err)
 	}
 	after := ledgerBytes(t, root, eventsFileName)
 
-	second, err := s.RepairLedger(testBackground, testRunID)
+	second, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("second RepairLedger = %v, want nil", err)
 	}
@@ -142,13 +142,13 @@ func TestRepairLedgerIsDeterministic(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	seedRunRecord(t, s)
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	appendTornTail(t, root)
 	torn := ledgerBytes(t, root, eventsFileName)
 
-	first, err := s.RepairLedger(testBackground, testRunID)
+	first, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("first RepairLedger = %v, want nil", err)
 	}
@@ -157,7 +157,7 @@ func TestRepairLedgerIsDeterministic(t *testing.T) {
 	// Replant the identical torn fixture and repair again: same bytes in,
 	// same bytes out, same report.
 	plantLedger(t, root, eventsFileName, torn)
-	second, err := s.RepairLedger(testBackground, testRunID)
+	second, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("second RepairLedger = %v, want nil", err)
 	}
@@ -185,7 +185,7 @@ func TestRepairLedgerInteriorCorruptionIsFatalAndUnchanged(t *testing.T) {
 	content = append(content, []byte(tornTail)...)
 	plantLedger(t, root, eventsFileName, content)
 
-	_, rerr := s.RepairLedger(testBackground, testRunID)
+	_, rerr := s.RepairLedger(testBackground, testRunID, nil)
 	requireKind(t, rerr, domain.ErrorKindInvalidRecord)
 	if string(content) != string(ledgerBytes(t, root, eventsFileName)) {
 		t.Fatalf("failed repair modified the corrupt ledger")
@@ -209,7 +209,7 @@ func TestRepairLedgerNewlineTerminatedCorruptTailIsFatal(t *testing.T) {
 	content := append(append([]byte{}, line1...), []byte(`{"seq":2,"ts":"2026-12-10T12:00:00Z","type":"LEASE_HEARTBEAT","redacted":false}`+"\n")...)
 	plantLedger(t, root, eventsFileName, content)
 
-	_, rerr := s.RepairLedger(testBackground, testRunID)
+	_, rerr := s.RepairLedger(testBackground, testRunID, nil)
 	requireKind(t, rerr, domain.ErrorKindInvalidRecord)
 	if string(content) != string(ledgerBytes(t, root, eventsFileName)) {
 		t.Fatalf("repair rewrote a tampered ledger")
@@ -225,7 +225,7 @@ func TestRepairLedgerTornFirstAppendMakesRunAppendable(t *testing.T) {
 	// line, so there is no valid content to retain.
 	plantLedger(t, root, eventsFileName, []byte(tornTail))
 
-	report, err := s.RepairLedger(testBackground, testRunID)
+	report, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger = %v, want nil", err)
 	}
@@ -242,7 +242,7 @@ func TestRepairLedgerTornFirstAppendMakesRunAppendable(t *testing.T) {
 
 	// The repaired state is "no active ledger", which the read path accepts,
 	// and the run can be appended to from the beginning.
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent after repair = %v, want nil", err)
 	}
 	events, err := s.ReadEvents(testBackground, testRunID)
@@ -260,7 +260,7 @@ func TestRepairLedgerRemovesPresentEmptyActiveFile(t *testing.T) {
 	s, root := newTestStore(t, Options{MaxEvents: 2})
 	seedRunRecord(t, s)
 	for seq := uint64(1); seq <= 3; seq++ {
-		if err := s.AppendEvent(testBackground, testRunID, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(%d) = %v, want nil", seq, err)
 		}
 	}
@@ -268,7 +268,7 @@ func TestRepairLedgerRemovesPresentEmptyActiveFile(t *testing.T) {
 	// file. The previous file still owns the retained sequence.
 	plantLedger(t, root, eventsFileName, nil)
 
-	report, err := s.RepairLedger(testBackground, testRunID)
+	report, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger = %v, want nil", err)
 	}
@@ -287,7 +287,7 @@ func TestRepairLedgerRemovesPresentEmptyActiveFile(t *testing.T) {
 	if len(events) != 2 || events[1].Seq != 2 {
 		t.Fatalf("events = %+v, want seq 1..2 from the previous ledger", events)
 	}
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(3)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(3)); err != nil {
 		t.Fatalf("AppendEvent after repair = %v, want nil", err)
 	}
 }
@@ -298,13 +298,13 @@ func TestRepairLedgerAcrossRotationKeepsContiguity(t *testing.T) {
 	s, root := newTestStore(t, Options{MaxEvents: 2})
 	seedRunRecord(t, s)
 	for seq := uint64(1); seq <= 4; seq++ {
-		if err := s.AppendEvent(testBackground, testRunID, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(%d) = %v, want nil", seq, err)
 		}
 	}
 	appendTornTail(t, root)
 
-	report, err := s.RepairLedger(testBackground, testRunID)
+	report, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger = %v, want nil", err)
 	}
@@ -323,7 +323,7 @@ func TestRepairLedgerAcrossRotationKeepsContiguity(t *testing.T) {
 			t.Fatalf("events[%d].Seq = %d, want %d (rotation must not break contiguity)", i, e.Seq, i+1)
 		}
 	}
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(5)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(5)); err != nil {
 		t.Fatalf("AppendEvent after repair = %v, want nil", err)
 	}
 }
@@ -334,7 +334,7 @@ func TestRepairLedgerPreviousFileCorruptionIsFatal(t *testing.T) {
 	s, root := newTestStore(t, Options{MaxEvents: 2})
 	seedRunRecord(t, s)
 	for seq := uint64(1); seq <= 3; seq++ {
-		if err := s.AppendEvent(testBackground, testRunID, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(%d) = %v, want nil", seq, err)
 		}
 	}
@@ -348,7 +348,7 @@ func TestRepairLedgerPreviousFileCorruptionIsFatal(t *testing.T) {
 	activeBefore := ledgerBytes(t, root, eventsFileName)
 	corruptPrev := ledgerBytes(t, root, eventsPreviousFileName)
 
-	_, rerr := s.RepairLedger(testBackground, testRunID)
+	_, rerr := s.RepairLedger(testBackground, testRunID, nil)
 	requireKind(t, rerr, domain.ErrorKindInvalidRecord)
 	if string(activeBefore) != string(ledgerBytes(t, root, eventsFileName)) {
 		t.Fatalf("repair rewrote the active ledger while the previous file was corrupt")
@@ -365,10 +365,10 @@ func TestRepairLedgerRequiresRecord(t *testing.T) {
 	// A ledger planted without a record: the record-first invariant applies
 	// to repair too, and repair must not create durable state for the run.
 	plantLedger(t, root, eventsFileName, []byte(tornTail))
-	_, err := s.RepairLedger(testBackground, testRunID)
+	_, err := s.RepairLedger(testBackground, testRunID, nil)
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
 
-	_, err = s.RepairLedger(testBackground, "run-4242-zzzz")
+	_, err = s.RepairLedger(testBackground, "run-4242-zzzz", nil)
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
 	if _, serr := os.Stat(runDirOnDisk(root, "run-4242-zzzz")); !os.IsNotExist(serr) {
 		t.Fatalf("repair created a run directory for a non-existent run (err=%v)", serr)
@@ -383,7 +383,7 @@ func TestRepairLedgerRefusesNonRegularLedger(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(runDirOnDisk(root, testRunID), eventsFileName), 0o700); err != nil {
 		t.Fatalf("MkdirAll(events.jsonl) = %v, want nil", err)
 	}
-	_, err := s.RepairLedger(testBackground, testRunID)
+	_, err := s.RepairLedger(testBackground, testRunID, nil)
 	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 }
 
@@ -391,19 +391,19 @@ func TestRepairLedgerWhileLockHeldIsStoreLocked(t *testing.T) {
 	t.Parallel()
 
 	s1, s2 := openTwoStores(t)
-	if err := s1.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
+	if err := s1.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
 		t.Fatalf("seed WriteRecord = %v, want nil", err)
 	}
 	lock, err := s1.WithLock(testBackground, testRunID)
 	if err != nil {
 		t.Fatalf("WithLock = %v, want nil", err)
 	}
-	_, rerr := s2.RepairLedger(testBackground, testRunID)
+	_, rerr := s2.RepairLedger(testBackground, testRunID, nil)
 	requireKind(t, rerr, domain.ErrorKindStoreLocked)
 	if err := lock.Unlock(); err != nil {
 		t.Fatalf("Unlock = %v, want nil", err)
 	}
-	if _, err := s2.RepairLedger(testBackground, testRunID); err != nil {
+	if _, err := s2.RepairLedger(testBackground, testRunID, nil); err != nil {
 		t.Fatalf("RepairLedger after release = %v, want nil", err)
 	}
 }
@@ -414,7 +414,7 @@ func TestRepairLedgerOnCleanLedgerIsNoOp(t *testing.T) {
 	s, root := newTestStore(t, Options{})
 	seedRunRecord(t, s)
 	// No ledger at all: nothing to repair, and repair must not create one.
-	report, err := s.RepairLedger(testBackground, testRunID)
+	report, err := s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger with no ledger = %v, want nil", err)
 	}
@@ -423,11 +423,11 @@ func TestRepairLedgerOnCleanLedgerIsNoOp(t *testing.T) {
 	}
 	requireLedgerAbsent(t, root, eventsFileName)
 
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	before := ledgerBytes(t, root, eventsFileName)
-	report, err = s.RepairLedger(testBackground, testRunID)
+	report, err = s.RepairLedger(testBackground, testRunID, nil)
 	if err != nil {
 		t.Fatalf("RepairLedger on clean ledger = %v, want nil", err)
 	}
@@ -444,7 +444,7 @@ func TestReadEventsStillFailClosedOnUnrepairedTail(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	seedRunRecord(t, s)
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	appendTornTail(t, root)

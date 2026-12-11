@@ -227,14 +227,69 @@ Two layers:
 - Cross-process, `runs/<run-id>/lock/` is created with atomic `Mkdir` only
   after the in-process slot is held. An existing lock yields `STORE_LOCKED`.
 
-No process id is trusted. This PR does not steal or reclaim stale locks; that
-belongs to the lease reaper in M1 PR 4. `Unlock` removes the cross-process
+No process id is trusted. `Unlock` removes the cross-process
 directory and then returns the token, so a waiter never observes a stale lock
 directory; a duplicate `Unlock` is a no-op and can never remove a lock
 directory acquired by another holder.
 
 Lock ordering is fixed: acquire, then read/append/write and sync, then
 release. Caller resource code never runs while a lock is held.
+
+### Leases, fencing, and stale-lock reclamation
+
+A crashed process leaves its lock directory behind, and a bare `Mkdir` mutex
+has no way to tell that from a live holder. Ownership therefore lives in the
+record, not in the directory: `domain.Lease{Holder, AcquiredAt,
+LastHeartbeatAt, ExpiresAt, Generation}` is stored in `run.json`, and the lock
+directory is only the mutex that serializes changes to it.
+
+- `AcquireLease(ctx, runID, holder, ttl)` is the only operation that installs
+  or reclaims a lease. A live foreign lease is `LEASE_NOT_OWNED`; no lease or
+  an expired one yields generation = previous + 1. Re-acquiring as the same
+  live holder is an idempotent no-op, so a retried acquire is safe.
+- `Heartbeat(ctx, runID, lease, ttl)` renews expiry and appends
+  `LEASE_HEARTBEAT`. It never reclaims: a holder that lost its lease learns it
+  here as `STALE_LEASE`, `LEASE_NOT_OWNED`, or `LEASE_EXPIRED` rather than
+  writing into a run it no longer owns.
+- Every mutating path — `WriteRecord`, `AppendEvent`, `Mutate`,
+  `RepairLedger`, and both `RunTx` write methods — passes one guard,
+  `fencedWriteGuard(durable, presented, now, op)`. The durable lease must
+  match the presented holder **and** generation and be unexpired. An unleased
+  run accepts only a nil lease, and a lease the record no longer knows about
+  is stale, so a holder cannot keep writing after a release. The generation,
+  not the holder string, is the fencing token, which is what makes PID reuse
+  after a crash harmless.
+- `checkRecordLeaseTransition` additionally stops a record write from
+  installing, transferring, or renumbering a lease. Without it a caller could
+  mint a new generation by writing a crafted record and bypass the acquire
+  path's discipline and audit trail.
+- Releasing a started run is the terminal write, not a separate call: the
+  domain forbids a lease on a terminal status and requires one on every other
+  live status, so the one shutdown path is also the release. `ReleaseLease`
+  exists only for a run still in `CREATED`.
+- All lease time comes from the store's injected clock, never from a hidden
+  `time.Now` in tests and never from a sleep. Fencing reads the record on each
+  append, which supersedes the earlier stat-only record check: ownership
+  cannot be verified without the stored lease.
+
+**Reclamation.** Only `AcquireLease` may reclaim a stale lock directory. When
+`Mkdir` finds the directory present, the durable lease decides: valid means a
+live holder and `STORE_LOCKED`; expired or absent means the holder is gone.
+The stale directory is renamed aside atomically, then a fresh `Mkdir` decides
+the single winner, so two processes that both found the lease expired cannot
+both end up holding the run. The moved-aside directory is empty by
+construction and its removal is cleanup, never part of the safety argument.
+
+**Reads never wedge behind a crashed run.** `ReadRecord` and `ReadEvents`
+honor the lock directory only while the durable lease is valid. With an
+expired or absent lease they proceed without it, because a holder must
+install a valid lease before it can write, so a lock directory without one is
+stale by definition. The bypass never mutates and never steals: the directory
+is left in place for `AcquireLease`, and corruption still fails closed. A
+live writer can only exist with a valid lease, which is exactly the case that
+still takes the lock, so the only new exposure is reading state a crashed
+process left behind — which is what makes `inspect` useful on the runs that
+need it most.
 
 A slot is discarded once nothing is queued on it: the entry carries a waiter
 count, a release with no waiter removes the slot from the map, and a release
@@ -277,6 +332,11 @@ later PRs:
 | Unsafe run id, state root, or symlinked state path | `INVALID_RUN_ID`, `PATH_ESCAPE` |
 | Run or run directory absent | `RECORD_NOT_FOUND` |
 | Lock directory already exists | `STORE_LOCKED` |
+| Write on a run leased to another holder, or with no lease presented | `LEASE_NOT_OWNED` |
+| Write with an earlier generation, or a lease the record no longer holds | `STALE_LEASE` |
+| Write after the lease's expiry instant | `LEASE_EXPIRED` |
+| Malformed lease, non-positive TTL, or a lease change outside `AcquireLease` | `INVALID_LEASE` |
+| Acquire, heartbeat, or release on a terminal run | `TERMINAL_IMMUTABLE` |
 | Corrupt or malformed durable document, invalid event/log | `INVALID_RECORD` |
 | Caller-supplied record that fails validation on write | underlying domain kind |
 | Size, line, or event-count bound exceeded | `CAPTURE_LIMIT` |
@@ -315,9 +375,14 @@ the public API.
 | Operation after close | `STORE_CLOSED`, never an unclassified filesystem error |
 | Crash mid-append, torn final line | Reads and appends fail closed until `RepairLedger` drops only the torn tail |
 | Interior corruption, even beside a torn tail | Repair fails classified and writes nothing |
+| Crash leaving a lock directory behind | Reads stay inspectable; `AcquireLease` reclaims once the lease lapses |
+| Zombie write after a generation moved on | `STALE_LEASE` on append, record write, transaction, repair, and release |
+| Crafted record installing or renumbering a lease | `INVALID_LEASE` / `STALE_LEASE`; only `AcquireLease` changes generations |
+| Two processes reclaiming one stale lock | Exactly one wins the rename-aside plus `Mkdir`; the loser gets `STORE_LOCKED` |
 
 ## Non-goals
 
-No run manager, create/inspect orchestration, lease, heartbeat, reaper,
-`Run.Close`, ledger resource lifecycle, CLI surface, Git execution, snapshot
-integration, or compatibility verdicts.
+No run manager, create/inspect orchestration, `Run.Close`, resource-ledger
+lifecycle, CLI surface, Git execution, snapshot integration, or compatibility
+verdicts. The lease operations here are store primitives; the manager that
+drives a heartbeat loop and a resume flow is the next milestone's work.

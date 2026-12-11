@@ -12,7 +12,13 @@ import (
 // whole write happens while the per-run lock is held. The record must
 // validate, its run id must match runID, and the encoded payload must fit
 // the record size bound.
-func (s *Store) WriteRecord(ctx context.Context, runID string, rec domain.RunRecord) error {
+//
+// The write is fenced: lease must be the lease currently stored in the run's
+// record, same holder and same generation, unexpired. An unleased run accepts
+// only a nil lease. A record write may refresh the lease it already holds or
+// clear it; installing, reclaiming, or transferring one is AcquireLease's
+// job, so a crafted record cannot mint a new generation behind the fence.
+func (s *Store) WriteRecord(ctx context.Context, runID string, lease *domain.Lease, rec domain.RunRecord) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	if err := s.admit(opWriteRecord); err != nil {
 		return err
@@ -39,7 +45,7 @@ func (s *Store) WriteRecord(ctx context.Context, runID string, rec domain.RunRec
 	if err != nil {
 		return err
 	}
-	werr := s.writeRecordLocked(id, payload)
+	werr := s.writeRecordGuardedLocked(id, lease, rec, payload, opWriteRecord)
 	uerr := lock.Unlock()
 	if werr != nil {
 		return werr
@@ -178,12 +184,15 @@ func (s *Store) ReadRecord(ctx context.Context, runID string) (domain.RunRecord,
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
-	lock, err := s.withLock(ctx, id, opReadRecord, false)
+	lock, err := s.readLock(ctx, id, opReadRecord)
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
 	rec, rerr := s.readRecordLocked(id)
-	uerr := lock.Unlock()
+	var uerr error
+	if lock != nil {
+		uerr = lock.Unlock()
+	}
 	if rerr != nil {
 		return domain.RunRecord{}, rerr
 	}

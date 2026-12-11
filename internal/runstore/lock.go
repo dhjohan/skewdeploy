@@ -139,6 +139,105 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool) (*RunL
 	return &RunLock{store: s, runID: id, slot: slot, lockPath: lp}, nil
 }
 
+// withLockForAcquire acquires the per-run lock for lease acquisition, and is
+// the only path that may reclaim a lock directory left by a crashed process.
+//
+// Reclamation is gated on the durable lease. A valid lease means a live
+// holder, so the lock is genuine contention and STORE_LOCKED stands. An
+// expired or absent lease means the holder is gone, because a process holding
+// the lock directory must have installed a valid lease before it could write.
+// Nothing else in the store steals a lock: reads bypass a stale one without
+// touching it, and every other write fails fenced.
+func (s *Store) withLockForAcquire(ctx context.Context, id, op string) (*RunLock, error) {
+	lock, err := s.withLock(ctx, id, op, false)
+	if err == nil {
+		return lock, nil
+	}
+	if !hasKind(err, domain.ErrorKindStoreLocked) {
+		return nil, err
+	}
+	rec, rerr := s.readRecordLocked(id)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if rec.Lease != nil && !rec.Lease.Expired(s.now()) {
+		return nil, err
+	}
+	return s.reclaimStaleLock(ctx, id, op)
+}
+
+// reclaimStaleLock takes a lock directory whose lease has lapsed. The stale
+// directory is first renamed aside, which is atomic: only one contender can
+// move the original, and the others observe it gone. The fresh Mkdir then
+// decides the single winner, so two processes that both found the lease
+// expired cannot both end up holding the run.
+func (s *Store) reclaimStaleLock(ctx context.Context, id, op string) (*RunLock, error) {
+	slot := s.acquireSlot(id)
+	select {
+	case <-slot.ch:
+		s.markAcquired(slot)
+	case <-ctx.Done():
+		s.abandonSlot(id, slot)
+		return nil, classifyContext(op, ctx.Err())
+	}
+	if _, err := s.requireRunDir(id, op); err != nil {
+		s.releaseSlot(id, slot)
+		return nil, err
+	}
+	stale := lockDirPath(id)
+	aside, err := reclaimedLockPath(id)
+	if err != nil {
+		s.releaseSlot(id, slot)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to generate reclaim path", err)
+	}
+	if err := s.root.Rename(stale, aside); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		s.releaseSlot(id, slot)
+		return nil, classifyFS(op, err)
+	}
+	if err := s.root.Mkdir(stale, 0o700); err != nil {
+		s.releaseSlot(id, slot)
+		if errors.Is(err, fs.ErrExist) {
+			return nil, newError(domain.ErrorKindStoreLocked, op, "run lock is already held", nil)
+		}
+		return nil, classifyFS(op, err)
+	}
+	// The moved-aside directory is empty by construction. Removing it is
+	// cleanup, never part of the safety argument, so a failure to remove it
+	// does not fail an acquisition that already succeeded.
+	_ = s.root.Remove(aside)
+	return &RunLock{store: s, runID: id, slot: slot, lockPath: stale}, nil
+}
+
+// readLock acquires the per-run lock for a read-only operation. A lock
+// directory backed by a valid lease means a live writer, so the read fails
+// with STORE_LOCKED exactly as before. A lock directory whose lease is
+// expired or absent is stale by definition, so the read proceeds without it,
+// which is what keeps a crashed run inspectable instead of wedged behind its
+// own stale lock.
+//
+// The bypass never mutates and never steals: the stale directory is left in
+// place for AcquireLease to reclaim, and a read that finds corruption still
+// fails closed. A concurrent live writer can only exist while its lease is
+// valid, which is precisely the case that still takes the lock, so the only
+// new exposure is reading state a crashed process left behind.
+func (s *Store) readLock(ctx context.Context, id, op string) (*RunLock, error) {
+	lock, err := s.withLock(ctx, id, op, false)
+	if err == nil {
+		return lock, nil
+	}
+	if !hasKind(err, domain.ErrorKindStoreLocked) {
+		return nil, err
+	}
+	rec, rerr := s.readRecordLocked(id)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if rec.Lease != nil && !rec.Lease.Expired(s.now()) {
+		return nil, err
+	}
+	return nil, nil
+}
+
 // acquireSlot registers one waiter for id's in-process slot, creating the
 // slot with its acquisition token pre-loaded when no waiter holds it.
 func (s *Store) acquireSlot(id string) *lockSlot {

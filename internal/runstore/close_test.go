@@ -38,25 +38,35 @@ func TestClosedStoreRejectsEveryOperation(t *testing.T) {
 			return s.CreateRun(testBackground, testRecord(t, testRunID))
 		},
 		"write-record": func() error {
-			return s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID))
+			return s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID))
 		},
 		"read-record": func() error {
 			_, err := s.ReadRecord(testBackground, testRunID)
 			return err
 		},
 		"append-event": func() error {
-			return s.AppendEvent(testBackground, testRunID, testEvent(1))
+			return s.AppendEvent(testBackground, testRunID, nil, testEvent(1))
 		},
 		"read-events": func() error {
 			_, err := s.ReadEvents(testBackground, testRunID)
 			return err
 		},
 		"mutate": func() error {
-			return s.Mutate(testBackground, testRunID, func(tx *RunTx) error { return nil })
+			return s.Mutate(testBackground, testRunID, nil, func(tx *RunTx) error { return nil })
 		},
 		"repair-ledger": func() error {
-			_, err := s.RepairLedger(testBackground, testRunID)
+			_, err := s.RepairLedger(testBackground, testRunID, nil)
 			return err
+		},
+		"acquire-lease": func() error {
+			_, err := s.AcquireLease(testBackground, testRunID, "holder-1", time.Hour)
+			return err
+		},
+		"heartbeat": func() error {
+			return s.Heartbeat(testBackground, testRunID, nil, time.Hour)
+		},
+		"release-lease": func() error {
+			return s.ReleaseLease(testBackground, testRunID, nil)
 		},
 		"with-lock": func() error {
 			lock, err := s.WithLock(testBackground, testRunID)
@@ -81,7 +91,7 @@ func TestCloseWaitsForInFlightCriticalSection(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{})
-	if err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
 		t.Fatalf("seed WriteRecord = %v, want nil", err)
 	}
 
@@ -99,7 +109,7 @@ func TestCloseWaitsForInFlightCriticalSection(t *testing.T) {
 
 	appended := make(chan error, 1)
 	go func() {
-		appended <- s.AppendEvent(testBackground, testRunID, testEvent(1))
+		appended <- s.AppendEvent(testBackground, testRunID, nil, testEvent(1))
 	}()
 	// The append is now inside its critical section, so the store has work in
 	// flight before Close is called.
@@ -148,7 +158,7 @@ func TestCloseDeadlineRejectsNewWorkButRetriesClose(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
-	if err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
 		t.Fatalf("seed WriteRecord = %v, want nil", err)
 	}
 
@@ -165,7 +175,7 @@ func TestCloseDeadlineRejectsNewWorkButRetriesClose(t *testing.T) {
 	}
 	appended := make(chan error, 1)
 	go func() {
-		appended <- s.AppendEvent(testBackground, testRunID, testEvent(1))
+		appended <- s.AppendEvent(testBackground, testRunID, nil, testEvent(1))
 	}()
 	<-entered
 
@@ -174,7 +184,7 @@ func TestCloseDeadlineRejectsNewWorkButRetriesClose(t *testing.T) {
 	requireKind(t, s.Close(expired), domain.ErrorKindTimeout)
 
 	// New work is already rejected, even though the drain has not finished.
-	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(2)), domain.ErrorKindStoreClosed)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(2)), domain.ErrorKindStoreClosed)
 	_, readErr := s.ReadRecord(testBackground, testRunID)
 	requireKind(t, readErr, domain.ErrorKindStoreClosed)
 
@@ -204,7 +214,7 @@ func TestCloseIsIdempotentUnderConcurrency(t *testing.T) {
 	const runs = 4
 	for i := 1; i <= runs; i++ {
 		id := testRunIDN(i)
-		if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
+		if err := s.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
 			t.Fatalf("seed WriteRecord(%s) = %v, want nil", id, err)
 		}
 	}
@@ -216,7 +226,7 @@ func TestCloseIsIdempotentUnderConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i-1] = s.AppendEvent(testBackground, testRunIDN(i), testEvent(1))
+			errs[i-1] = s.AppendEvent(testBackground, testRunIDN(i), nil, testEvent(1))
 		}(i)
 	}
 	for i := 0; i < closers; i++ {
@@ -253,10 +263,10 @@ func TestLockSlotMapShrinksAfterRunsComplete(t *testing.T) {
 	const runs = 24
 	for i := 1; i <= runs; i++ {
 		id := testRunIDN(i)
-		if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
+		if err := s.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
 			t.Fatalf("WriteRecord(%s) = %v, want nil", id, err)
 		}
-		if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
+		if err := s.AppendEvent(testBackground, id, nil, testEvent(1)); err != nil {
 			t.Fatalf("AppendEvent(%s) = %v, want nil", id, err)
 		}
 		if _, err := s.ReadRecord(testBackground, id); err != nil {

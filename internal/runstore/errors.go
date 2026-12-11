@@ -50,6 +50,12 @@ func newError(kind domain.ErrorKind, op, detail string, err error) *Error {
 	return &Error{Kind: kind, Op: op, Detail: redact.RedactString(detail), Err: err}
 }
 
+// hasKind reports whether err is a store error carrying kind.
+func hasKind(err error, kind domain.ErrorKind) bool {
+	var storeErr *Error
+	return errors.As(err, &storeErr) && storeErr.Kind == kind
+}
+
 // kindOfRunError preserves the domain classification of a wrapped domain
 // error and fails closed to INVALID_RECORD for unknown shapes.
 func kindOfRunError(err error) domain.ErrorKind {

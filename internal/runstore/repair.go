@@ -47,7 +47,10 @@ type LedgerRepair struct {
 // sequence the record path uses, so a crash during repair leaves either the
 // pre-repair or the post-repair state, both of which are valid inputs to a
 // re-run.
-func (s *Store) RepairLedger(ctx context.Context, runID string) (LedgerRepair, error) {
+// Repair is fenced like every other write: the caller must hold the run's
+// current lease, or no lease when the run was never leased, so recovery after
+// a crash is AcquireLease first and RepairLedger second.
+func (s *Store) RepairLedger(ctx context.Context, runID string, lease *domain.Lease) (LedgerRepair, error) {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	if err := s.admit(opRepairLedger); err != nil {
 		return LedgerRepair{}, err
@@ -61,7 +64,7 @@ func (s *Store) RepairLedger(ctx context.Context, runID string) (LedgerRepair, e
 	if err != nil {
 		return LedgerRepair{}, err
 	}
-	report, rerr := s.repairLedgerLocked(id)
+	report, rerr := s.repairLedgerLocked(id, lease)
 	uerr := lock.Unlock()
 	if rerr != nil {
 		return LedgerRepair{}, rerr
@@ -70,11 +73,18 @@ func (s *Store) RepairLedger(ctx context.Context, runID string) (LedgerRepair, e
 }
 
 // repairLedgerLocked performs the repair while the per-run lock is held.
-func (s *Store) repairLedgerLocked(id string) (LedgerRepair, error) {
-	dir, err := s.requireRunDirAndRecord(id, opRepairLedger)
+func (s *Store) repairLedgerLocked(id string, lease *domain.Lease) (LedgerRepair, error) {
+	if _, err := s.requireRunDirAndRecord(id, opRepairLedger); err != nil {
+		return LedgerRepair{}, err
+	}
+	rec, err := s.readRecordLocked(id)
 	if err != nil {
 		return LedgerRepair{}, err
 	}
+	if err := fencedWriteGuard(rec.Lease, lease, s.now(), opRepairLedger); err != nil {
+		return LedgerRepair{}, err
+	}
+	dir := runDir(id)
 	maxFile := s.ledgerFileMaxBytes()
 	previous, err := s.readOptionalFile(dir, eventsPreviousFileName, maxFile, opRepairLedger)
 	if err != nil {

@@ -15,7 +15,7 @@ func TestAppendEventRequiresExistingRecord(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{})
-	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(1)), domain.ErrorKindRecordNotFound)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(1)), domain.ErrorKindRecordNotFound)
 
 	// Nothing may have been created: an event must not bring a run into being.
 	if _, err := os.Stat(runDirOnDisk(root, testRunID)); !os.IsNotExist(err) {
@@ -31,7 +31,7 @@ func TestMutateAppendBeforeRecordFails(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{})
-	err := s.Mutate(testBackground, testRunID, func(tx *RunTx) error {
+	err := s.Mutate(testBackground, testRunID, nil, func(tx *RunTx) error {
 		return tx.AppendEvent(testEvent(1))
 	})
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
@@ -46,7 +46,7 @@ func TestMutateCreateThenAppendWorks(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
-	err := s.Mutate(testBackground, testRunID, func(tx *RunTx) error {
+	err := s.Mutate(testBackground, testRunID, nil, func(tx *RunTx) error {
 		if err := tx.WriteRecord(testRecord(t, testRunID)); err != nil {
 			return err
 		}
@@ -82,8 +82,9 @@ func TestCreateRunDuplicateRejected(t *testing.T) {
 		t.Fatalf("CreateRun = %v, want nil", err)
 	}
 	// Mutating the record must not turn a later create into a fresh run.
+	lease := acquireTestLease(t, s, testRunID)
 	running := runningRecord(rec)
-	if err := s.WriteRecord(testBackground, testRunID, running); err != nil {
+	if err := s.WriteRecord(testBackground, testRunID, lease, running); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
 	requireKind(t, s.CreateRun(testBackground, rec), domain.ErrorKindRunExists)
@@ -114,13 +115,13 @@ func TestAppendAfterRecordRemovalFails(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	seedRunRecord(t, s)
-	if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	if err := os.Remove(filepath.Join(runDirOnDisk(root, testRunID), recordFileName)); err != nil {
 		t.Fatalf("Remove(run.json) = %v, want nil", err)
 	}
-	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(2)), domain.ErrorKindRecordNotFound)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(2)), domain.ErrorKindRecordNotFound)
 }
 
 // TestEmptyRunRecordIsCorruptionNotAbsence verifies a zero-length run.json is
@@ -136,6 +137,6 @@ func TestEmptyRunRecordIsCorruptionNotAbsence(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runDirOnDisk(root, testRunID), recordFileName), nil, 0o600); err != nil {
 		t.Fatalf("WriteFile(empty run.json) = %v, want nil", err)
 	}
-	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(1)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(1)), domain.ErrorKindInvalidRecord)
 	requireKind(t, s.CreateRun(testBackground, testRecord(t, testRunID)), domain.ErrorKindInvalidRecord)
 }

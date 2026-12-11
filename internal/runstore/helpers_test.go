@@ -20,6 +20,9 @@ var testBackground = context.Background()
 
 const testRunID = "run-0001-abcd"
 
+// testHolder is the lease holder identity shared by the store tests.
+const testHolder = "holder-1"
+
 // newTestStore opens a Store on a fresh temporary state root.
 func newTestStore(t *testing.T, opts Options) (*Store, string) {
 	t.Helper()
@@ -52,13 +55,27 @@ func testRecord(t *testing.T, runID string) domain.RunRecord {
 	return rec
 }
 
+// acquireTestLease installs a lease for the test run through the real
+// acquire path, with a deterministic clock so lease timestamps and record
+// validation are reproducible. Tests that exercise fencing or expiry set
+// their own clock instead of using this helper.
+func acquireTestLease(t *testing.T, s *Store, id string) *domain.Lease {
+	t.Helper()
+	s.now = testTime
+	lease, err := s.AcquireLease(testBackground, id, testHolder, time.Hour)
+	if err != nil {
+		t.Fatalf("AcquireLease = %v, want nil", err)
+	}
+	return lease
+}
+
 // runningRecord returns a valid CREATED -> RUNNING transition of rec.
 func runningRecord(rec domain.RunRecord) domain.RunRecord {
 	out := rec
 	out.Status = domain.RunStatusRunning
 	out.UpdatedAt = rec.CreatedAt.Add(time.Minute)
 	out.Lease = &domain.Lease{
-		Holder:          "holder-1",
+		Holder:          testHolder,
 		AcquiredAt:      rec.CreatedAt,
 		LastHeartbeatAt: rec.CreatedAt.Add(time.Minute),
 		ExpiresAt:       rec.CreatedAt.Add(time.Hour),
@@ -97,7 +114,7 @@ func requireKind(t *testing.T, err error, want domain.ErrorKind) {
 // record-before-events guard deliberately do not call this.
 func seedRunRecord(t *testing.T, s *Store) {
 	t.Helper()
-	if err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
 		t.Fatalf("seed WriteRecord = %v, want nil", err)
 	}
 }

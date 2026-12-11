@@ -42,7 +42,7 @@ func TestCrossStoreLockContention(t *testing.T) {
 	// A second Store instance on the same root must see STORE_LOCKED.
 	_, err = s2.WithLock(context.Background(), id)
 	requireKind(t, err, domain.ErrorKindStoreLocked)
-	requireKind(t, s2.AppendEvent(testBackground, id, testEvent(1)), domain.ErrorKindStoreLocked)
+	requireKind(t, s2.AppendEvent(testBackground, id, nil, testEvent(1)), domain.ErrorKindStoreLocked)
 
 	if err := lock1.Unlock(); err != nil {
 		t.Fatalf("Unlock = %v, want nil", err)
@@ -87,7 +87,7 @@ func TestSameStoreConcurrentAppendersSerializeWithoutSleeps(t *testing.T) {
 			if len(events) > 0 {
 				last = events[len(events)-1].Seq
 			}
-			err = s.appendLocked(id, testEvent(last+1))
+			err = s.appendLocked(id, nil, testEvent(last+1))
 			if uerr := lock.Unlock(); err == nil {
 				err = uerr
 			}

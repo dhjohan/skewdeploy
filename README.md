@@ -73,11 +73,19 @@ are reclaimed when a run finishes, so a long-lived store's slot map is bounded
 by concurrency rather than by the number of runs it ever touched.
 
 A crash that tears the final ledger line no longer wedges the run.
-`RepairLedger(ctx, runID)` drops at most that one incomplete line, validates
-the retained history with the same code the read path uses, and commits
-atomically — so it is deterministic, idempotent, and leaves interior
+`RepairLedger(ctx, runID, lease)` drops at most that one incomplete line,
+validates the retained history with the same code the read path uses, and
+commits atomically — so it is deterministic, idempotent, and leaves interior
 corruption fatal. Reads never repair on their own, and the report carries the
 last retained sequence as the caller's resume point.
+
+Ownership is a lease in the run record, not the lock directory.
+`AcquireLease` installs a new generation, `Heartbeat` renews it, and every
+mutating path is fenced against it, so a process whose lease was reclaimed
+gets `STALE_LEASE` instead of writing into a run it no longer owns. A stale
+lock directory left by a crash is reclaimed by `AcquireLease` once the lease
+lapses, and reads bypass it so a crashed run stays inspectable. All lease time
+comes from the store's injected clock.
 
 There is no run CLI surface yet, and no run performs migration work or emits a
 compatibility verdict.

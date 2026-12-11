@@ -19,7 +19,7 @@ func TestAtomicWriteInitialRecordIsFullJSON(t *testing.T) {
 	// HTML-significant characters must be escaped in the durable payload.
 	rec.Error = &domain.ReportError{Kind: domain.ErrorKindTimeout, Message: "a<b&c>"}
 
-	if err := s.WriteRecord(testBackground, id, rec); err != nil {
+	if err := s.WriteRecord(testBackground, id, nil, rec); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
 	raw := readRunFile(t, s, recordFileName)
@@ -52,7 +52,7 @@ func TestAtomicWritePreRenameFailureKeepsPreviousRecord(t *testing.T) {
 	s, root := newTestStore(t, Options{})
 	id := testRunID
 	rec1 := testRecord(t, id)
-	if err := s.WriteRecord(testBackground, id, rec1); err != nil {
+	if err := s.WriteRecord(testBackground, id, nil, rec1); err != nil {
 		t.Fatalf("WriteRecord(v1) = %v, want nil", err)
 	}
 
@@ -62,8 +62,9 @@ func TestAtomicWritePreRenameFailureKeepsPreviousRecord(t *testing.T) {
 		t.Fatalf("WriteFile(keep.txt) = %v, want nil", err)
 	}
 
+	lease := acquireTestLease(t, s, id)
 	s.beforeRename = func() error { return errors.New("injected pre-rename abort") }
-	err := s.WriteRecord(testBackground, id, runningRecord(rec1))
+	err := s.WriteRecord(testBackground, id, lease, runningRecord(rec1))
 	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 
 	// The previous record is intact and complete.
@@ -88,12 +89,13 @@ func TestAtomicWritePostRenameFailureLeavesCompleteOldOrNewJSON(t *testing.T) {
 	s, root := newTestStore(t, Options{})
 	id := testRunID
 	rec1 := testRecord(t, id)
-	if err := s.WriteRecord(testBackground, id, rec1); err != nil {
+	if err := s.WriteRecord(testBackground, id, nil, rec1); err != nil {
 		t.Fatalf("WriteRecord(v1) = %v, want nil", err)
 	}
 
+	lease := acquireTestLease(t, s, id)
 	s.afterRename = func() error { return errors.New("injected post-rename fault") }
-	err := s.WriteRecord(testBackground, id, runningRecord(rec1))
+	err := s.WriteRecord(testBackground, id, lease, runningRecord(rec1))
 	// Falsification case: a broken implementation that returned success
 	// after a failed rename would be caught here — the failure must be
 	// reported, never swallowed.
@@ -132,7 +134,7 @@ func TestAtomicWriteRenameOntoDirectoryFailsClosed(t *testing.T) {
 	// Renaming a file onto a directory fails on every platform, so this
 	// forces a real rename failure without hooks. The error must be reported
 	// and there must be no remove-then-rename destructive fallback.
-	err := s.WriteRecord(testBackground, id, testRecord(t, id))
+	err := s.WriteRecord(testBackground, id, nil, testRecord(t, id))
 	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 
 	info, serr := os.Lstat(filepath.Join(dir, recordFileName))
