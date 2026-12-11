@@ -156,7 +156,7 @@ func (s *Store) withLockForAcquire(ctx context.Context, id, op string) (*RunLock
 	if !hasKind(err, domain.ErrorKindStoreLocked) {
 		return nil, err
 	}
-	rec, rerr := s.readRecordLocked(id)
+	rec, rerr := s.readRecordLocked(id, op)
 	if rerr != nil {
 		return nil, rerr
 	}
@@ -228,7 +228,7 @@ func (s *Store) readLock(ctx context.Context, id, op string) (*RunLock, error) {
 	if !hasKind(err, domain.ErrorKindStoreLocked) {
 		return nil, err
 	}
-	rec, rerr := s.readRecordLocked(id)
+	rec, rerr := s.readRecordLocked(id, op)
 	if rerr != nil {
 		return nil, rerr
 	}

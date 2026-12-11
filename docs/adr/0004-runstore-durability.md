@@ -348,6 +348,13 @@ Corruption and I/O failure are deliberately distinct kinds: a later reconciler
 must act on `INVALID_RECORD` and must never treat an `MALFORMED_OUTPUT` I/O
 failure as evidence that a durable document is damaged.
 
+Operation labels are part of the same contract. A failure is labelled with the
+public operation the caller invoked, never with the shared helper that
+produced it, so helpers take the calling operation as a parameter. No public
+method may return an unclassified error.
+`TestPublicErrorsAreClassifiedAndLabelled` enforces both rules from outside
+the package.
+
 ### Fault injection
 
 Unexported no-op hooks (`beforeRename`, `afterRename`, `beforeRotate`,

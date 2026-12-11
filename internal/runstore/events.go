@@ -53,7 +53,7 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lea
 // rather than a silently created run directory. The record also carries the
 // durable lease the append is fenced against.
 func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent) error {
-	rec, err := s.readRecordLocked(id)
+	rec, err := s.readRecordLocked(id, opAppendEvent)
 	if err != nil {
 		return err
 	}

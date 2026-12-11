@@ -76,7 +76,7 @@ func checkRecordLeaseTransition(durable, next *domain.Lease, op string) error {
 // writeRecordGuardedLocked checks ownership and the lease transition against
 // the durable record, then performs the atomic record write.
 func (s *Store) writeRecordGuardedLocked(id string, lease *domain.Lease, rec domain.RunRecord, payload []byte, op string) error {
-	durable, err := s.durableLease(id)
+	durable, err := s.durableLease(id, op)
 	if err != nil {
 		return err
 	}
@@ -91,8 +91,8 @@ func (s *Store) writeRecordGuardedLocked(id string, lease *domain.Lease, rec dom
 
 // durableLease returns the lease stored in the run's record, or nil when the
 // run has no record yet, which is an unleased run.
-func (s *Store) durableLease(id string) (*domain.Lease, error) {
-	rec, err := s.readRecordLocked(id)
+func (s *Store) durableLease(id, op string) (*domain.Lease, error) {
+	rec, err := s.readRecordLocked(id, op)
 	if err != nil {
 		if hasKind(err, domain.ErrorKindRecordNotFound) {
 			return nil, nil
@@ -145,7 +145,7 @@ func (s *Store) AcquireLease(ctx context.Context, runID, holder string, ttl time
 
 // acquireLeaseLocked performs the acquisition while the per-run lock is held.
 func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration) (*domain.Lease, error) {
-	rec, err := s.readRecordLocked(id)
+	rec, err := s.readRecordLocked(id, opAcquireLease)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +237,7 @@ func (s *Store) Heartbeat(ctx context.Context, runID string, lease *domain.Lease
 
 // heartbeatLocked performs the renewal while the per-run lock is held.
 func (s *Store) heartbeatLocked(id string, lease *domain.Lease, ttl time.Duration) error {
-	rec, err := s.readRecordLocked(id)
+	rec, err := s.readRecordLocked(id, opHeartbeat)
 	if err != nil {
 		return err
 	}
@@ -302,7 +302,7 @@ func (s *Store) ReleaseLease(ctx context.Context, runID string, lease *domain.Le
 
 // releaseLeaseLocked clears the lease while the per-run lock is held.
 func (s *Store) releaseLeaseLocked(id string, lease *domain.Lease) error {
-	rec, err := s.readRecordLocked(id)
+	rec, err := s.readRecordLocked(id, opReleaseLease)
 	if err != nil {
 		return err
 	}

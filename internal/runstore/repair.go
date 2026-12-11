@@ -77,7 +77,7 @@ func (s *Store) repairLedgerLocked(id string, lease *domain.Lease) (LedgerRepair
 	if _, err := s.requireRunDirAndRecord(id, opRepairLedger); err != nil {
 		return LedgerRepair{}, err
 	}
-	rec, err := s.readRecordLocked(id)
+	rec, err := s.readRecordLocked(id, opRepairLedger)
 	if err != nil {
 		return LedgerRepair{}, err
 	}
