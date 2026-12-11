@@ -12,7 +12,8 @@ import (
 // whole write happens while the per-run lock is held. The record must
 // validate, its run id must match runID, and the encoded payload must fit
 // the record size bound.
-func (s *Store) WriteRecord(runID string, rec domain.RunRecord) error {
+func (s *Store) WriteRecord(ctx context.Context, runID string, rec domain.RunRecord) error {
+	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	id, err := validateRunID(opWriteRecord, runID)
 	if err != nil {
 		return err
@@ -25,12 +26,12 @@ func (s *Store) WriteRecord(runID string, rec domain.RunRecord) error {
 	}
 	payload, err := encodeJSONLine(rec)
 	if err != nil {
-		return newError(domain.ErrorKindMalformedOutput, opWriteRecord, "failed to encode run record", err)
+		return newError(domain.ErrorKindStoreIOFailed, opWriteRecord, "failed to encode run record", err)
 	}
 	if int64(len(payload)) > s.maxRecordBytes {
 		return newError(domain.ErrorKindCaptureLimit, opWriteRecord, "encoded run record exceeds the size bound", nil)
 	}
-	lock, err := s.withLock(context.Background(), id, opWriteRecord, true)
+	lock, err := s.withLock(ctx, id, opWriteRecord, true)
 	if err != nil {
 		return err
 	}
@@ -56,12 +57,13 @@ func (s *Store) writeRecordLocked(id string, payload []byte) error {
 // genuine absence is reported as RECORD_NOT_FOUND; empty, truncated,
 // malformed, or trailing-content JSON is a classified error, and a zero-value
 // record is never returned with a nil error.
-func (s *Store) ReadRecord(runID string) (domain.RunRecord, error) {
+func (s *Store) ReadRecord(ctx context.Context, runID string) (domain.RunRecord, error) {
+	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	id, err := validateRunID(opReadRecord, runID)
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
-	lock, err := s.withLock(context.Background(), id, opReadRecord, false)
+	lock, err := s.withLock(ctx, id, opReadRecord, false)
 	if err != nil {
 		return domain.RunRecord{}, err
 	}

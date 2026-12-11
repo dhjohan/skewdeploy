@@ -71,6 +71,10 @@ func classifyContext(op string, err error) *Error {
 // classifyFS maps an unexpected filesystem failure to a bounded
 // infrastructure error. Absence is classified by the caller, which knows
 // whether a missing file means RECORD_NOT_FOUND.
+//
+// Filesystem failures are STORE_IO_FAILED, never MALFORMED_OUTPUT: a caller
+// must be able to tell "this run could not be read" from "this run's durable
+// document is damaged", because only the latter is repairable state.
 func classifyFS(op string, err error) *Error {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -78,8 +82,17 @@ func classifyFS(op string, err error) *Error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return classifyContext(op, err)
 	case errors.Is(err, fs.ErrPermission):
-		return newError(domain.ErrorKindMalformedOutput, op, "permission denied accessing run state", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "permission denied accessing run state", err)
 	default:
-		return newError(domain.ErrorKindMalformedOutput, op, "run state access failed", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "run state access failed", err)
 	}
+}
+
+// contextOrBackground lets a nil context degrade to Background instead of
+// hanging forever on a nil-channel select.
+func contextOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }

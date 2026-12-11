@@ -11,6 +11,9 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/runstore"
 )
 
+// externalBackground is the ambient context for the external API smoke test.
+var externalBackground = context.Background()
+
 // TestPublicAPISmoke exercises the public API from outside the package, the
 // way the M1 run layer will consume it.
 func TestPublicAPISmoke(t *testing.T) {
@@ -27,10 +30,10 @@ func TestPublicAPISmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRunRecord = %v, want nil", err)
 	}
-	if err := s.WriteRecord(id, rec); err != nil {
+	if err := s.WriteRecord(externalBackground, id, rec); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
-	got, err := s.ReadRecord(id)
+	got, err := s.ReadRecord(externalBackground, id)
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)
 	}
@@ -45,10 +48,10 @@ func TestPublicAPISmoke(t *testing.T) {
 		Detail:   "created",
 		Redacted: true,
 	}
-	if err := s.AppendEvent(id, event); err != nil {
+	if err := s.AppendEvent(externalBackground, id, event); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(externalBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
@@ -68,7 +71,7 @@ func TestPublicAPISmoke(t *testing.T) {
 	}
 
 	// Public errors are classified and never contain the state root.
-	_, err = s.ReadRecord("run-9999-zzzz")
+	_, err = s.ReadRecord(externalBackground, "run-9999-zzzz")
 	var storeErr *runstore.Error
 	if !errors.As(err, &storeErr) {
 		t.Fatalf("ReadRecord error type = %T, want *runstore.Error", err)

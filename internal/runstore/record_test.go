@@ -14,7 +14,7 @@ func TestReadRecordNotFound(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
-	rec, err := s.ReadRecord(testRunID)
+	rec, err := s.ReadRecord(testBackground, testRunID)
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
 	if rec != (domain.RunRecord{}) {
 		t.Fatalf("ReadRecord returned %+v with error, want zero record", rec)
@@ -25,16 +25,16 @@ func TestReadRecordInvalidRunID(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
-	_, err := s.ReadRecord("../escape")
+	_, err := s.ReadRecord(testBackground, "../escape")
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 
-	err = s.WriteRecord("../escape", testRecord(t, testRunID))
+	err = s.WriteRecord(testBackground, "../escape", testRecord(t, testRunID))
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 
-	err = s.AppendEvent("../escape", testEvent(1))
+	err = s.AppendEvent(testBackground, "../escape", testEvent(1))
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 
-	_, err = s.ReadEvents("../escape")
+	_, err = s.ReadEvents(testBackground, "../escape")
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 }
 
@@ -43,7 +43,7 @@ func TestWriteRecordRejectsMismatchedRunID(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{})
 	other := testRecord(t, "run-0002-efgh")
-	err := s.WriteRecord(testRunID, other)
+	err := s.WriteRecord(testBackground, testRunID, other)
 	requireKind(t, err, domain.ErrorKindInvalidRunID)
 }
 
@@ -53,7 +53,7 @@ func TestWriteRecordRejectsInvalidRecord(t *testing.T) {
 	s, _ := newTestStore(t, Options{})
 	rec := testRecord(t, testRunID)
 	rec.SchemaVersion = "skewdeploy.run.v999"
-	err := s.WriteRecord(testRunID, rec)
+	err := s.WriteRecord(testBackground, testRunID, rec)
 	requireKind(t, err, domain.ErrorKindInvalidRecord)
 }
 
@@ -61,7 +61,7 @@ func TestWriteRecordRejectsOversizedPayload(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{MaxRecordBytes: 32})
-	err := s.WriteRecord(testRunID, testRecord(t, testRunID))
+	err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID))
 	requireKind(t, err, domain.ErrorKindCaptureLimit)
 }
 
@@ -101,7 +101,7 @@ func TestReadRecordCorruptFixtures(t *testing.T) {
 				t.Fatalf("WriteFile = %v, want nil", err)
 			}
 
-			rec, err := s.ReadRecord(id)
+			rec, err := s.ReadRecord(testBackground, id)
 			// Falsification case: an empty or corrupt read must never be
 			// interpretable as success — the error must be non-nil and the
 			// record must be the zero value.
@@ -138,7 +138,7 @@ func TestReadRecordOversizedFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, recordFileName), payload, 0o600); err != nil {
 		t.Fatalf("WriteFile = %v, want nil", err)
 	}
-	_, err = s.ReadRecord(id)
+	_, err = s.ReadRecord(testBackground, id)
 	requireKind(t, err, domain.ErrorKindCaptureLimit)
 }
 
@@ -148,10 +148,10 @@ func TestRecordRoundTrip(t *testing.T) {
 	s, _ := newTestStore(t, Options{})
 	id := testRunID
 	rec := runningRecord(testRecord(t, id))
-	if err := s.WriteRecord(id, rec); err != nil {
+	if err := s.WriteRecord(testBackground, id, rec); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
-	got, err := s.ReadRecord(id)
+	got, err := s.ReadRecord(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)
 	}

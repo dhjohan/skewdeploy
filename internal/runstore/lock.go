@@ -17,9 +17,17 @@ type lockSlot struct {
 	ch chan struct{}
 }
 
-// RunLock is a held per-run lock. The lock is not reentrant: store
-// record/event operations acquire it themselves and must not be called while
-// the caller already holds a RunLock for the same run.
+// RunLock is a held per-run lock.
+//
+// The lock is NOT reentrant, and calling a self-locking store method while
+// holding it deadlocks the calling goroutine rather than returning an error:
+// the in-process half is a single token that this handle already holds, and
+// Go cannot attribute a blocked acquisition to a caller. Deadlock is
+// recoverable only if the caller passed a context, which is why every public
+// method takes one.
+//
+// Compose durable work with Store.Mutate instead. Never hold this lock while
+// closing run resources: a cleanup failure would then block the state machine.
 type RunLock struct {
 	store    *Store
 	runID    string
@@ -48,7 +56,7 @@ func (l *RunLock) Unlock() error {
 	err := l.store.root.Remove(l.lockPath)
 	l.store.releaseSlot(l.slot)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return newError(domain.ErrorKindMalformedOutput, opUnlock, "failed to remove run lock", err)
+		return newError(domain.ErrorKindStoreIOFailed, opUnlock, "failed to remove run lock", err)
 	}
 	return nil
 }
