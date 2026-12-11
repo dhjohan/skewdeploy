@@ -134,6 +134,7 @@ func TestAppendSequenceStaysContiguousAtScale(t *testing.T) {
 
 	const maxEvents = 64
 	s, root := newTestStore(t, Options{MaxEvents: maxEvents})
+	seedRunRecord(t, s)
 	id := testRunID
 	const total = maxEvents * 4
 	for seq := uint64(1); seq <= total; seq++ {
@@ -167,6 +168,7 @@ func TestReadEventsStillDetectsMidFileCorruption(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	id := testRunID
 	for seq := uint64(1); seq <= 8; seq++ {
 		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {

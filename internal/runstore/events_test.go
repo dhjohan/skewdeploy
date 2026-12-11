@@ -14,6 +14,7 @@ func TestAppendEventContiguousSequence(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	id := testRunID
 	const n = 5
 	for seq := uint64(1); seq <= n; seq++ {
@@ -49,6 +50,7 @@ func TestAppendEventRejectsDuplicateAndSkippedSeq(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	id := testRunID
 	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent(1) = %v, want nil", err)
@@ -70,6 +72,7 @@ func TestAppendEventRejectsUnredactedAndOversizedDetail(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	id := testRunID
 
 	unredacted := testEvent(1)
@@ -93,6 +96,7 @@ func TestAppendEventRejectsOversizedEncodedLine(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{MaxEventBytes: 64})
+	seedRunRecord(t, s)
 	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(1)), domain.ErrorKindCaptureLimit)
 }
 
@@ -100,6 +104,7 @@ func TestEventRotationKeepsTwoBoundedContiguousFiles(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{MaxEvents: 3})
+	seedRunRecord(t, s)
 	id := testRunID
 	const n = 7
 	for seq := uint64(1); seq <= n; seq++ {
@@ -149,6 +154,7 @@ func TestRotationFailureKeepsOldLogReadableAndSequenceIntact(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{MaxEvents: 1})
+	seedRunRecord(t, s)
 	id := testRunID
 	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent(1) = %v, want nil", err)
@@ -238,6 +244,13 @@ func TestReadEventsCorruptLedgerIsClassifiedError(t *testing.T) {
 				t.Fatalf("ReadEvents returned partial events %+v alongside error %v", events, err)
 			}
 			requireKind(t, err, domain.ErrorKindInvalidRecord)
+
+			// The fixture plants a ledger without a record, so seed one now:
+			// the append assertion below pins corruption classification, not
+			// the record-before-events guard.
+			if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
+				t.Fatalf("seed WriteRecord = %v, want nil", err)
+			}
 
 			// Appending onto the corrupt log must fail and leave it unchanged.
 			before := readRunFile(t, s, eventsFileName)

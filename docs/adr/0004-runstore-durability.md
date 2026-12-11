@@ -129,6 +129,23 @@ sequences, so it triggers at exactly the same boundary as a full parse. The
 previous ledger must end exactly one sequence below the active ledger's first
 entry, or the append is refused.
 
+### Creation and the record-first invariant
+
+`Store.CreateRun` is the only entry point that creates durable run state, and
+it rejects a run that already has a record with `RUN_EXISTS`, so a duplicated
+create can never overwrite a live run.
+
+An event is a fact about a run, so the record is a precondition for every other
+durable write. `AppendEvent` acquires the run lock in non-creating mode and
+`RunTx.AppendEvent` requires the record, so appending to a run that was never
+created returns `RECORD_NOT_FOUND` instead of silently creating a run
+directory for a typo'd or never-created identifier.
+
+The record-existence check is a bounded stat, not a decode, so the heartbeat
+path does not pay a record parse per append. A present but zero-length
+`run.json` is `INVALID_RECORD`, not "absent": a torn create must not make a
+live run look non-existent.
+
 ### Event ledger
 
 `events.jsonl` is append-only:

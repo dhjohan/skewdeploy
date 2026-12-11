@@ -250,6 +250,11 @@ func TestMutateLeavesNoTempFilesAcrossSequentialTransactions(t *testing.T) {
 	id := testRunID
 
 	err := s.Mutate(testBackground, id, func(tx *RunTx) error {
+		// The record is created inside the same critical section, so this
+		// transaction is also the record-before-events happy path.
+		if err := tx.WriteRecord(testRecord(t, id)); err != nil {
+			return err
+		}
 		for seq := uint64(1); seq <= 7; seq++ {
 			if err := tx.AppendEvent(testEvent(seq)); err != nil {
 				return err

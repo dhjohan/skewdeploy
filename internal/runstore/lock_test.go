@@ -62,6 +62,7 @@ func TestSameStoreConcurrentAppendersSerializeWithoutSleeps(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	id := testRunID
 	const n = 16
 

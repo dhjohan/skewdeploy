@@ -24,7 +24,9 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent
 	if err != nil {
 		return err
 	}
-	lock, err := s.withLock(ctx, id, opAppendEvent, true)
+	// create=false: appending must never bring a run into existence, because an
+	//// event is a fact about a run that already has a record.
+	lock, err := s.withLock(ctx, id, opAppendEvent, false)
 	if err != nil {
 		return err
 	}
@@ -37,9 +39,11 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent
 }
 
 // appendLocked performs the append while the per-run lock is held by the
-// caller.
+// caller. The run's record must already exist: an event is a fact about a run,
+// so appending one for a run that was never created is RECORD_NOT_FOUND
+// rather than a silently created run directory.
 func (s *Store) appendLocked(id string, e domain.RunEvent) error {
-	dir, err := s.ensureRunDir(id, opAppendEvent)
+	dir, err := s.requireRunDirAndRecord(id)
 	if err != nil {
 		return err
 	}
