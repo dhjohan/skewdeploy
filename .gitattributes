@@ -4,6 +4,12 @@
 # made `git status` report phantom modifications. Force LF in the worktree for
 # every text file the Go toolchain and the docs pipeline read, so local
 # verification means the same thing as CI verification.
+# Git executes the files here rather than merely reading them, and a core.autocrlf=true
+# checkout would convert LF blobs to CRLF for any path the attributes do not pin. A CRLF
+# hook script breaks on any shell that is not MSYS-tolerant ("bad interpreter: /bin/sh^M"),
+# so these are pinned exactly like the files the Go toolchain reads.
+/.githooks/*  text eol=lf
+
 *.go        text eol=lf
 *.mod       text eol=lf
 *.sum       text eol=lf
