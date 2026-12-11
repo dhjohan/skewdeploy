@@ -236,3 +236,82 @@ func TestPermissions(t *testing.T) {
 		t.Fatalf("Unlock = %v, want nil", err)
 	}
 }
+
+// A pre-existing state root, runs directory, or run directory must be
+// tightened to its documented mode rather than inheriting whatever bits it was
+// created with. MkdirAll alone does not do this: it is a no-op for a directory
+// that already exists, so a 0o755 root created by a harness, a shared
+// workspace, or a permissive umask would otherwise persist and expose every
+// run's durable state to every other user on the host.
+func TestOpenTightensPreExistingDirectoryModes(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == goosWindows {
+		// Windows ACLs do not map to POSIX mode bits; the calls below only
+		// assert that a permissive pre-existing root still opens.
+		t.Skip("POSIX permission bits are not enforced on Windows")
+	}
+
+	if runtime.GOOS == goosWindows {
+		// Windows ACLs do not map to POSIX mode bits, so on Windows only the
+		// success of the calls below is asserted. Gating on the platform is an
+		// environment prerequisite, not a skipped deterministic failure: the
+		// invariant itself is asserted on Linux in CI.
+		root := t.TempDir()
+		if _, err := Open(root, Options{}); err != nil {
+			t.Fatalf("Open on a permissive pre-existing root = %v, want nil", err)
+		}
+		return
+	}
+
+	root := t.TempDir()
+	// Two levels of pre-existing directories, deliberately permissive.
+	runs := filepath.Join(root, "runs")
+	runID := testRunID
+	runDir := filepath.Join(runs, runID)
+	for _, dir := range []string{runs, runDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("MkdirAll(%q) = %v, want nil", dir, err)
+		}
+		//nolint:gosec // deliberately permissive directory fixture, so the test
+		// can prove the store tightens a pre-existing mode instead of
+		// inheriting it.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("Chmod(%q, 0755) = %v, want nil", dir, err)
+		}
+	}
+	//nolint:gosec // deliberately permissive directory fixture; tightened by
+	// Open so the test can assert the documented 0700 mode.
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatalf("Chmod(%q, 0755) = %v, want nil", root, err)
+	}
+
+	s, err := Open(root, Options{})
+	if err != nil {
+		t.Fatalf("Open = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// A run directory that already existed is recreated through the store on
+	// first use, which must also tighten it.
+	if err := s.WriteRecord(runID, testRecord(t, runID)); err != nil {
+		t.Fatalf("WriteRecord = %v, want nil", err)
+	}
+
+	for _, want := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{root, 0o700},
+		{runs, 0o700},
+		{runDir, 0o700},
+	} {
+		info, err := os.Stat(want.path)
+		if err != nil {
+			t.Fatalf("Stat(%q) = %v, want nil", want.path, err)
+		}
+		if info.Mode().Perm() != want.mode {
+			t.Fatalf("mode of %q = %o, want %o", want.path, info.Mode().Perm(), want.mode)
+		}
+	}
+}

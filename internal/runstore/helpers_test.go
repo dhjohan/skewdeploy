@@ -22,7 +22,16 @@ func newTestStore(t *testing.T, opts Options) (*Store, string) {
 	if err != nil {
 		t.Fatalf("Open(%q) = %v, want nil", root, err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	// Cleanup runs in LIFO order, so this closes the store and removes the
+	// run-state tree before t.TempDir's own RemoveAll walks the same tree.
+	// On Windows a directory whose entries were just unlinked can still be
+	// reported as non-empty while the OS unwinds the asynchronous unlink, so
+	// leaving the removal to TempDir would make tests intermittently fail on
+	// this platform for reasons unrelated to the store. No sleeps are used.
+	t.Cleanup(func() {
+		_ = s.Close()
+		_ = os.RemoveAll(filepath.Join(root, runsDirName))
+	})
 	return s, root
 }
 

@@ -99,6 +99,16 @@ func Open(root string, opts Options) (*Store, error) {
 	if err := os.MkdirAll(stateRoot, 0o700); err != nil {
 		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to create state root", err)
 	}
+	// MkdirAll is a no-op for a directory that already exists, so a
+	// pre-existing state root would otherwise keep whatever bits it was
+	// created with (a test harness, a shared workspace, or a permissive
+	// umask). Tightening is required, not cosmetic: the host would not need
+	// any other permission to read every run's durable state.
+	//nolint:gosec // 0700 on a directory, not a file: the owner execute bit is
+	// required to traverse it, and 0600 would make the state root unusable.
+	if err := os.Chmod(stateRoot, 0o700); err != nil {
+		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to set state root permissions", err)
+	}
 	rootFS, err := os.OpenRoot(stateRoot)
 	if err != nil {
 		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to open state root", err)
@@ -107,6 +117,12 @@ func Open(root string, opts Options) (*Store, error) {
 	if err := rootFS.MkdirAll(runsDirName, 0o700); err != nil {
 		_ = rootFS.Close()
 		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to create runs directory", err)
+	}
+	// Same reasoning as the state root: an existing runs/ directory must be
+	// tightened rather than inherited.
+	if err := rootFS.Chmod(runsDirName, 0o700); err != nil {
+		_ = rootFS.Close()
+		return nil, newError(domain.ErrorKindMalformedOutput, opOpen, "failed to set runs directory permissions", err)
 	}
 	return &Store{
 		root:           rootFS,
@@ -221,6 +237,10 @@ func (s *Store) ensureRunDir(id, op string) (string, error) {
 	}
 	if err := s.root.MkdirAll(dir, 0o700); err != nil {
 		return "", newError(domain.ErrorKindMalformedOutput, op, "failed to create run directory", err)
+	}
+	// Tighten a pre-existing run directory instead of inheriting its mode.
+	if err := s.root.Chmod(dir, 0o700); err != nil {
+		return "", newError(domain.ErrorKindMalformedOutput, op, "failed to set run directory permissions", err)
 	}
 	info, err = s.root.Lstat(dir)
 	if err != nil {

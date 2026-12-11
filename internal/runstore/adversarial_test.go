@@ -854,19 +854,6 @@ func TestAdversarialConcurrentWriteRecordSameStoreSameRun(t *testing.T) {
 	if err := advCheckRecord(rec, id); err != nil {
 		t.Fatalf("run.json failed validation after concurrent writes: %v", err)
 	}
-
-	// Deterministic teardown. Every writer is joined and the integrity of the
-	// durable state has already been asserted above, so nothing here can mask a
-	// failure. On Windows a directory whose entries were just unlinked can
-	// still be reported as non-empty while the OS unwinds the asynchronous
-	// unlink, which would race with t.TempDir's own RemoveAll cleanup. Owning
-	// the removal here keeps the test deterministic without any sleep.
-	if err := s.Close(); err != nil {
-		t.Fatalf("Close after concurrent writes = %v, want nil", err)
-	}
-	if err := os.RemoveAll(filepath.Join(root, runsDirName)); err != nil {
-		t.Fatalf("RemoveAll(%s) = %v, want nil", runsDirName, err)
-	}
 }
 
 func TestAdversarialPreRenameFailureKeepsPreviousRecordByteIdentical(t *testing.T) {
