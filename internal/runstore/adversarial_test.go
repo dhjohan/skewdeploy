@@ -27,22 +27,22 @@ import (
 // with INVALID_RUN_ID before touching the filesystem.
 func advAssertRunIDRejected(t *testing.T, s *Store, id string) {
 	t.Helper()
-	if _, err := s.ReadRecord(id); err == nil {
+	if _, err := s.ReadRecord(testBackground, id); err == nil {
 		t.Errorf("ReadRecord(%q) succeeded, want INVALID_RUN_ID", id)
 	} else {
 		requireKind(t, err, domain.ErrorKindInvalidRunID)
 	}
-	if err := s.WriteRecord(id, testRecord(t, testRunID)); err == nil {
+	if err := s.WriteRecord(testBackground, id, testRecord(t, testRunID)); err == nil {
 		t.Errorf("WriteRecord(%q) succeeded, want INVALID_RUN_ID", id)
 	} else {
 		requireKind(t, err, domain.ErrorKindInvalidRunID)
 	}
-	if err := s.AppendEvent(id, testEvent(1)); err == nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err == nil {
 		t.Errorf("AppendEvent(%q) succeeded, want INVALID_RUN_ID", id)
 	} else {
 		requireKind(t, err, domain.ErrorKindInvalidRunID)
 	}
-	if _, err := s.ReadEvents(id); err == nil {
+	if _, err := s.ReadEvents(testBackground, id); err == nil {
 		t.Errorf("ReadEvents(%q) succeeded, want INVALID_RUN_ID", id)
 	} else {
 		requireKind(t, err, domain.ErrorKindInvalidRunID)
@@ -113,7 +113,7 @@ func TestAdversarialRecordRejectsNonObjectDocuments(t *testing.T) {
 			s, root := newTestStore(t, Options{})
 			advWriteFixture(t, root, recordFileName, content)
 
-			rec, err := s.ReadRecord(testRunID)
+			rec, err := s.ReadRecord(testBackground, testRunID)
 			// Fail-closed contract: never a nil error, never a zero-value
 			// record masquerading as success.
 			if err == nil {
@@ -139,7 +139,7 @@ func TestAdversarialRecordEmptyObjectClassifiesAsInvalidRecord(t *testing.T) {
 	s, root := newTestStore(t, Options{})
 	advWriteFixture(t, root, recordFileName, []byte("{}\n"))
 
-	rec, err := s.ReadRecord(testRunID)
+	rec, err := s.ReadRecord(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadRecord on {} succeeded (rec=%+v), want classified error", rec)
 	}
@@ -236,22 +236,22 @@ func TestAdversarialSymlinkedRunDirTargetingRootRejected(t *testing.T) {
 	if err := os.Symlink(inside, runDirOnDisk(root, id)); err != nil {
 		t.Fatalf("Symlink = %v, want nil", err)
 	}
-	if _, err := s.ReadRecord(id); err == nil {
+	if _, err := s.ReadRecord(testBackground, id); err == nil {
 		t.Fatalf("ReadRecord succeeded on a symlinked run dir, want PATH_ESCAPE")
 	} else {
 		requireKind(t, err, domain.ErrorKindPathEscape)
 	}
-	if err := s.WriteRecord(id, testRecord(t, id)); err == nil {
+	if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err == nil {
 		t.Fatalf("WriteRecord succeeded on a symlinked run dir, want PATH_ESCAPE")
 	} else {
 		requireKind(t, err, domain.ErrorKindPathEscape)
 	}
-	if err := s.AppendEvent(id, testEvent(1)); err == nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err == nil {
 		t.Fatalf("AppendEvent succeeded on a symlinked run dir, want PATH_ESCAPE")
 	} else {
 		requireKind(t, err, domain.ErrorKindPathEscape)
 	}
-	if _, err := s.ReadEvents(id); err == nil {
+	if _, err := s.ReadEvents(testBackground, id); err == nil {
 		t.Fatalf("ReadEvents succeeded on a symlinked run dir, want PATH_ESCAPE")
 	} else {
 		requireKind(t, err, domain.ErrorKindPathEscape)
@@ -284,7 +284,7 @@ func TestAdversarialSymlinkedRunRecordRejectedAndNotFollowed(t *testing.T) {
 		t.Fatalf("Symlink = %v, want nil", err)
 	}
 
-	_, err := s.ReadRecord(id)
+	_, err := s.ReadRecord(testBackground, id)
 	requireKind(t, err, domain.ErrorKindPathEscape)
 
 	got, rerr := os.ReadFile(target) //nolint:gosec // test-only: target is written by this test inside its own t.TempDir
@@ -317,31 +317,31 @@ func TestAdversarialRunPathAsRegularFileRejected(t *testing.T) {
 		t.Fatalf("WriteFile = %v, want nil", err)
 	}
 
-	if _, err := s.ReadRecord(id); err == nil {
+	if _, err := s.ReadRecord(testBackground, id); err == nil {
 		t.Fatalf("ReadRecord succeeded on a regular-file run path")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
-	if err := s.WriteRecord(id, testRecord(t, id)); err == nil {
+	if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err == nil {
 		t.Fatalf("WriteRecord succeeded on a regular-file run path")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
-	if err := s.AppendEvent(id, testEvent(1)); err == nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err == nil {
 		t.Fatalf("AppendEvent succeeded on a regular-file run path")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
-	if _, err := s.ReadEvents(id); err == nil {
+	if _, err := s.ReadEvents(testBackground, id); err == nil {
 		t.Fatalf("ReadEvents succeeded on a regular-file run path")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
 	if lock, err := s.WithLock(context.Background(), id); err == nil {
 		_ = lock.Unlock()
 		t.Fatalf("WithLock succeeded on a regular-file run path")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
 
 	got, rerr := os.ReadFile(file) //nolint:gosec // test-only: file is written by this test inside its own t.TempDir
@@ -377,7 +377,7 @@ func TestAdversarialLockPathAsRegularFileFailsClosed(t *testing.T) {
 	}
 	requireKind(t, err, domain.ErrorKindStoreLocked)
 
-	if err := s.AppendEvent(id, testEvent(1)); err == nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err == nil {
 		t.Fatalf("AppendEvent succeeded with a regular file at the lock path")
 	} else {
 		requireKind(t, err, domain.ErrorKindStoreLocked)
@@ -408,15 +408,15 @@ func TestAdversarialEventsPathAsDirectoryRejected(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, eventsFileName), 0o700); err != nil {
 		t.Fatalf("MkdirAll(events-as-dir) = %v, want nil", err)
 	}
-	if _, err := s.ReadEvents(id); err == nil {
+	if _, err := s.ReadEvents(testBackground, id); err == nil {
 		t.Fatalf("ReadEvents succeeded with events.jsonl as a directory")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
-	if err := s.AppendEvent(id, testEvent(1)); err == nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err == nil {
 		t.Fatalf("AppendEvent succeeded with events.jsonl as a directory")
 	} else {
-		requireKind(t, err, domain.ErrorKindMalformedOutput)
+		requireKind(t, err, domain.ErrorKindStoreIOFailed)
 	}
 	info, err := os.Lstat(filepath.Join(dir, eventsFileName))
 	if err != nil {
@@ -432,10 +432,10 @@ func TestAdversarialLeftoverTempFileIsIgnored(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	id := testRunID
-	if err := s.WriteRecord(id, testRecord(t, id)); err != nil {
+	if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
-	if err := s.AppendEvent(id, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	dir := runDirOnDisk(root, testRunID)
@@ -445,14 +445,14 @@ func TestAdversarialLeftoverTempFileIsIgnored(t *testing.T) {
 		t.Fatalf("WriteFile(tmp) = %v, want nil", err)
 	}
 
-	rec, err := s.ReadRecord(id)
+	rec, err := s.ReadRecord(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadRecord with leftover temp file = %v, want nil", err)
 	}
 	if rec.RunID != id {
 		t.Fatalf("RunID = %q, want %q", rec.RunID, id)
 	}
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents with leftover temp file = %v, want nil", err)
 	}
@@ -491,7 +491,7 @@ func TestAdversarialLedgerEmptyAndNewlineOnlyFiles(t *testing.T) {
 		// empty. A present zero-length ledger can only be a foreign writer or
 		// a truncated append, and it is indistinguishable from one, so it is
 		// classified corruption instead of an empty ledger.
-		events, err := s.ReadEvents(testRunID)
+		events, err := s.ReadEvents(testBackground, testRunID)
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
 		if events != nil {
 			t.Fatalf("ReadEvents returned %+v alongside error %v, want nil events", events, err)
@@ -503,7 +503,7 @@ func TestAdversarialLedgerEmptyAndNewlineOnlyFiles(t *testing.T) {
 		s, root := newTestStore(t, Options{})
 		advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 1)))
 		advWriteFixture(t, root, eventsPreviousFileName, nil)
-		_, err := s.ReadEvents(testRunID)
+		_, err := s.ReadEvents(testBackground, testRunID)
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
 	})
 
@@ -512,17 +512,17 @@ func TestAdversarialLedgerEmptyAndNewlineOnlyFiles(t *testing.T) {
 		s, _ := newTestStore(t, Options{})
 		// A run directory that exists but holds no ledger files at all is a
 		// legitimate empty ledger: the files are absent, not empty.
-		if err := s.WriteRecord(testRunID, testRecord(t, testRunID)); err != nil {
+		if err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
 			t.Fatalf("seed WriteRecord = %v, want nil", err)
 		}
-		events, err := s.ReadEvents(testRunID)
+		events, err := s.ReadEvents(testBackground, testRunID)
 		if err != nil {
 			t.Fatalf("ReadEvents with absent ledgers = %v, want nil", err)
 		}
 		if len(events) != 0 {
 			t.Fatalf("events = %+v, want empty", events)
 		}
-		if err := s.AppendEvent(testRunID, testEvent(1)); err != nil {
+		if err := s.AppendEvent(testBackground, testRunID, testEvent(1)); err != nil {
 			t.Fatalf("AppendEvent after absent ledger = %v, want nil", err)
 		}
 	})
@@ -534,7 +534,7 @@ func TestAdversarialLedgerEmptyAndNewlineOnlyFiles(t *testing.T) {
 		// ledger decoder rejects — note the asymmetry with the zero-byte
 		// case above.
 		advWriteFixture(t, root, eventsFileName, []byte("\n"))
-		events, err := s.ReadEvents(testRunID)
+		events, err := s.ReadEvents(testBackground, testRunID)
 		if err == nil {
 			t.Fatalf("ReadEvents on newline-only ledger succeeded (events=%+v), want INVALID_RECORD", events)
 		}
@@ -567,7 +567,7 @@ func TestAdversarialLedgerCRLFAndTrailingWhitespace(t *testing.T) {
 			t.Parallel()
 			s, root := newTestStore(t, Options{})
 			advWriteFixture(t, root, eventsFileName, []byte(content))
-			events, err := s.ReadEvents(testRunID)
+			events, err := s.ReadEvents(testBackground, testRunID)
 			requireKind(t, err, domain.ErrorKindInvalidRecord)
 			if events != nil {
 				t.Fatalf("ReadEvents returned %+v alongside error %v, want nil events", events, err)
@@ -589,18 +589,18 @@ func TestAdversarialAppendRejectsRolledBackPreviousLedger(t *testing.T) {
 	advWriteFixture(t, root, eventsFileName, []byte(active))
 	advWriteFixture(t, root, eventsPreviousFileName, []byte(rolledBack))
 
-	err := s.AppendEvent(testRunID, testEvent(6))
+	err := s.AppendEvent(testBackground, testRunID, testEvent(6))
 	requireKind(t, err, domain.ErrorKindInvalidRecord)
 
 	// The read path fails closed on the same state.
-	events, rerr := s.ReadEvents(testRunID)
+	events, rerr := s.ReadEvents(testBackground, testRunID)
 	requireKind(t, rerr, domain.ErrorKindInvalidRecord)
 	if events != nil {
 		t.Fatalf("ReadEvents returned %+v alongside error %v, want nil events", events, rerr)
 	}
 
 	// The ledger must be untouched: the refused append left no progress.
-	if err := s.AppendEvent(testRunID, testEvent(6)); err == nil {
+	if err := s.AppendEvent(testBackground, testRunID, testEvent(6)); err == nil {
 		t.Fatal("second AppendEvent on a rolled-back ledger succeeded, want INVALID_RECORD")
 	}
 }
@@ -617,7 +617,7 @@ func TestAdversarialLedgerRejectsDuplicateJSONKey(t *testing.T) {
 	dup := `{"seq":1,"seq":2,"ts":"2026-12-10T12:00:00Z","type":"LEASE_HEARTBEAT","detail":"heartbeat ok","redacted":true}` + "\n"
 	advWriteFixture(t, root, eventsFileName, []byte(dup))
 
-	events, err := s.ReadEvents(testRunID)
+	events, err := s.ReadEvents(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadEvents accepted a duplicate JSON key (events=%+v); ADR 0004 requires a classified failure", events)
 	}
@@ -635,7 +635,7 @@ func TestAdversarialLedgerRejectsTwoObjectsOnOneLine(t *testing.T) {
 	line2 := strings.TrimSuffix(advEventLine(t, 2), "\n")
 	advWriteFixture(t, root, eventsFileName, []byte(line1+line2+"\n"))
 
-	events, err := s.ReadEvents(testRunID)
+	events, err := s.ReadEvents(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadEvents accepted two objects on one line (events=%+v), want INVALID_RECORD", events)
 	}
@@ -654,7 +654,7 @@ func TestAdversarialLedgerLineExceedingMaxEventBytesRejected(t *testing.T) {
 	// enforced before interpretation.
 	advWriteFixture(t, root, eventsFileName, append(bytes.Repeat([]byte("a"), 65), '\n'))
 
-	events, err := s.ReadEvents(testRunID)
+	events, err := s.ReadEvents(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadEvents accepted an oversized line (events=%+v), want CAPTURE_LIMIT", events)
 	}
@@ -664,7 +664,7 @@ func TestAdversarialLedgerLineExceedingMaxEventBytesRejected(t *testing.T) {
 	requireKind(t, err, domain.ErrorKindCaptureLimit)
 
 	// The append path enforces the same bound when re-validating the ledger.
-	err = s.AppendEvent(testRunID, testEvent(1))
+	err = s.AppendEvent(testBackground, testRunID, testEvent(1))
 	requireKind(t, err, domain.ErrorKindCaptureLimit)
 }
 
@@ -675,7 +675,7 @@ func TestAdversarialLedgerFinalLineMissingNewlineRejected(t *testing.T) {
 	fixture := strings.TrimSuffix(advEventLine(t, 1), "\n")
 	advWriteFixture(t, root, eventsFileName, []byte(fixture))
 
-	events, err := s.ReadEvents(testRunID)
+	events, err := s.ReadEvents(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadEvents accepted a ledger without a trailing newline (events=%+v), want INVALID_RECORD", events)
 	}
@@ -697,7 +697,7 @@ func TestAdversarialLedgerRollbackPreviousAheadOfActiveRejected(t *testing.T) {
 	advWriteFixture(t, root, eventsPreviousFileName, []byte(prev))
 	advWriteFixture(t, root, eventsFileName, []byte(active))
 
-	events, err := s.ReadEvents(testRunID)
+	events, err := s.ReadEvents(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadEvents accepted a rolled-back ledger (events=%+v), want INVALID_RECORD", events)
 	}
@@ -716,7 +716,7 @@ func TestAdversarialCorruptPreviousLedgerFailsClosed(t *testing.T) {
 	advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 1)))
 	advWriteFixture(t, root, eventsPreviousFileName, []byte("\xff\xfe not json\n"))
 
-	events, err := s.ReadEvents(testRunID)
+	events, err := s.ReadEvents(testBackground, testRunID)
 	if err == nil {
 		t.Fatalf("ReadEvents ignored a corrupt events.previous.jsonl (events=%+v), want INVALID_RECORD", events)
 	}
@@ -735,7 +735,7 @@ func TestAdversarialRotationLeavesNoStrayTempFiles(t *testing.T) {
 	id := testRunID
 	const total = 25
 	for seq := uint64(1); seq <= total; seq++ {
-		if err := s.AppendEvent(id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(seq=%d) = %v, want nil", seq, err)
 		}
 	}
@@ -761,7 +761,7 @@ func TestAdversarialRotationLeavesNoStrayTempFiles(t *testing.T) {
 		t.Fatalf("ledger file count = %d, want exactly 2 (%s and %s)", ledgers, eventsFileName, eventsPreviousFileName)
 	}
 
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents after rotations = %v, want nil", err)
 	}
@@ -788,7 +788,7 @@ func TestAdversarialRotationLeavesNoStrayTempFiles(t *testing.T) {
 	if err := os.WriteFile(prevPath, corrupted, 0o600); err != nil { //nolint:gosec // test-only: prevPath is inside the store root this test created in its own t.TempDir
 		t.Fatalf("WriteFile(previous) = %v, want nil", err)
 	}
-	if _, err := s.ReadEvents(id); err == nil {
+	if _, err := s.ReadEvents(testBackground, id); err == nil {
 		t.Fatalf("ReadEvents succeeded with a corrupt events.previous.jsonl, want INVALID_RECORD")
 	} else {
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
@@ -802,7 +802,7 @@ func TestAdversarialConcurrentWriteRecordSameStoreSameRun(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	id := testRunID
-	if err := s.WriteRecord(id, testRecord(t, id)); err != nil {
+	if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
 		t.Fatalf("seed WriteRecord = %v, want nil", err)
 	}
 
@@ -820,11 +820,11 @@ func TestAdversarialConcurrentWriteRecordSameStoreSameRun(t *testing.T) {
 					errs <- fmt.Errorf("worker %d: NewRunRecord: %w", w, err)
 					continue
 				}
-				if err := s.WriteRecord(id, rec); err != nil {
+				if err := s.WriteRecord(testBackground, id, rec); err != nil {
 					errs <- fmt.Errorf("worker %d write %d: %w", w, i, err)
 					continue
 				}
-				got, err := s.ReadRecord(id)
+				got, err := s.ReadRecord(testBackground, id)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d read after write %d: %w", w, i, err)
 					continue
@@ -862,7 +862,7 @@ func TestAdversarialPreRenameFailureKeepsPreviousRecordByteIdentical(t *testing.
 	s, root := newTestStore(t, Options{})
 	id := testRunID
 	v1 := testRecord(t, id)
-	if err := s.WriteRecord(id, v1); err != nil {
+	if err := s.WriteRecord(testBackground, id, v1); err != nil {
 		t.Fatalf("WriteRecord(v1) = %v, want nil", err)
 	}
 	path := filepath.Join(runDirOnDisk(root, id), recordFileName)
@@ -872,8 +872,8 @@ func TestAdversarialPreRenameFailureKeepsPreviousRecordByteIdentical(t *testing.
 	}
 
 	s.beforeRename = func() error { return errors.New("injected pre-rename abort") }
-	err = s.WriteRecord(id, runningRecord(v1))
-	requireKind(t, err, domain.ErrorKindMalformedOutput)
+	err = s.WriteRecord(testBackground, id, runningRecord(v1))
+	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 
 	after, rerr := os.ReadFile(path) //nolint:gosec // test-only: path is run.json inside the store root this test created in its own t.TempDir
 	if rerr != nil {
@@ -890,15 +890,15 @@ func TestAdversarialPostAppendFailureIsReportedNotSwallowed(t *testing.T) {
 	s, _ := newTestStore(t, Options{})
 	id := testRunID
 	s.afterAppend = func() error { return errors.New("injected post-append fault") }
-	err := s.AppendEvent(id, testEvent(1))
+	err := s.AppendEvent(testBackground, id, testEvent(1))
 	// The failure must surface; the caller must never observe success.
-	requireKind(t, err, domain.ErrorKindMalformedOutput)
+	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 
 	// Pin the durability semantics of the injection point: the bytes are
 	// already on disk when afterAppend fires, so the ledger is readable and
 	// contains the event, even though the call reported failure.
 	s.afterAppend = nil
-	events, rerr := s.ReadEvents(id)
+	events, rerr := s.ReadEvents(testBackground, id)
 	if rerr != nil {
 		t.Fatalf("ReadEvents after injected post-append fault = %v, want nil", rerr)
 	}

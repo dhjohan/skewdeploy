@@ -17,11 +17,11 @@ func TestAppendEventContiguousSequence(t *testing.T) {
 	id := testRunID
 	const n = 5
 	for seq := uint64(1); seq <= n; seq++ {
-		if err := s.AppendEvent(id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(seq=%d) = %v, want nil", seq, err)
 		}
 	}
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
@@ -50,14 +50,14 @@ func TestAppendEventRejectsDuplicateAndSkippedSeq(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{})
 	id := testRunID
-	if err := s.AppendEvent(id, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent(1) = %v, want nil", err)
 	}
-	requireKind(t, s.AppendEvent(id, testEvent(1)), domain.ErrorKindInvalidRecord)
-	requireKind(t, s.AppendEvent(id, testEvent(3)), domain.ErrorKindInvalidRecord)
-	requireKind(t, s.AppendEvent(id, testEvent(0)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, testEvent(1)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, testEvent(3)), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, testEvent(0)), domain.ErrorKindInvalidRecord)
 
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
@@ -74,13 +74,13 @@ func TestAppendEventRejectsUnredactedAndOversizedDetail(t *testing.T) {
 
 	unredacted := testEvent(1)
 	unredacted.Redacted = false
-	requireKind(t, s.AppendEvent(id, unredacted), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, unredacted), domain.ErrorKindInvalidRecord)
 
 	oversized := testEvent(1)
 	oversized.Detail = strings.Repeat("x", domain.MaxEventDetailLen+1)
-	requireKind(t, s.AppendEvent(id, oversized), domain.ErrorKindInvalidRecord)
+	requireKind(t, s.AppendEvent(testBackground, id, oversized), domain.ErrorKindInvalidRecord)
 
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
@@ -93,7 +93,7 @@ func TestAppendEventRejectsOversizedEncodedLine(t *testing.T) {
 	t.Parallel()
 
 	s, _ := newTestStore(t, Options{MaxEventBytes: 64})
-	requireKind(t, s.AppendEvent(testRunID, testEvent(1)), domain.ErrorKindCaptureLimit)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, testEvent(1)), domain.ErrorKindCaptureLimit)
 }
 
 func TestEventRotationKeepsTwoBoundedContiguousFiles(t *testing.T) {
@@ -103,7 +103,7 @@ func TestEventRotationKeepsTwoBoundedContiguousFiles(t *testing.T) {
 	id := testRunID
 	const n = 7
 	for seq := uint64(1); seq <= n; seq++ {
-		if err := s.AppendEvent(id, testEvent(seq)); err != nil {
+		if err := s.AppendEvent(testBackground, id, testEvent(seq)); err != nil {
 			t.Fatalf("AppendEvent(seq=%d) = %v, want nil", seq, err)
 		}
 	}
@@ -123,7 +123,7 @@ func TestEventRotationKeepsTwoBoundedContiguousFiles(t *testing.T) {
 		t.Fatalf("ledger files = %v, want exactly [events.jsonl events.previous.jsonl]", ledgerFiles)
 	}
 
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
@@ -150,16 +150,16 @@ func TestRotationFailureKeepsOldLogReadableAndSequenceIntact(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{MaxEvents: 1})
 	id := testRunID
-	if err := s.AppendEvent(id, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent(1) = %v, want nil", err)
 	}
 
 	s.beforeRotate = func() error { return errors.New("injected rotation fault") }
-	err := s.AppendEvent(id, testEvent(2))
-	requireKind(t, err, domain.ErrorKindMalformedOutput)
+	err := s.AppendEvent(testBackground, id, testEvent(2))
+	requireKind(t, err, domain.ErrorKindStoreIOFailed)
 
 	// The failed rotation must not damage the old log or the sequence.
-	events, rerr := s.ReadEvents(id)
+	events, rerr := s.ReadEvents(testBackground, id)
 	if rerr != nil {
 		t.Fatalf("ReadEvents after failed rotation = %v, want nil", rerr)
 	}
@@ -173,10 +173,10 @@ func TestRotationFailureKeepsOldLogReadableAndSequenceIntact(t *testing.T) {
 
 	// Once the fault is gone the append succeeds and the sequence continues.
 	s.beforeRotate = nil
-	if err := s.AppendEvent(id, testEvent(2)); err != nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(2)); err != nil {
 		t.Fatalf("AppendEvent(2) after clearing fault = %v, want nil", err)
 	}
-	events, rerr = s.ReadEvents(id)
+	events, rerr = s.ReadEvents(testBackground, id)
 	if rerr != nil {
 		t.Fatalf("ReadEvents = %v, want nil", rerr)
 	}
@@ -228,7 +228,7 @@ func TestReadEventsCorruptLedgerIsClassifiedError(t *testing.T) {
 				t.Fatalf("WriteFile = %v, want nil", err)
 			}
 
-			events, err := s.ReadEvents(id)
+			events, err := s.ReadEvents(testBackground, id)
 			// A corrupt ledger is never an empty success and never a partial
 			// success: the error must be non-nil and no events returned.
 			if err == nil {
@@ -241,7 +241,7 @@ func TestReadEventsCorruptLedgerIsClassifiedError(t *testing.T) {
 
 			// Appending onto the corrupt log must fail and leave it unchanged.
 			before := readRunFile(t, s, eventsFileName)
-			requireKind(t, s.AppendEvent(id, testEvent(2)), domain.ErrorKindInvalidRecord)
+			requireKind(t, s.AppendEvent(testBackground, id, testEvent(2)), domain.ErrorKindInvalidRecord)
 			after := readRunFile(t, s, eventsFileName)
 			if string(before) != string(after) {
 				t.Fatalf("corrupt ledger was modified by a failed append")
@@ -260,7 +260,7 @@ func TestReadEventsEmptyRunDir(t *testing.T) {
 	if err := os.MkdirAll(runDirOnDisk(root, id), 0o700); err != nil {
 		t.Fatalf("MkdirAll = %v, want nil", err)
 	}
-	events, err := s.ReadEvents(id)
+	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
@@ -276,6 +276,6 @@ func TestReadEventsEmptyRunDir(t *testing.T) {
 	if err := os.Remove(runDirOnDisk(root, other)); err != nil {
 		t.Fatalf("Remove = %v, want nil", err)
 	}
-	_, err = s.ReadEvents(other)
+	_, err = s.ReadEvents(testBackground, other)
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
 }

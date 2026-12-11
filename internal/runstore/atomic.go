@@ -140,13 +140,13 @@ func topLevelIsObject(data []byte) bool {
 func (s *Store) writeFileAtomic(dir, name string, payload []byte, op string) error {
 	tmp, err := tempFileName()
 	if err != nil {
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to generate temp file name", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to generate temp file name", err)
 	}
 	tmpPath := path.Join(dir, tmp)
 	dstPath := path.Join(dir, name)
 	f, err := s.root.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to create temp file", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to create temp file", err)
 	}
 	removeTemp := true
 	defer func() {
@@ -160,33 +160,33 @@ func (s *Store) writeFileAtomic(dir, name string, payload []byte, op string) err
 	}
 	if werr != nil {
 		_ = f.Close()
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to write temp file", werr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to write temp file", werr)
 	}
 	if serr := f.Sync(); serr != nil {
 		_ = f.Close()
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to sync temp file", serr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to sync temp file", serr)
 	}
 	if cerr := f.Close(); cerr != nil {
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to close temp file", cerr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to close temp file", cerr)
 	}
 	if s.beforeRename != nil {
 		if herr := s.beforeRename(); herr != nil {
-			return newError(domain.ErrorKindMalformedOutput, op, "injected pre-rename failure", herr)
+			return newError(domain.ErrorKindStoreIOFailed, op, "injected pre-rename failure", herr)
 		}
 	}
 	if rerr := s.root.Rename(tmpPath, dstPath); rerr != nil {
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to replace durable file", rerr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to replace durable file", rerr)
 	}
 	// The rename already replaced the destination atomically, so the durable
 	// file is now complete old-or-new content; the temp name no longer exists.
 	removeTemp = false
 	if s.afterRename != nil {
 		if herr := s.afterRename(); herr != nil {
-			return newError(domain.ErrorKindMalformedOutput, op, "injected post-rename failure", herr)
+			return newError(domain.ErrorKindStoreIOFailed, op, "injected post-rename failure", herr)
 		}
 	}
 	if derr := syncDir(s.root, dir); derr != nil {
-		return newError(domain.ErrorKindMalformedOutput, op, "failed to sync directory", derr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to sync directory", derr)
 	}
 	return nil
 }

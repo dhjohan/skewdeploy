@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path"
@@ -11,6 +12,11 @@ import (
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
+
+// testBackground is the ambient context for store tests. Context handling
+// is asserted explicitly by the mutator and cancellation tests; every other
+// call site is not interested in it.
+var testBackground = context.Background()
 
 const testRunID = "run-0001-abcd"
 

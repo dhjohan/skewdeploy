@@ -44,6 +44,7 @@ const (
 	ErrorKindInvalidLease      ErrorKind = "INVALID_LEASE"
 	ErrorKindInvalidRecord     ErrorKind = "INVALID_RECORD"
 	ErrorKindRunExists         ErrorKind = "RUN_EXISTS"
+	ErrorKindStoreIOFailed     ErrorKind = "STORE_IO_FAILED"
 )
 
 // opRun is the stable operation name used by classified run failures.

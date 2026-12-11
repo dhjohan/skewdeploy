@@ -174,16 +174,16 @@ func TestSymlinkedRunDirRejected(t *testing.T) {
 		t.Fatalf("Symlink = %v, want nil", err)
 	}
 
-	_, err := s.ReadRecord(id)
+	_, err := s.ReadRecord(testBackground, id)
 	requireKind(t, err, domain.ErrorKindPathEscape)
 
-	err = s.WriteRecord(id, testRecord(t, id))
+	err = s.WriteRecord(testBackground, id, testRecord(t, id))
 	requireKind(t, err, domain.ErrorKindPathEscape)
 
-	err = s.AppendEvent(id, testEvent(1))
+	err = s.AppendEvent(testBackground, id, testEvent(1))
 	requireKind(t, err, domain.ErrorKindPathEscape)
 
-	_, err = s.ReadEvents(id)
+	_, err = s.ReadEvents(testBackground, id)
 	requireKind(t, err, domain.ErrorKindPathEscape)
 }
 
@@ -192,10 +192,10 @@ func TestPermissions(t *testing.T) {
 
 	s, root := newTestStore(t, Options{})
 	id := testRunID
-	if err := s.WriteRecord(id, testRecord(t, id)); err != nil {
+	if err := s.WriteRecord(testBackground, id, testRecord(t, id)); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
-	if err := s.AppendEvent(id, testEvent(1)); err != nil {
+	if err := s.AppendEvent(testBackground, id, testEvent(1)); err != nil {
 		t.Fatalf("AppendEvent = %v, want nil", err)
 	}
 	lock, err := s.WithLock(context.Background(), id)
@@ -294,7 +294,7 @@ func TestOpenTightensPreExistingDirectoryModes(t *testing.T) {
 
 	// A run directory that already existed is recreated through the store on
 	// first use, which must also tighten it.
-	if err := s.WriteRecord(runID, testRecord(t, runID)); err != nil {
+	if err := s.WriteRecord(testBackground, runID, testRecord(t, runID)); err != nil {
 		t.Fatalf("WriteRecord = %v, want nil", err)
 	}
 
