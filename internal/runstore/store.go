@@ -9,16 +9,22 @@
 // os.Root, so no path can escape it, and symlinked run directories are
 // rejected explicitly.
 //
-// Two compositional rules for callers:
+// Compositional rules for callers:
 //
 //   - The public Read/Write/Append methods each acquire and release the
 //     per-run lock themselves, so they cannot span a critical section. Use
 //     Store.Mutate to write a record and its event atomically.
 //   - The lock is not reentrant. Calling a self-locking method while holding
 //     a RunLock blocks forever; pass a context so the wait is cancellable.
+//   - Close(ctx) rejects new operations first, waits for the operations
+//     already in flight, and only then closes the state root. It never cuts a
+//     critical section in half, and a store never re-opens. A Close that
+//     cannot drain within ctx returns a classified failure and leaves the
+//     root open for a retried Close.
 package runstore
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -64,9 +70,13 @@ type Store struct {
 	maxRecordBytes int64
 	maxEventBytes  int
 
-	mu     sync.Mutex
-	closed bool
-	locks  map[string]*lockSlot
+	mu           sync.Mutex
+	closed       bool
+	locks        map[string]*lockSlot
+	inflight     int
+	wg           sync.WaitGroup
+	closeOnce    sync.Once
+	rootCloseErr error
 
 	// Fault hooks are unexported and nil in a Store returned by Open, so
 	// callers of the public API can never inject faults. Only
@@ -141,18 +151,80 @@ func Open(root string, opts Options) (*Store, error) {
 	}, nil
 }
 
-// Close releases the state root. It is idempotent.
-func (s *Store) Close() error {
+// Close rejects new operations, waits for the operations already in flight,
+// and then releases the state root.
+//
+// The wait is bounded by ctx. A Close that times out returns the classified
+// context failure and leaves the state root open: the store is already closed
+// to new operations at that point, so nothing new can be admitted, and a later
+// Close can finish the drain and release the root. Close is idempotent in
+// effect, retryable in mechanism, and a store never re-opens. The root itself
+// is closed exactly once; a root close that fails is reported by the Close
+// that performed it.
+func (s *Store) Close(ctx context.Context) error {
+	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+
+	if err := s.waitDrained(ctx, opClose); err != nil {
+		return err
+	}
+
+	s.closeOnce.Do(func() { s.rootCloseErr = s.root.Close() })
+	if s.rootCloseErr != nil {
+		return newError(domain.ErrorKindStoreIOFailed, opClose, "failed to close state root", s.rootCloseErr)
+	}
+	return nil
+}
+
+// waitDrained blocks until no operation is in flight, or until ctx is done.
+// Operations are admitted under s.mu, so no Add can start after Close set
+// closed, which is what makes waiting on the group safe here. The
+// zero-inflight fast path is checked under the same mutex so a Close with an
+// already-done context still succeeds deterministically when there is nothing
+// to wait for.
+func (s *Store) waitDrained(ctx context.Context, op string) error {
+	s.mu.Lock()
+	zero := s.inflight == 0
+	s.mu.Unlock()
+	if zero {
+		return nil
+	}
+	drained := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return classifyContext(op, ctx.Err())
+	}
+}
+
+// admit gates one operation on the store being open and counts it as in
+// flight. Every public operation that touches the state root must call admit
+// before its first filesystem use and must pair it with release, so a closed
+// store can never be used through a stale handle.
+func (s *Store) admit(op string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil
+		return newError(domain.ErrorKindStoreClosed, op, "store is closed", nil)
 	}
-	s.closed = true
-	if err := s.root.Close(); err != nil {
-		return newError(domain.ErrorKindStoreIOFailed, opClose, "failed to close state root", err)
-	}
+	s.inflight++
+	s.wg.Add(1)
 	return nil
+}
+
+// release retires one admitted operation.
+func (s *Store) release() {
+	s.mu.Lock()
+	s.inflight--
+	s.mu.Unlock()
+	s.wg.Done()
 }
 
 // ValidateStateRoot reports whether stateRoot is a safe location for durable

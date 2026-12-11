@@ -64,6 +64,14 @@ create is rejected rather than overwriting a live run. Events require a record:
 appending to a run that does not exist fails with `RECORD_NOT_FOUND` and
 creates nothing.
 
+`Store.Close(ctx)` shuts the store down in one ordered path: new operations
+are rejected with `STORE_CLOSED`, the operations already in flight are drained
+within the caller's context, and only then is the state root closed. A close
+that cannot drain in time fails classified and the store never re-opens, so a
+shutdown can never cut a durable critical section in half. Per-run lock slots
+are reclaimed when a run finishes, so a long-lived store's slot map is bounded
+by concurrency rather than by the number of runs it ever touched.
+
 There is no run CLI surface yet, and no run performs migration work or emits a
 compatibility verdict.
 

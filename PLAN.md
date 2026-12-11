@@ -74,6 +74,24 @@ Each milestone ends green on the full verification matrix (§9) before the next 
 
 Everything through M6a is **[built]** in the prototype; M6b onward is the remaining work. A from-scratch team gets there faster by taking the scars in §4–§6 as pre-decisions.
 
+### M1 as-built (this repository)
+
+The skewdeploy rebuild of M1 proceeds as store primitives first, then the run
+manager that consumes them. Landed: contract layer (`internal/domain/run.go`,
+`internal/redact`); durable store in `internal/runstore` — atomic records,
+bounded two-file ledger, transactional `Mutate`, per-run locking; the
+record-first invariant, under which `CreateRun` is the only entry point that
+creates durable run state; and the single shutdown path — `Close(ctx)` rejects
+new work with `STORE_CLOSED`, drains in-flight operations within the given
+context, then closes the root, while reclaiming per-run lock slots so a
+long-lived store's map is bounded by concurrency rather than by runs touched.
+
+Still open in dependency order: the deterministic, idempotent repair of a
+partial ledger tail; lease with generation as a fencing token, heartbeat, and
+stale-lock reclamation; then `internal/run` plus the `skewdeploy run create` and
+`inspect` CLI surface. The ledger-tail repair and the lease work are fault
+findings on the store primitives, not new product behaviour.
+
 ## 4. Execution detail (your steps, hardened by as-built mechanics)
 
 ### Step 1 — Zero-destructive dirty-tree materialization

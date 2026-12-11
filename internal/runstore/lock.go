@@ -11,10 +11,14 @@ import (
 
 // lockSlot is the in-process half of one per-run lock: a buffered channel of
 // capacity one that holds the single acquisition token. Goroutines using the
-// same Store for the same run wait on this channel, so there is no polling
-// and no sleep.
+// same Store for the same run wait on this channel, so there is no polling and
+// no sleep. waiters counts the goroutines that are queued for, or hold, this
+// run's slot; a slot with no waiters left is removed from the store's slot
+// map so a long-lived store's map is bounded by its concurrency rather than by
+// the number of runs it ever touched.
 type lockSlot struct {
-	ch chan struct{}
+	ch      chan struct{}
+	waiters int
 }
 
 // RunLock is a held per-run lock.
@@ -36,6 +40,11 @@ type RunLock struct {
 
 	mu       sync.Mutex
 	released bool
+	// owned records that WithLock transferred its in-flight admission to this
+	// handle, so Unlock retires it. Locks acquired by the package's own public
+	// methods are owned by those methods instead and leave it false, so the
+	// admission is retired exactly once.
+	owned bool
 }
 
 // RunID returns the run identifier this lock is held for.
@@ -45,7 +54,9 @@ func (l *RunLock) RunID() string { return l.runID }
 // and can never remove a lock directory acquired by another holder after this
 // handle was released. The cross-process lock directory is removed first and
 // the in-process token is handed back second, so a waiter never observes a
-// stale lock directory.
+// stale lock directory. Unlock also retires the in-flight admission that
+// WithLock transferred to this handle, so a Close waits for the caller's whole
+// critical section rather than only for the acquisition itself.
 func (l *RunLock) Unlock() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -54,7 +65,12 @@ func (l *RunLock) Unlock() error {
 	}
 	l.released = true
 	err := l.store.root.Remove(l.lockPath)
-	l.store.releaseSlot(l.slot)
+	if l.slot != nil {
+		l.store.releaseSlot(l.runID, l.slot)
+	}
+	if l.owned {
+		l.store.release()
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return newError(domain.ErrorKindStoreIOFailed, opUnlock, "failed to remove run lock", err)
 	}
@@ -68,11 +84,23 @@ func (l *RunLock) Unlock() error {
 // is returned. The caller must always Unlock, and must not run
 // resource-affecting caller code while the lock is held.
 func (s *Store) WithLock(ctx context.Context, runID string) (*RunLock, error) {
-	id, err := validateRunID(opLock, runID)
-	if err != nil {
+	if err := s.admit(opLock); err != nil {
 		return nil, err
 	}
-	return s.withLock(ctx, id, opLock, true)
+	id, err := validateRunID(opLock, runID)
+	if err != nil {
+		s.release()
+		return nil, err
+	}
+	lock, err := s.withLock(ctx, id, opLock, true)
+	if err != nil {
+		s.release()
+		return nil, err
+	}
+	// The handle now carries this admission, so a Close waits for the
+	// caller's whole critical section instead of only for the acquisition.
+	lock.owned = true
+	return lock, nil
 }
 
 // withLock is the internal lock acquisition used by every public store
@@ -85,8 +113,9 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool) (*RunL
 	slot := s.acquireSlot(id)
 	select {
 	case <-slot.ch:
-		// In-process slot acquired.
+		s.markAcquired(slot)
 	case <-ctx.Done():
+		s.abandonSlot(id, slot)
 		return nil, classifyContext(op, ctx.Err())
 	}
 	var err error
@@ -96,12 +125,12 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool) (*RunL
 		_, err = s.requireRunDir(id, op)
 	}
 	if err != nil {
-		s.releaseSlot(slot)
+		s.releaseSlot(id, slot)
 		return nil, err
 	}
 	lp := lockDirPath(id)
 	if err := s.root.Mkdir(lp, 0o700); err != nil {
-		s.releaseSlot(slot)
+		s.releaseSlot(id, slot)
 		if errors.Is(err, fs.ErrExist) {
 			return nil, newError(domain.ErrorKindStoreLocked, op, "run lock is already held", nil)
 		}
@@ -110,8 +139,8 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool) (*RunL
 	return &RunLock{store: s, runID: id, slot: slot, lockPath: lp}, nil
 }
 
-// acquireSlot returns the per-run in-process slot, creating it with the
-// acquisition token pre-loaded.
+// acquireSlot registers one waiter for id's in-process slot, creating the
+// slot with its acquisition token pre-loaded when no waiter holds it.
 func (s *Store) acquireSlot(id string) *lockSlot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,13 +150,46 @@ func (s *Store) acquireSlot(id string) *lockSlot {
 		slot.ch <- struct{}{}
 		s.locks[id] = slot
 	}
+	slot.waiters++
 	return slot
 }
 
-// releaseSlot returns the acquisition token. Only the current holder calls
-// this, so the buffered send never blocks.
-func (s *Store) releaseSlot(slot *lockSlot) {
+// markAcquired retires one waiter that took the token. The slot stays in the
+// map: its holder owns it until release.
+func (s *Store) markAcquired(slot *lockSlot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	slot.ch <- struct{}{}
+	slot.waiters--
+}
+
+// abandonSlot retires one waiter whose acquisition was cancelled, discarding
+// the slot when it was the last interested goroutine.
+func (s *Store) abandonSlot(id string, slot *lockSlot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot.waiters--
+	s.discardIfIdle(id, slot)
+}
+
+// releaseSlot hands the acquisition token back. Only the current holder calls
+// this. When another goroutine is waiting for this run, the token goes back
+// into the channel for it; otherwise the slot is discarded, which is what
+// keeps the slot map from growing by one entry per run touched.
+func (s *Store) releaseSlot(id string, slot *lockSlot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot.waiters > 0 {
+		slot.ch <- struct{}{}
+		return
+	}
+	s.discardIfIdle(id, slot)
+}
+
+// discardIfIdle removes a slot with no remaining waiters. The identity check
+// keeps a stale handle from removing a newer slot created for the same run
+// after this one was already discarded.
+func (s *Store) discardIfIdle(id string, slot *lockSlot) {
+	if cur, ok := s.locks[id]; ok && cur == slot {
+		delete(s.locks, id)
+	}
 }

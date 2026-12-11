@@ -20,7 +20,7 @@ func TestMutateHoldsTheRunLockForTheWholeTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(second) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = other.Close() })
+	t.Cleanup(func() { _ = other.Close(testBackground) })
 
 	id := testRunID
 	inside := make(chan struct{})

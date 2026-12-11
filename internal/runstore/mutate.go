@@ -41,6 +41,10 @@ import (
 // prevent.
 func (s *Store) Mutate(ctx context.Context, runID string, fn func(*RunTx) error) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opMutate); err != nil {
+		return err
+	}
+	defer s.release()
 	id, err := validateRunID(opMutate, runID)
 	if err != nil {
 		return err

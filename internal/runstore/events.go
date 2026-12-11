@@ -20,6 +20,10 @@ import (
 // size bound.
 func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opAppendEvent); err != nil {
+		return err
+	}
+	defer s.release()
 	id, err := validateRunID(opAppendEvent, runID)
 	if err != nil {
 		return err
@@ -317,6 +321,10 @@ func validateLedgerEntry(e domain.RunEvent) error {
 // partial success is never returned.
 func (s *Store) ReadEvents(ctx context.Context, runID string) ([]domain.RunEvent, error) {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opReadEvents); err != nil {
+		return nil, err
+	}
+	defer s.release()
 	id, err := validateRunID(opReadEvents, runID)
 	if err != nil {
 		return nil, err

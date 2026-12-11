@@ -16,12 +16,12 @@ func openTwoStores(t *testing.T) (*Store, *Store) {
 	if err != nil {
 		t.Fatalf("Open(s1) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s1.Close() })
+	t.Cleanup(func() { _ = s1.Close(testBackground) })
 	s2, err := Open(root, Options{})
 	if err != nil {
 		t.Fatalf("Open(s2) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s2.Close() })
+	t.Cleanup(func() { _ = s2.Close(testBackground) })
 	return s1, s2
 }
 
