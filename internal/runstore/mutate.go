@@ -83,7 +83,7 @@ func (tx *RunTx) RunID() string { return tx.runID }
 // ReadRecord reads and validates the run record. It is the locked half of
 // Store.ReadRecord; use it instead of Store.ReadRecord inside fn.
 func (tx *RunTx) ReadRecord() (domain.RunRecord, error) {
-	return tx.store.readRecordLocked(tx.runID)
+	return tx.store.readRecordLocked(tx.runID, opReadRecord)
 }
 
 // WriteRecord atomically replaces the run record. It is the locked half of
@@ -113,7 +113,7 @@ func (tx *RunTx) AppendEvent(e domain.RunEvent) error {
 	if err := tx.store.requireRunRecord(tx.dir, opAppendEvent); err != nil {
 		return err
 	}
-	durable, err := tx.store.durableLease(tx.runID)
+	durable, err := tx.store.durableLease(tx.runID, opAppendEvent)
 	if err != nil {
 		return err
 	}

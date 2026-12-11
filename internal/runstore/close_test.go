@@ -112,8 +112,13 @@ func TestCloseWaitsForInFlightCriticalSection(t *testing.T) {
 		appended <- s.AppendEvent(testBackground, testRunID, nil, testEvent(1))
 	}()
 	// The append is now inside its critical section, so the store has work in
-	// flight before Close is called.
-	<-entered
+	// flight before Close is called. Fail fast if it errors before the hook,
+	// instead of hanging on a channel only the success path signals.
+	select {
+	case <-entered:
+	case err := <-appended:
+		t.Fatalf("append failed before reaching the hooked boundary: %v", err)
+	}
 
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close(testBackground) }()
@@ -177,7 +182,11 @@ func TestCloseDeadlineRejectsNewWorkButRetriesClose(t *testing.T) {
 	go func() {
 		appended <- s.AppendEvent(testBackground, testRunID, nil, testEvent(1))
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-appended:
+		t.Fatalf("append failed before reaching the hooked boundary: %v", err)
+	}
 
 	expired, cancel := context.WithDeadline(testBackground, time.Now().Add(-time.Hour))
 	defer cancel()
@@ -276,6 +285,104 @@ func TestLockSlotMapShrinksAfterRunsComplete(t *testing.T) {
 			t.Fatalf("live lock slots after %d runs = %d, want 0 (the map must shrink)", i, n)
 		}
 	}
+}
+
+// TestAdmissionIsBalancedAcrossPublicAPI is the architectural guard for the
+// in-flight accounting Close depends on: every public operation must retire
+// its admission exactly once, on success and on failure. An unbalanced
+// admission either deadlocks the next Close or lets a Close retire someone
+// else's work — the double-release defect this guards against.
+func TestAdmissionIsBalancedAcrossPublicAPI(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	balanced := func(stage string) {
+		t.Helper()
+		s.mu.Lock()
+		n := s.inflight
+		s.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("in-flight operations after %s = %d, want 0 (the admission must be retired exactly once)", stage, n)
+		}
+	}
+
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
+		t.Fatalf("WriteRecord = %v, want nil", err)
+	}
+	balanced("WriteRecord")
+	if _, err := s.ReadRecord(testBackground, testRunID); err != nil {
+		t.Fatalf("ReadRecord = %v, want nil", err)
+	}
+	balanced("ReadRecord")
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
+		t.Fatalf("AppendEvent = %v, want nil", err)
+	}
+	balanced("AppendEvent")
+	if _, err := s.ReadEvents(testBackground, testRunID); err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	balanced("ReadEvents")
+	if err := s.Mutate(testBackground, testRunID, nil, func(tx *RunTx) error { return nil }); err != nil {
+		t.Fatalf("Mutate = %v, want nil", err)
+	}
+	balanced("Mutate")
+	if _, err := s.RepairLedger(testBackground, testRunID, nil); err != nil {
+		t.Fatalf("RepairLedger = %v, want nil", err)
+	}
+	balanced("RepairLedger")
+
+	// A caller-held lock carries its admission until Unlock, not just until
+	// the acquisition returns.
+	lock, err := s.WithLock(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("WithLock = %v, want nil", err)
+	}
+	s.mu.Lock()
+	held := s.inflight
+	s.mu.Unlock()
+	if held != 1 {
+		t.Fatalf("in-flight operations while a RunLock is held = %d, want 1 (Close must wait for the whole critical section)", held)
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("Unlock = %v, want nil", err)
+	}
+	balanced("Unlock")
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("duplicate Unlock = %v, want nil (idempotent)", err)
+	}
+	balanced("duplicate Unlock")
+
+	// Failure paths retire their admission too, or a rejected call would
+	// wedge the next Close.
+	if err := s.CreateRun(testBackground, domain.RunRecord{}); err == nil {
+		t.Fatal("CreateRun with an invalid record succeeded")
+	}
+	balanced("failed CreateRun")
+	if err := s.WriteRecord(testBackground, testRunID, nil, domain.RunRecord{}); err == nil {
+		t.Fatal("WriteRecord with an invalid record succeeded")
+	}
+	balanced("failed WriteRecord")
+	requireKind(t, s.AppendEvent(testBackground, "run-4242-zzzz", nil, testEvent(1)), domain.ErrorKindRecordNotFound)
+	balanced("failed AppendEvent")
+	_, err = s.AcquireLease(testBackground, "run-4242-zzzz", testHolder, time.Hour)
+	requireKind(t, err, domain.ErrorKindRecordNotFound)
+	balanced("failed AcquireLease")
+	requireKind(t, s.Heartbeat(testBackground, "run-4242-zzzz", nil, time.Hour), domain.ErrorKindRecordNotFound)
+	balanced("failed Heartbeat")
+	requireKind(t, s.ReleaseLease(testBackground, "run-4242-zzzz", nil), domain.ErrorKindRecordNotFound)
+	balanced("failed ReleaseLease")
+	if _, err := s.WithLock(testBackground, "../escape"); err == nil {
+		t.Fatal("WithLock with an invalid run id succeeded")
+	}
+	balanced("failed WithLock")
+
+	if err := s.Close(testBackground); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+	balanced("Close")
+	// A rejected operation on a closed store never increments the counter.
+	requireKind(t, s.AppendEvent(testBackground, testRunID, nil, testEvent(2)), domain.ErrorKindStoreClosed)
+	balanced("operation after Close")
 }
 
 // TestSlotLifecycleDiscardsIdleSlots drives the slot bookkeeping directly so

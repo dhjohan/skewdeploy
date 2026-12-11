@@ -54,7 +54,14 @@ func TestMutateHoldsTheRunLockForTheWholeTransaction(t *testing.T) {
 		})
 	}()
 
-	<-inside
+	// Wait for the critical section, but fail fast if the transaction errors
+	// before reaching it: blocking on a channel only the success path signals
+	// would turn a broken fixture into a multi-minute hang.
+	select {
+	case <-inside:
+	case err := <-done:
+		t.Fatalf("Mutate failed before reaching the critical section: %v", err)
+	}
 	// A second store must not be able to enter this run while fn is running.
 	if err := other.AppendEvent(testBackground, id, nil, testEvent(1)); err == nil {
 		t.Fatal("second store appended during an open transaction, want STORE_LOCKED")
