@@ -1,6 +1,7 @@
 // Package runstore owns the durable run-state files of the M1 execution
-// layer: one atomically replaced run.json record and one append-only,
-// bounded two-file events ledger per run, guarded by a per-run lock.
+// layer: one atomically replaced run.json record, one atomically replaced
+// bounded resources.json resource set, and one append-only, bounded two-file
+// events ledger per run, all guarded by a per-run lock.
 //
 // runstore is the only package permitted to create, atomically replace, or
 // remove durable run state files. It never mutates the target repository,
@@ -49,6 +50,9 @@ const (
 	DefaultMaxRecordBytes = 1 << 20
 	// DefaultMaxEventBytes bounds one encoded events.jsonl line (16 KiB).
 	DefaultMaxEventBytes = 16 << 10
+	// DefaultMaxLedgerBytes bounds one encoded resources.json payload
+	// (1 MiB), which is far above the bounded per-entry worst case.
+	DefaultMaxLedgerBytes = 1 << 20
 )
 
 // Options configures one Store.
@@ -65,6 +69,9 @@ type Options struct {
 	// MaxEventBytes bounds one encoded event line. Defaults to
 	// DefaultMaxEventBytes.
 	MaxEventBytes int
+	// MaxLedgerBytes bounds one encoded resources.json payload. Defaults to
+	// DefaultMaxLedgerBytes.
+	MaxLedgerBytes int64
 	// Now is the store's clock for lease expiry and lease event timestamps.
 	// Nil means time.Now. Production callers leave it nil; tests and the run
 	// manager inject a fixed or manually advanced clock so lease behavior is
@@ -80,6 +87,7 @@ type Store struct {
 	maxEvents      int
 	maxRecordBytes int64
 	maxEventBytes  int
+	maxLedgerBytes int64
 
 	mu           sync.Mutex
 	closed       bool
@@ -164,6 +172,7 @@ func Open(root string, opts Options) (*Store, error) {
 		maxEvents:      orDefault(opts.MaxEvents, domain.MaxEventsPerRun),
 		maxRecordBytes: orDefault64(opts.MaxRecordBytes, DefaultMaxRecordBytes),
 		maxEventBytes:  orDefault(opts.MaxEventBytes, DefaultMaxEventBytes),
+		maxLedgerBytes: orDefault64(opts.MaxLedgerBytes, DefaultMaxLedgerBytes),
 		locks:          make(map[string]*lockSlot),
 		now:            time.Now,
 	}

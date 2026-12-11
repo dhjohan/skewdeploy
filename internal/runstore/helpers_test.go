@@ -109,6 +109,21 @@ func requireKind(t *testing.T, err error, want domain.ErrorKind) {
 	}
 }
 
+// secondResourceKey is the second distinct ledger key shared by the fencing
+// and resource tests, for the entry that is added after the seeded one.
+const secondResourceKey = "volume:fedcba9876543210"
+
+// testLedgerResource returns one valid resource entry. The key charset is the
+// domain's ledger charset, so it passes ValidateLedgerResource unchanged.
+func testLedgerResource(t *testing.T) domain.LedgerResource {
+	t.Helper()
+	return domain.LedgerResource{
+		Key:       "volume:0123456789abcdef",
+		Kind:      "volume",
+		CreatedAt: testTime(),
+	}
+}
+
 // seedRunRecord creates the run record for tests that assert ledger, append,
 // or lock behaviour rather than creation behaviour. Tests that pin the
 // record-before-events guard deliberately do not call this.

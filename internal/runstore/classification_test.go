@@ -96,6 +96,31 @@ func TestPublicErrorsAreClassifiedAndLabelled(t *testing.T) {
 			op:   "runstore release-lease",
 			call: func() error { return s.ReleaseLease(externalBackground, missingRun, nil) },
 		},
+		"add-resource": {
+			op: "runstore add-resource",
+			call: func() error {
+				return s.AddResource(externalBackground, missingRun, nil, domain.LedgerResource{
+					Key:       "volume:0123456789abcdef",
+					Kind:      "volume",
+					CreatedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+				})
+			},
+		},
+		"remove-resource": {
+			op: "runstore remove-resource",
+			call: func() error {
+				return s.RemoveResource(externalBackground, missingRun, nil,
+					"volume:0123456789abcdef",
+					time.Date(2026, 12, 10, 12, 1, 0, 0, time.UTC), true, nil)
+			},
+		},
+		"read-resources": {
+			op: "runstore read-resources",
+			call: func() error {
+				_, err := s.ReadResources(externalBackground, missingRun)
+				return err
+			},
+		},
 	}
 
 	for name, tc := range cases {

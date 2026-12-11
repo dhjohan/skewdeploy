@@ -95,6 +95,20 @@ recovery: new generation plus ledger repair in one critical section), and
 lease state). Nothing lifecycle-critical lives in memory — the durable record
 and ledger are the state — so one manager per command invocation is enough.
 
+Every resource a run creates is recorded before it exists. `resources.json`
+holds the bounded per-run resource set — one atomically replaced whole-set
+document, because entries are updated in place when a resource is removed —
+and `AddResource` writes the entry, then the caller creates the resource. A
+process that dies in between leaves a leak the shutdown path can close, rather
+than a resource nobody knows about. `RemoveResource` marks an entry removed
+only after the caller proves the resource is gone: an unverified removal is
+rejected, a verified removal records the time, the proof, and any close error
+on the entry, and a retried removal after a crash is an idempotent no-op.
+The set is fenced like every other write, terminal runs reject resource
+changes outright, and a dependency must already exist in the set before a
+resource that names it is added. The contracts are recorded in
+[`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md).
+
 Two commands expose it, with JSON output and the state root defaulting to the
 OS user cache directory (outside the target repository):
 
@@ -105,7 +119,7 @@ skewdeploy run inspect RUN_ID [--state-root DIR]
 
 No run performs migration work or emits a compatibility verdict yet.
 
-The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md) and [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md).
+The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), and [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md).
 
 ## Roadmap summary
 

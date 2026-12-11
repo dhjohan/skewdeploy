@@ -412,6 +412,16 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)
 	}
+	// Seed a resource set with the current lease so the zombie's resource
+	// writes have something durable to fail against: a fenced rejection that
+	// changed the set would be indistinguishable from a successful write.
+	if err := s.AddResource(testBackground, testRunID, reclaimed, testLedgerResource(t)); err != nil {
+		t.Fatalf("AddResource with the current lease = %v, want nil", err)
+	}
+	seeded, err := s.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
 
 	calls := map[string]func() error{
 		"write-record": func() error {
@@ -440,6 +450,17 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 		"release-lease": func() error {
 			return s.ReleaseLease(testBackground, testRunID, old)
 		},
+		"add-resource": func() error {
+			return s.AddResource(testBackground, testRunID, old, domain.LedgerResource{
+				Key:       secondResourceKey,
+				Kind:      "volume",
+				CreatedAt: testTime(),
+			})
+		},
+		"remove-resource": func() error {
+			return s.RemoveResource(testBackground, testRunID, old,
+				"volume:0123456789abcdef", testTime().Add(time.Minute), true, nil)
+		},
 	}
 	for name, call := range calls {
 		requireKind(t, call(), domain.ErrorKindStaleLease)
@@ -447,8 +468,9 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 	}
 
 	// Nothing the zombie tried landed: the record is still the reclaimed
-	// lease and the ledger still holds only the two acquisitions and the
-	// reclaim.
+	// lease, the resource set is still the one the current holder seeded,
+	// and the ledger holds only the two acquisitions, the reclaim, and the
+	// seeded resource event.
 	after, err := s.ReadRecord(testBackground, testRunID)
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)
@@ -456,16 +478,25 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 	if !reflect.DeepEqual(after, current) {
 		t.Fatalf("record changed under a fenced write:\nbefore %+v\nafter  %+v", current, after)
 	}
+	afterSet, err := s.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(afterSet, seeded) {
+		t.Fatalf("resource set changed under a fenced write:\nbefore %+v\nafter  %+v", seeded, afterSet)
+	}
 	events, err := s.ReadEvents(testBackground, testRunID)
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
-	if len(events) != 3 {
-		t.Fatalf("events = %+v, want only ACQUIRED, RECLAIMED, ACQUIRED", events)
+	if len(events) != 4 {
+		t.Fatalf("events = %+v, want only ACQUIRED, RECLAIMED, ACQUIRED, LEDGER_RESOURCE_ADDED", events)
 	}
 
 	// The fence is not a blanket refusal: the current holder still writes.
-	if err := s.AppendEvent(testBackground, testRunID, reclaimed, testEvent(4)); err != nil {
+	// The ledger carries the two acquisitions, the reclaim, and the seeded
+	// resource event, so the next sequence is 5.
+	if err := s.AppendEvent(testBackground, testRunID, reclaimed, testEvent(5)); err != nil {
 		t.Fatalf("AppendEvent with the current lease = %v, want nil", err)
 	}
 }

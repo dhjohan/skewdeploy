@@ -68,6 +68,22 @@ func TestClosedStoreRejectsEveryOperation(t *testing.T) {
 		"release-lease": func() error {
 			return s.ReleaseLease(testBackground, testRunID, nil)
 		},
+		"add-resource": func() error {
+			return s.AddResource(testBackground, testRunID, nil, testLedgerResource(t))
+		},
+		"remove-resource": func() error {
+			return s.RemoveResource(testBackground, testRunID, nil, "volume:0123456789abcdef",
+				testTime().Add(time.Minute), true, nil)
+		},
+		"read-resources": func() error {
+			_, err := s.ReadResources(testBackground, testRunID)
+			return err
+		},
+		"tx-write-resources": func() error {
+			return s.Mutate(testBackground, testRunID, nil, func(tx *RunTx) error {
+				return tx.WriteResources(nil)
+			})
+		},
 		"with-lock": func() error {
 			lock, err := s.WithLock(testBackground, testRunID)
 			if err != nil {
@@ -330,6 +346,27 @@ func TestAdmissionIsBalancedAcrossPublicAPI(t *testing.T) {
 		t.Fatalf("RepairLedger = %v, want nil", err)
 	}
 	balanced("RepairLedger")
+	if err := s.AddResource(testBackground, testRunID, nil, testLedgerResource(t)); err != nil {
+		t.Fatalf("AddResource = %v, want nil", err)
+	}
+	balanced("AddResource")
+	if _, err := s.ReadResources(testBackground, testRunID); err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	balanced("ReadResources")
+	if err := s.RemoveResource(testBackground, testRunID, nil, testLedgerResource(t).Key,
+		testTime().Add(time.Minute), true, nil); err != nil {
+		t.Fatalf("RemoveResource = %v, want nil", err)
+	}
+	balanced("RemoveResource")
+	requireKind(t, s.AddResource(testBackground, testRunIDN(4242), nil, testLedgerResource(t)), domain.ErrorKindRecordNotFound)
+	balanced("failed AddResource")
+	requireKind(t, s.RemoveResource(testBackground, testRunIDN(4242), nil,
+		testLedgerResource(t).Key, testTime(), true, nil), domain.ErrorKindRecordNotFound)
+	balanced("failed RemoveResource")
+	_, rerr := s.ReadResources(testBackground, testRunIDN(4242))
+	requireKind(t, rerr, domain.ErrorKindRecordNotFound)
+	balanced("failed ReadResources")
 
 	// A caller-held lock carries its admission until Unlock, not just until
 	// the acquisition returns.
