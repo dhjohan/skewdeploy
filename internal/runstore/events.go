@@ -47,7 +47,7 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, e domain.RunEvent
 // so appending one for a run that was never created is RECORD_NOT_FOUND
 // rather than a silently created run directory.
 func (s *Store) appendLocked(id string, e domain.RunEvent) error {
-	dir, err := s.requireRunDirAndRecord(id)
+	dir, err := s.requireRunDirAndRecord(id, opAppendEvent)
 	if err != nil {
 		return err
 	}
@@ -348,34 +348,52 @@ func (s *Store) readEventsLocked(id string) ([]domain.RunEvent, error) {
 		return nil, err
 	}
 	maxFile := s.ledgerFileMaxBytes()
+	previous, err := s.readOptionalFile(dir, eventsPreviousFileName, maxFile, opReadEvents)
+	if err != nil {
+		return nil, err
+	}
+	active, err := s.readOptionalFile(dir, eventsFileName, maxFile, opReadEvents)
+	if err != nil {
+		return nil, err
+	}
+	return s.decodeRunLedgers(previous, active, opReadEvents)
+}
+
+// decodeRunLedgers parses and strictly validates one run's two retained
+// ledger files, previous before active. A nil chunk means that file is
+// absent, which is a valid state after a rotation; a present chunk must be
+// non-empty, end with a newline, and hold only well-formed, contiguous,
+// redacted events, with the two files continuing each other's sequence.
+//
+// This is the single definition of a healthy ledger. ReadEvents and ledger
+// repair both run it, so a repair that reports success has by construction
+// produced a state ReadEvents accepts; repair never re-implements the rules.
+func (s *Store) decodeRunLedgers(previous, active []byte, op string) ([]domain.RunEvent, error) {
+	maxFile := s.ledgerFileMaxBytes()
 	maxTotal := 2*maxFile + int64(s.maxEventBytes)
 	events := make([]domain.RunEvent, 0, 2*s.maxEvents)
 	var total int64
-	for _, name := range []string{eventsPreviousFileName, eventsFileName} {
-		data, err := s.readOptionalFile(dir, name, maxFile, opReadEvents)
-		if err != nil {
-			return nil, err
-		}
+	for _, data := range [][]byte{previous, active} {
 		if data == nil {
 			continue
 		}
 		total += int64(len(data))
 		if total > maxTotal {
-			return nil, newError(domain.ErrorKindCaptureLimit, opReadEvents, "event ledger exceeds the total size bound", nil)
+			return nil, newError(domain.ErrorKindCaptureLimit, op, "event ledger exceeds the total size bound", nil)
 		}
-		parsed, err := decodeLedger(data, s.maxEvents, s.maxEventBytes, opReadEvents)
+		parsed, err := decodeLedger(data, s.maxEvents, s.maxEventBytes, op)
 		if err != nil {
 			return nil, err
 		}
 		for _, e := range parsed {
 			if len(events) >= 2*s.maxEvents {
-				return nil, newError(domain.ErrorKindCaptureLimit, opReadEvents, "event ledger exceeds the event bound", nil)
+				return nil, newError(domain.ErrorKindCaptureLimit, op, "event ledger exceeds the event bound", nil)
 			}
 			prev := uint64(0)
 			if len(events) > 0 {
 				prev = events[len(events)-1].Seq
 			}
-			if err := validateEvent(e, prev, len(events) == 0, opReadEvents); err != nil {
+			if err := validateEvent(e, prev, len(events) == 0, op); err != nil {
 				return nil, err
 			}
 			events = append(events, e)

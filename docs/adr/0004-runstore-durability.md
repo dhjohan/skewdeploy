@@ -179,6 +179,44 @@ active file is absent rather than empty, so those shapes are proof of a
 foreign writer, a text-mode transfer, or a tampering attempt instead of a
 store artefact.
 
+### Ledger tail repair
+
+An append writes with `O_APPEND` and syncs afterward, so a crash between the
+write and the sync leaves an incomplete final line with no trailing newline.
+That shape used to wedge the run permanently: reads rejected the file as
+truncated, and the bounded tail read rejected every later append, so the only
+recovery was to delete the run.
+
+`Store.RepairLedger(ctx, runID)` is the explicit, deterministic recovery:
+
+- The repair runs under the per-run lock and requires the record, so it never
+  creates a run and never runs concurrently with an append.
+- Only the active ledger can carry a torn tail. Rotation happens before an
+  append, and the append path refuses to proceed while the tail is torn, so a
+  rotation can never carry a torn tail into `events.previous.jsonl`; a corrupt
+  previous file is therefore always fatal.
+- A missing final newline is the one repairable shape. The retained prefix is
+  validated with `decodeRunLedgers`, the same function `ReadEvents` uses, so a
+  successful repair has by construction produced a state the read path
+  accepts. Interior corruption, a tampered newline-terminated tail, or a
+  broken sequence is fatal and changes no byte.
+- The commit is the record path's atomic temp-write, sync, rename, and
+  directory-sync sequence. A crash during repair leaves the pre-repair or the
+  post-repair state, both valid inputs to a re-run, and a repeated repair on a
+  healthy ledger writes nothing at all, which is idempotency down to the byte.
+- When no complete line survives, the active file is removed rather than
+  truncated to zero, because a present zero-length ledger is itself
+  corruption. That covers a crash between `O_CREATE` and the first write.
+- Repair is infrastructure, not a run fact: no event is appended, because
+  appending would silently shift the retained sequence. The report carries the
+  dropped byte count and the last retained sequence, which is the caller's
+  resume point.
+
+Reads never repair. The torn bytes belong to an append that was never
+acknowledged durable, so dropping them loses no event a caller was told had
+landed, and leaving them in place until the explicit repair keeps the crash
+visible instead of silently discarding evidence.
+
 ### Locking
 
 Two layers:
@@ -275,6 +313,8 @@ the public API.
 | Close with in-flight work | Drain, then close; never a cut critical section |
 | Close that cannot drain in time | `TIMEOUT`, new work already rejected, root retriable |
 | Operation after close | `STORE_CLOSED`, never an unclassified filesystem error |
+| Crash mid-append, torn final line | Reads and appends fail closed until `RepairLedger` drops only the torn tail |
+| Interior corruption, even beside a torn tail | Repair fails classified and writes nothing |
 
 ## Non-goals
 

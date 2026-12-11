@@ -91,7 +91,7 @@ func (s *Store) createRunLocked(id string, rec domain.RunRecord) error {
 	if err != nil {
 		return err
 	}
-	exists, err := s.recordExists(dir)
+	exists, err := s.recordExists(dir, opCreateRun)
 	if err != nil {
 		return err
 	}
@@ -113,8 +113,8 @@ func (s *Store) createRunLocked(id string, rec domain.RunRecord) error {
 // error rather than a missing record, so an attacker cannot make a run look
 // non-existent by planting an unusable file. A zero-length file is present
 // but unusable, which is corruption rather than absence.
-func (s *Store) recordExists(dir string) (bool, error) {
-	info, err := s.inspectStateFile(dir, recordFileName, opCreateRun)
+func (s *Store) recordExists(dir, op string) (bool, error) {
+	info, err := s.inspectStateFile(dir, recordFileName, op)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
@@ -122,7 +122,7 @@ func (s *Store) recordExists(dir string) (bool, error) {
 		return false, err
 	}
 	if info.Size() == 0 {
-		return false, newError(domain.ErrorKindInvalidRecord, opCreateRun, "run record is empty", nil)
+		return false, newError(domain.ErrorKindInvalidRecord, op, "run record is empty", nil)
 	}
 	return true, nil
 }
@@ -130,13 +130,13 @@ func (s *Store) recordExists(dir string) (bool, error) {
 // requireRunRecord asserts that a run has a durable record before any other
 // durable state may be written for it. The check is a bounded stat, not a
 // decode: the heartbeat path must not pay a full record parse per append.
-func (s *Store) requireRunRecord(dir string) error {
-	exists, err := s.recordExists(dir)
+func (s *Store) requireRunRecord(dir, op string) error {
+	exists, err := s.recordExists(dir, op)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		return newError(domain.ErrorKindRecordNotFound, opAppendEvent, "run record not found", nil)
+		return newError(domain.ErrorKindRecordNotFound, op, "run record not found", nil)
 	}
 	return nil
 }
@@ -153,12 +153,12 @@ func (s *Store) writeRecordLocked(id string, payload []byte) error {
 
 // requireRunDirAndRecord resolves an existing run directory and asserts that
 // it holds a usable record. It never creates anything.
-func (s *Store) requireRunDirAndRecord(id string) (string, error) {
-	dir, err := s.requireRunDir(id, opAppendEvent)
+func (s *Store) requireRunDirAndRecord(id, op string) (string, error) {
+	dir, err := s.requireRunDir(id, op)
 	if err != nil {
 		return "", err
 	}
-	if err := s.requireRunRecord(dir); err != nil {
+	if err := s.requireRunRecord(dir, op); err != nil {
 		return "", err
 	}
 	return dir, nil

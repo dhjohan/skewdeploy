@@ -15,4 +15,5 @@ const (
 	opUnlock       = "runstore unlock"
 	opAtomicWrite  = "runstore atomic-write"
 	opMutate       = "runstore mutate"
+	opRepairLedger = "runstore repair-ledger"
 )

@@ -106,7 +106,7 @@ func (tx *RunTx) WriteRecord(rec domain.RunRecord) error {
 // view of the ledger, so consecutive appends inside one Mutate stay
 // contiguous without re-reading the durable file each time.
 func (tx *RunTx) AppendEvent(e domain.RunEvent) error {
-	if err := tx.store.requireRunRecord(tx.dir); err != nil {
+	if err := tx.store.requireRunRecord(tx.dir, opAppendEvent); err != nil {
 		return err
 	}
 	state, err := tx.ledgerState()
