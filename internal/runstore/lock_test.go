@@ -2,6 +2,8 @@ package runstore
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -16,12 +18,20 @@ func openTwoStores(t *testing.T) (*Store, *Store) {
 	if err != nil {
 		t.Fatalf("Open(s1) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s1.Close(testBackground) })
 	s2, err := Open(root, Options{})
 	if err != nil {
 		t.Fatalf("Open(s2) = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s2.Close(testBackground) })
+	// Close both stores and remove the run tree explicitly, before TempDir's
+	// own RemoveAll walks it. On Windows a directory whose entries were just
+	// unlinked can still read as non-empty while the OS unwinds the
+	// asynchronous unlink, which makes a bare TempDir cleanup flaky for any
+	// test that created durable state. LIFO order runs this first.
+	t.Cleanup(func() {
+		_ = s1.Close(testBackground)
+		_ = s2.Close(testBackground)
+		_ = os.RemoveAll(filepath.Join(root, runsDirName))
+	})
 	return s1, s2
 }
 

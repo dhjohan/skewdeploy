@@ -135,7 +135,7 @@ func (s *Store) AcquireLease(ctx context.Context, runID, holder string, ttl time
 	if err != nil {
 		return nil, err
 	}
-	lease, aerr := s.acquireLeaseLocked(id, holder, ttl)
+	lease, _, aerr := s.acquireLeaseLocked(id, holder, ttl, false)
 	uerr := lock.Unlock()
 	if aerr != nil {
 		return nil, aerr
@@ -143,22 +143,72 @@ func (s *Store) AcquireLease(ctx context.Context, runID, holder string, ttl time
 	return lease, uerr
 }
 
+// ReclaimLease is the crash-recovery counterpart of AcquireLease: it installs
+// a new lease generation and repairs a ledger tail torn by the crash, in one
+// critical section.
+//
+// The order matters. A plain AcquireLease appends its audit events, which it
+// cannot do while the ledger is torn, so a crashed run with a torn tail can
+// never be acquired that way. ReclaimLease installs the new lease first,
+// which makes the repair fenced to the new holder, then repairs, and only
+// then appends the audit events to a healthy ledger. The report tells the
+// operator exactly what the crash cost: how many tail bytes were dropped and
+// which sequence number is retained.
+//
+// Re-acquiring as the same live holder still repairs the tail, so calling
+// this on a healthy run is an idempotent no-op that reports zero truncation.
+func (s *Store) ReclaimLease(ctx context.Context, runID, holder string, ttl time.Duration) (*domain.Lease, LedgerRepair, error) {
+	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
+	if err := s.admit(opAcquireLease); err != nil {
+		return nil, LedgerRepair{}, err
+	}
+	defer s.release()
+	id, err := validateRunID(opAcquireLease, runID)
+	if err != nil {
+		return nil, LedgerRepair{}, err
+	}
+	if ttl <= 0 {
+		return nil, LedgerRepair{}, newError(domain.ErrorKindInvalidLease, opAcquireLease, "lease TTL must be positive", nil)
+	}
+	lock, err := s.withLockForAcquire(ctx, id, opAcquireLease)
+	if err != nil {
+		return nil, LedgerRepair{}, err
+	}
+	lease, repair, aerr := s.acquireLeaseLocked(id, holder, ttl, true)
+	uerr := lock.Unlock()
+	if aerr != nil {
+		return nil, LedgerRepair{}, aerr
+	}
+	return lease, repair, uerr
+}
+
 // acquireLeaseLocked performs the acquisition while the per-run lock is held.
-func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration) (*domain.Lease, error) {
+// When repairTail is true it also repairs a crash-torn ledger after the new
+// lease is installed and before the audit events are appended, because those
+// events cannot be appended to a torn ledger. The returned report is zero
+// when no repair was requested or needed.
+func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration, repairTail bool) (*domain.Lease, LedgerRepair, error) {
 	rec, err := s.readRecordLocked(id)
 	if err != nil {
-		return nil, err
+		return nil, LedgerRepair{}, err
 	}
 	if rec.Status.IsTerminal() {
-		return nil, newError(domain.ErrorKindTerminalImmutable, opAcquireLease, "a terminal run cannot be leased", nil)
+		return nil, LedgerRepair{}, newError(domain.ErrorKindTerminalImmutable, opAcquireLease, "a terminal run cannot be leased", nil)
 	}
 	now := s.now().UTC()
 	if rec.Lease != nil && !rec.Lease.Expired(now) {
 		if rec.Lease.Holder == holder {
 			existing := *rec.Lease
-			return &existing, nil
+			if repairTail {
+				repair, rerr := s.repairLedgerLocked(id, &existing)
+				if rerr != nil {
+					return nil, LedgerRepair{}, rerr
+				}
+				return &existing, repair, nil
+			}
+			return &existing, LedgerRepair{}, nil
 		}
-		return nil, newError(domain.ErrorKindLeaseNotOwned, opAcquireLease, "run lease is held by another holder", nil)
+		return nil, LedgerRepair{}, newError(domain.ErrorKindLeaseNotOwned, opAcquireLease, "run lease is held by another holder", nil)
 	}
 
 	generation := uint64(1)
@@ -177,29 +227,38 @@ func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration) (*domai
 	rec.Lease = lease
 	rec.UpdatedAt = now
 	if err := domain.ValidateRunRecord(rec); err != nil {
-		return nil, newError(kindOfRunError(err), opAcquireLease, "invalid run record", err)
+		return nil, LedgerRepair{}, newError(kindOfRunError(err), opAcquireLease, "invalid run record", err)
 	}
 	payload, err := encodeJSONLine(rec)
 	if err != nil {
-		return nil, newError(domain.ErrorKindStoreIOFailed, opAcquireLease, "failed to encode run record", err)
+		return nil, LedgerRepair{}, newError(domain.ErrorKindStoreIOFailed, opAcquireLease, "failed to encode run record", err)
 	}
 	if int64(len(payload)) > s.maxRecordBytes {
-		return nil, newError(domain.ErrorKindCaptureLimit, opAcquireLease, "encoded run record exceeds the size bound", nil)
+		return nil, LedgerRepair{}, newError(domain.ErrorKindCaptureLimit, opAcquireLease, "encoded run record exceeds the size bound", nil)
 	}
 	if err := s.writeRecordLocked(id, payload); err != nil {
-		return nil, err
+		return nil, LedgerRepair{}, err
+	}
+	var repair LedgerRepair
+	if repairTail {
+		// The new lease is durable now, so repairing is fenced to this holder
+		// and the audit events that follow append to a healthy ledger.
+		repair, err = s.repairLedgerLocked(id, lease)
+		if err != nil {
+			return nil, LedgerRepair{}, err
+		}
 	}
 	if reclaimed {
 		if err := s.appendLeaseEventLocked(id, lease, domain.RunEventLeaseReclaimed,
 			fmt.Sprintf("lease reclaimed at generation %d after expiry", generation)); err != nil {
-			return nil, err
+			return nil, LedgerRepair{}, err
 		}
 	}
 	if err := s.appendLeaseEventLocked(id, lease, domain.RunEventLeaseAcquired,
 		fmt.Sprintf("lease acquired at generation %d", generation)); err != nil {
-		return nil, err
+		return nil, LedgerRepair{}, err
 	}
-	return lease, nil
+	return lease, repair, nil
 }
 
 // Heartbeat renews the caller's lease, extending its expiry by ttl and
@@ -247,6 +306,12 @@ func (s *Store) heartbeatLocked(id string, lease *domain.Lease, ttl time.Duratio
 	now := s.now().UTC()
 	if err := fencedWriteGuard(rec.Lease, lease, now, opHeartbeat); err != nil {
 		return err
+	}
+	if rec.Lease == nil {
+		// The guard admits an unleased caller on an unleased run, but there is
+		// nothing to renew: this must be a classified failure, never a nil
+		// dereference of the lease the run does not have.
+		return newError(domain.ErrorKindLeaseNotOwned, opHeartbeat, "run has no lease to renew", nil)
 	}
 	renewed := *rec.Lease
 	renewed.LastHeartbeatAt = now
@@ -312,6 +377,11 @@ func (s *Store) releaseLeaseLocked(id string, lease *domain.Lease) error {
 	now := s.now().UTC()
 	if err := fencedWriteGuard(rec.Lease, lease, now, opReleaseLease); err != nil {
 		return err
+	}
+	if rec.Lease == nil {
+		// Same reasoning as Heartbeat: an unleased run has nothing to release,
+		// and answering with a record write would pretend otherwise.
+		return newError(domain.ErrorKindLeaseNotOwned, opReleaseLease, "run has no lease to release", nil)
 	}
 	if rec.Status != domain.RunStatusCreated {
 		return newError(domain.ErrorKindInvalidRecord, opReleaseLease, "a started run releases its lease by writing its terminal record", nil)
