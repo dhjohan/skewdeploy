@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -314,5 +315,123 @@ func TestRunstoreUsesInjectedClock(t *testing.T) {
 	}
 	if defaults != 1 {
 		t.Fatalf("time.Now references in runstore product code = %d, want exactly 1 (the default clock installed by Open)", defaults)
+	}
+}
+
+// gitAttributeLine is one .gitattributes line: a path pattern plus the
+// attribute tokens applied to it.
+type gitAttributeLine struct {
+	pattern string
+	attrs   string
+}
+
+// matches reports whether the pattern covers one repository-relative file.
+// The semantics are deliberately narrow: a leading slash anchors the pattern
+// at the .gitattributes location and is stripped before matching, an exact
+// pattern matches itself, and an anchored pattern ending in * matches the
+// entries directly inside the pinned directory. A full gitattributes matcher
+// would be a guess at rules this guard has no need of.
+func (l gitAttributeLine) matches(file string) bool {
+	pattern := strings.TrimPrefix(l.pattern, "/")
+	if pattern == file {
+		return true
+	}
+	if strings.HasSuffix(pattern, "/*") {
+		return strings.HasPrefix(file, strings.TrimSuffix(pattern, "*"))
+	}
+	return false
+}
+
+// pinsLineFeed reports whether the attributes include eol=lf.
+func (l gitAttributeLine) pinsLineFeed() bool {
+	for _, field := range strings.Fields(l.attrs) {
+		if field == "eol=lf" {
+			return true
+		}
+	}
+	return false
+}
+
+// repoRoot is the repository root, resolved as the parent of internal/ (the
+// existing guards walk ".." because everything they inspect lives under
+// internal/). Paths passed to filepath.WalkDir use this so a guard that
+// reads repository-level files cannot quietly read the wrong tree.
+func repoRootPath(repoRelPath string) string {
+	return filepath.Join("..", "..", filepath.FromSlash(repoRelPath))
+}
+
+// gitAttributeLines parses one repository-level attributes file. It fails
+// when the file is missing, because a missing file pins nothing and the
+// guard must not pass vacuously.
+func gitAttributeLines(t *testing.T, repoRelPath string) []gitAttributeLine {
+	t.Helper()
+
+	data, err := os.ReadFile(repoRootPath(repoRelPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", repoRelPath, err)
+	}
+	var lines []gitAttributeLine
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		lines = append(lines, gitAttributeLine{
+			pattern: fields[0],
+			attrs:   strings.Join(fields[1:], " "),
+		})
+	}
+	return lines
+}
+
+// TestGitAttributesPinExecutedFiles is the falsification case for the line
+// endings of the files git executes. .gitattributes pins LF for Go sources,
+// module files, docs, and config so a Windows worktree cannot reintroduce
+// CRLF into anything the toolchain reads; the files under .githooks/ are
+// stronger still, because git runs them. A CRLF hook script fails on any
+// shell that is not MSYS-tolerant ("bad interpreter: /bin/sh^M"), and
+// core.autocrlf=true converts LF blobs to CRLF on checkout for every path
+// the attributes do not pin. A new hook file must therefore be covered by an
+// eol=lf line, and the guard fails naming the line to add.
+func TestGitAttributesPinExecutedFiles(t *testing.T) {
+	t.Parallel()
+
+	lines := gitAttributeLines(t, ".gitattributes")
+	var hooks []string
+	err := filepath.WalkDir(repoRootPath(".githooks"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel("../..", path)
+		if rerr != nil {
+			return rerr
+		}
+		hooks = append(hooks, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk .githooks: %v", err)
+	}
+	if len(hooks) == 0 {
+		t.Fatal("no hook files found; a guard that observes nothing passes vacuously")
+	}
+	for _, hook := range hooks {
+		pinned := false
+		for _, line := range lines {
+			if line.matches(hook) && line.pinsLineFeed() {
+				pinned = true
+				break
+			}
+		}
+		if !pinned {
+			t.Fatalf("%s is executed by git but no .gitattributes line pins it to eol=lf; add \"/.githooks/*  text eol=lf\"", hook)
+		}
 	}
 }
