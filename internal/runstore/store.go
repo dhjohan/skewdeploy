@@ -230,7 +230,16 @@ func (s *Store) ensureRunDir(id, op string) (string, error) {
 	dir := runDir(id)
 	info, err := s.root.Lstat(dir)
 	if err == nil {
-		return dir, checkRunDirInfo(info, op)
+		if cerr := checkRunDirInfo(info, op); cerr != nil {
+			return "", cerr
+		}
+		// Tighten a run directory that already exists instead of inheriting
+		// its mode, then fall through. MkdirAll alone cannot do this because
+		// it is a no-op for an existing directory.
+		if cerr := s.root.Chmod(dir, 0o700); cerr != nil {
+			return "", newError(domain.ErrorKindMalformedOutput, op, "failed to set run directory permissions", cerr)
+		}
+		return dir, nil
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
 		return "", newError(domain.ErrorKindMalformedOutput, op, detailInspectRunDir, err)
@@ -238,7 +247,6 @@ func (s *Store) ensureRunDir(id, op string) (string, error) {
 	if err := s.root.MkdirAll(dir, 0o700); err != nil {
 		return "", newError(domain.ErrorKindMalformedOutput, op, "failed to create run directory", err)
 	}
-	// Tighten a pre-existing run directory instead of inheriting its mode.
 	if err := s.root.Chmod(dir, 0o700); err != nil {
 		return "", newError(domain.ErrorKindMalformedOutput, op, "failed to set run directory permissions", err)
 	}
