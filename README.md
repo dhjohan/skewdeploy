@@ -59,6 +59,11 @@ along with the durable store primitives in `internal/runstore`: atomically
 replaced `run.json` records, a bounded two-file append-only event ledger, and
 per-run locking, all confined to an `os.Root` beneath the state root.
 
+A run comes into existence exactly once, through `CreateRun`, and a duplicate
+create is rejected rather than overwriting a live run. Events require a record:
+appending to a run that does not exist fails with `RECORD_NOT_FOUND` and
+creates nothing.
+
 There is no run CLI surface yet, and no run performs migration work or emits a
 compatibility verdict.
 

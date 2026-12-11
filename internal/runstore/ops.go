@@ -7,6 +7,7 @@ const (
 	opClose        = "runstore close"
 	opValidateRoot = "runstore validate-root"
 	opWriteRecord  = "runstore write-record"
+	opCreateRun    = "runstore create-run"
 	opReadRecord   = "runstore read-record"
 	opAppendEvent  = "runstore append-event"
 	opReadEvents   = "runstore read-events"

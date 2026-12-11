@@ -92,6 +92,16 @@ func requireKind(t *testing.T, err error, want domain.ErrorKind) {
 	}
 }
 
+// seedRunRecord creates the run record for tests that assert ledger, append,
+// or lock behaviour rather than creation behaviour. Tests that pin the
+// record-before-events guard deliberately do not call this.
+func seedRunRecord(t *testing.T, s *Store) {
+	t.Helper()
+	if err := s.WriteRecord(testBackground, testRunID, testRecord(t, testRunID)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+}
+
 // runDirOnDisk returns the on-disk path of one run directory for tests that
 // need to plant raw fixtures.
 func runDirOnDisk(root, id string) string { return filepath.Join(root, runsDirName, id) }

@@ -9,6 +9,12 @@ import (
 // Mutate runs fn while holding the per-run lock for runID, and is the only
 // way to compose more than one durable write atomically.
 //
+// The run directory is created if absent, because this is the path that
+// creates a run: `WriteRecord` inside fn brings it into existence. Nothing
+// else may append to a run without a record, so `RunTx.AppendEvent` refuses a
+// run whose record does not exist yet, and a transaction that appends before
+// it writes its record fails with RECORD_NOT_FOUND.
+//
 // The public Read/Write/Append methods each acquire and release the lock
 // themselves, so two calls cannot span a critical section: another process
 // can interleave between them, and a reader can observe a status change
@@ -96,6 +102,9 @@ func (tx *RunTx) WriteRecord(rec domain.RunRecord) error {
 // view of the ledger, so consecutive appends inside one Mutate stay
 // contiguous without re-reading the durable file each time.
 func (tx *RunTx) AppendEvent(e domain.RunEvent) error {
+	if err := tx.store.requireRunRecord(tx.dir); err != nil {
+		return err
+	}
 	state, err := tx.ledgerState()
 	if err != nil {
 		return err

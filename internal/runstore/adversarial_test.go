@@ -403,6 +403,7 @@ func TestAdversarialEventsPathAsDirectoryRejected(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	id := testRunID
 	dir := runDirOnDisk(root, testRunID)
 	if err := os.MkdirAll(filepath.Join(dir, eventsFileName), 0o700); err != nil {
@@ -584,6 +585,7 @@ func TestAdversarialAppendRejectsRolledBackPreviousLedger(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{})
+	seedRunRecord(t, s)
 	active := advEventLine(t, 4) + advEventLine(t, 5)
 	rolledBack := advEventLine(t, 1) + advEventLine(t, 2)
 	advWriteFixture(t, root, eventsFileName, []byte(active))
@@ -649,6 +651,7 @@ func TestAdversarialLedgerLineExceedingMaxEventBytesRejected(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{MaxEventBytes: 64})
+	seedRunRecord(t, s)
 	// 65 bytes of payload on one line plus the newline: over the configured
 	// per-line bound. It is not required to be valid JSON; the bound is
 	// enforced before interpretation.
@@ -732,6 +735,7 @@ func TestAdversarialRotationLeavesNoStrayTempFiles(t *testing.T) {
 	t.Parallel()
 
 	s, root := newTestStore(t, Options{MaxEvents: 2})
+	seedRunRecord(t, s)
 	id := testRunID
 	const total = 25
 	for seq := uint64(1); seq <= total; seq++ {
@@ -753,6 +757,9 @@ func TestAdversarialRotationLeavesNoStrayTempFiles(t *testing.T) {
 		switch e.Name() {
 		case eventsFileName, eventsPreviousFileName:
 			ledgers++
+		case recordFileName, lockDirName:
+			// The seeded record and the lock directory are expected durable
+			// state; only stray temp files are a defect.
 		default:
 			t.Fatalf("unexpected entry %q in run directory after appends", e.Name())
 		}
@@ -889,6 +896,7 @@ func TestAdversarialPostAppendFailureIsReportedNotSwallowed(t *testing.T) {
 
 	s, _ := newTestStore(t, Options{})
 	id := testRunID
+	seedRunRecord(t, s)
 	s.afterAppend = func() error { return errors.New("injected post-append fault") }
 	err := s.AppendEvent(testBackground, id, testEvent(1))
 	// The failure must surface; the caller must never observe success.
