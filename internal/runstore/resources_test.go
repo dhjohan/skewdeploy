@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -581,6 +582,105 @@ func TestResourceSetWriteIsDurableWhenTheEventAppendFails(t *testing.T) {
 	// The retry is a lifecycle defect, not a second entry.
 	if err := s.AddResource(testBackground, testRunID, lease, testLedgerResource(t)); err == nil {
 		t.Fatal("retried AddResource succeeded, want the duplicate-key rejection")
+	}
+}
+
+// TestRemoveResourceFencesAnAlreadyRemovedEntry is the falsification case for
+// the fence-before-idempotence ordering. A retried removal of a recorded entry
+// is an idempotent success for the holder that recorded it, but a stale holder
+// must be refused even though nothing would change: the canonical contract is
+// that every mutating method is fenced, and returning nil to a generation that
+// was fenced out would hand it a success signal for a removal it does not own.
+//
+// The previous implementation returned the idempotent nil before evaluating
+// the fence, which is why this test exists.
+func TestRemoveResourceFencesAnAlreadyRemovedEntry(t *testing.T) {
+	t.Parallel()
+
+	s, _, now := newClockedStore(t)
+	if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+	old, err := s.AcquireLease(testBackground, testRunID, testHolder, testTTL)
+	if err != nil {
+		t.Fatalf("AcquireLease = %v, want nil", err)
+	}
+	*now = now.Add(2 * testTTL)
+	reclaimed, err := s.AcquireLease(testBackground, testRunID, "holder-2", testTTL)
+	if err != nil {
+		t.Fatalf("AcquireLease after expiry = %v, want nil", err)
+	}
+
+	key := testLedgerResource(t).Key
+	if err := s.AddResource(testBackground, testRunID, reclaimed, testLedgerResource(t)); err != nil {
+		t.Fatalf("AddResource = %v, want nil", err)
+	}
+	if err := s.RemoveResource(testBackground, testRunID, reclaimed, key, now.Add(time.Minute), true, nil); err != nil {
+		t.Fatalf("RemoveResource with the current lease = %v, want nil", err)
+	}
+	setBefore, err := s.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	if len(setBefore) != 1 || setBefore[0].RemovedAt == nil {
+		t.Fatalf("set = %+v, want the entry marked removed", setBefore)
+	}
+	eventsBefore, err := s.ReadEvents(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+
+	// The zombie is refused on the already-removed entry: idempotence belongs
+	// to the holder that recorded the removal, not to any lease.
+	requireKind(t, s.RemoveResource(testBackground, testRunID, old, key, now.Add(2*time.Minute), true, nil),
+		domain.ErrorKindStaleLease)
+
+	setAfter, err := s.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(setAfter, setBefore) {
+		t.Fatalf("set changed under a fenced removal:\nbefore %+v\nafter  %+v", setBefore, setAfter)
+	}
+	eventsAfter, err := s.ReadEvents(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	if len(eventsAfter) != len(eventsBefore) {
+		t.Fatalf("events = %+v, want no event appended for the fenced attempt", eventsAfter)
+	}
+
+	// The holder that recorded the removal keeps its idempotent retry.
+	if err := s.RemoveResource(testBackground, testRunID, reclaimed, key, now.Add(3*time.Minute), true, nil); err != nil {
+		t.Fatalf("retried RemoveResource with the current lease = %v, want nil (idempotent)", err)
+	}
+}
+
+// TestResourceEventWriteFailureKeepsTheCallerOperationLabel is the
+// falsification case for the label contract at the bottom of the event chain:
+// the line write itself is the last step of an append, and a failure there
+// must carry the operation the caller invoked rather than append-event.
+func TestResourceEventWriteFailureKeepsTheCallerOperationLabel(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	lease := acquireTestLease(t, s, testRunID)
+
+	s.afterAppend = func() error { return errors.New("injected post-append failure") }
+	err := s.AddResource(testBackground, testRunID, lease, testLedgerResource(t))
+	if err == nil {
+		t.Fatal("AddResource with an injected line-write failure succeeded, want a classified failure")
+	}
+	var storeErr *Error
+	if !errors.As(err, &storeErr) {
+		t.Fatalf("err = %T (%v), want *Error", err, err)
+	}
+	if storeErr.Op != opAddResource {
+		t.Fatalf("op = %q, want %q (the line write relabelled the caller's operation)", storeErr.Op, opAddResource)
+	}
+	if storeErr.Kind != domain.ErrorKindStoreIOFailed {
+		t.Fatalf("kind = %q, want %q", storeErr.Kind, domain.ErrorKindStoreIOFailed)
 	}
 }
 

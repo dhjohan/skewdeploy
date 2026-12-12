@@ -155,7 +155,16 @@ func (s *Store) removeResourceLocked(id string, lease *domain.Lease, key string,
 	if err != nil {
 		return err
 	}
-	// The fence and the terminal check run once, in writeResourceSetLocked.
+	// Ownership is proven before the already-removed early return, not only
+	// inside the write path. A retried removal of a recorded entry is an
+	// idempotent success for the holder that recorded it, but a stale holder
+	// must still be refused: returning nil here for a zombie would hand a
+	// generation that was fenced out a success signal for a removal it does
+	// not own. writeResourceSetLocked re-checks both rules on the path that
+	// mutates, where the check is on the only path that writes.
+	if err := s.assertLedgerWritable(id, lease, op); err != nil {
+		return err
+	}
 	set, err := readResourcesLocked(s, dir, op)
 	if err != nil {
 		return err
@@ -334,6 +343,12 @@ func (tx *RunTx) ReadResources() ([]domain.LedgerResource, error) {
 // half of the public resource writes: a caller composing several resource
 // changes inside one Mutate validates and writes the whole set once, and
 // appends its own events in the order the caller chose.
+//
+// This is the update primitive, so it does not enforce the creation
+// discipline: writing an entry that is already marked removed is legitimate
+// here, because removal marking is an update. The creation rule — an entry
+// being added is the record of a resource that does not exist yet — belongs to
+// AddResource, which rejects born-dead entries.
 func (tx *RunTx) WriteResources(set []domain.LedgerResource) error {
 	return writeResourceSetLocked(tx.store, tx.runID, tx.dir, opWriteResources, tx.lease, set)
 }

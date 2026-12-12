@@ -134,12 +134,12 @@ func (tx *RunTx) AppendEvent(e domain.RunEvent) error {
 	// Rotation is keyed on the transaction's view, so appends inside one
 	// Mutate rotate exactly when an unbatched append would have.
 	if state.ActiveCount >= tx.store.maxEvents {
-		if err := tx.store.rotateLocked(tx.dir); err != nil {
+		if err := tx.store.rotateLocked(tx.dir, opAppendEvent); err != nil {
 			return err
 		}
 		state.ActiveCount = 0
 	}
-	if err := tx.store.appendLineLocked(tx.dir, line); err != nil {
+	if err := tx.store.appendLineLocked(tx.dir, line, opAppendEvent); err != nil {
 		return err
 	}
 	// LedgerState is a value type, so the updated view must be written back to
