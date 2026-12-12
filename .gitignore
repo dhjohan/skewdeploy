@@ -38,6 +38,9 @@ build/
 tmp/
 worktrees/
 
+# Session handoff notes (regenerated locally; not product documentation)
+HANDOFF.md
+
 # Local databases
 *.db
 *.sqlite
