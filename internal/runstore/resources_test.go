@@ -484,6 +484,106 @@ func TestConcurrentAddSameKeyHasOneWinner(t *testing.T) {
 	}
 }
 
+// TestAddResourceRejectsBornDeadEntry is the falsification case for the
+// creation-path rule: an entry is the durable record of a resource that does
+// not exist yet, so an entry that arrives already removed, already verified,
+// or already carrying a close error is a contradiction and never lands. The
+// general validator accepts those entries because the update path must be
+// able to write them; the creation path needs the narrower rule.
+func TestAddResourceRejectsBornDeadEntry(t *testing.T) {
+	t.Parallel()
+
+	removedAt := testTime().Add(time.Minute)
+	cases := map[string]domain.LedgerResource{
+		"already-removed": {
+			Key:             testLedgerResource(t).Key,
+			Kind:            testResourceKind,
+			CreatedAt:       testTime(),
+			RemovedAt:       &removedAt,
+			VerifiedRemoved: true,
+		},
+		"verified-without-time": {
+			Key:             testLedgerResource(t).Key,
+			Kind:            testResourceKind,
+			CreatedAt:       testTime(),
+			VerifiedRemoved: true,
+		},
+		"close-error": {
+			Key:       testLedgerResource(t).Key,
+			Kind:      testResourceKind,
+			CreatedAt: testTime(),
+			CloseError: &domain.ReportError{
+				Kind:    domain.ErrorKindStoreIOFailed,
+				Message: "gone before it existed",
+			},
+		},
+	}
+	for name, res := range cases {
+		s, root := newTestStore(t, Options{})
+		seedRunRecord(t, s)
+		lease := acquireTestLease(t, s, testRunID)
+
+		requireKind(t, s.AddResource(testBackground, testRunID, lease, res), domain.ErrorKindInvalidRecord)
+
+		set, err := s.ReadResources(testBackground, testRunID)
+		if err != nil {
+			t.Fatalf("%s: ReadResources = %v, want nil", name, err)
+		}
+		if len(set) != 0 {
+			t.Fatalf("%s: set = %+v, want the born-dead entry rejected without landing", name, set)
+		}
+		events, err := s.ReadEvents(testBackground, testRunID)
+		if err != nil {
+			t.Fatalf("%s: ReadEvents = %v, want nil", name, err)
+		}
+		for _, e := range events {
+			if e.Type == domain.RunEventResourceAdded {
+				t.Fatalf("%s: a LEDGER_RESOURCE_ADDED event was appended for a rejected entry", name)
+			}
+		}
+		requireNoTempFiles(t, runDirOnDisk(root, testRunID))
+		_ = name
+	}
+}
+
+// TestResourceSetWriteIsDurableWhenTheEventAppendFails pins the partial-write
+// model that Store.Mutate already states: a critical section is not a
+// rollback. When the event append fails after the set write landed, the entry
+// stays durable with no audit event, and the retry is a classified duplicate
+// failure rather than a second entry. That is the accepted model because the
+// durable entry, not the event, is the record of the resource.
+func TestResourceSetWriteIsDurableWhenTheEventAppendFails(t *testing.T) {
+	t.Parallel()
+
+	s, root := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	lease := acquireTestLease(t, s, testRunID)
+	// A torn final event line: the set write succeeds and lands before the
+	// event chain tries to read the ledger, which is exactly the ordering that
+	// makes the partial write durable.
+	advWriteFixture(t, root, eventsFileName, []byte("{\"seq\":1,\"ts\":\n"))
+
+	requireKind(t, s.AddResource(testBackground, testRunID, lease, testLedgerResource(t)),
+		domain.ErrorKindInvalidRecord)
+
+	set, err := s.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil (the set write is durable)", err)
+	}
+	if len(set) != 1 {
+		t.Fatalf("set = %+v, want the entry the failed append cannot undo", set)
+	}
+	// No readable event landed: the ledger holds only the torn line, so the
+	// read fails closed rather than showing a clean ledger without the event.
+	_, rerr := s.ReadEvents(testBackground, testRunID)
+	requireKind(t, rerr, domain.ErrorKindInvalidRecord)
+
+	// The retry is a lifecycle defect, not a second entry.
+	if err := s.AddResource(testBackground, testRunID, lease, testLedgerResource(t)); err == nil {
+		t.Fatal("retried AddResource succeeded, want the duplicate-key rejection")
+	}
+}
+
 // TestAddResourceRejectsMalformedEntryBeforeTheLock pins the cheap rejection:
 // a malformed key or kind never reaches the critical section.
 func TestAddResourceRejectsMalformedEntryBeforeTheLock(t *testing.T) {

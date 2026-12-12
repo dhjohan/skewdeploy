@@ -406,7 +406,9 @@ func (s *Store) releaseLeaseLocked(id string, lease *domain.Lease) error {
 // the one just installed or renewed, so the audit append is fenced exactly
 // like any other write.
 func (s *Store) appendLeaseEventLocked(id string, lease *domain.Lease, typ domain.RunEventType, detail string) error {
-	state, err := s.ledgerState(runDir(id))
+	// The lease family labels every failure op-acquire-lease, which is the
+	// operation the caller invoked for these audit events.
+	state, err := s.ledgerState(runDir(id), opAcquireLease)
 	if err != nil {
 		return err
 	}
@@ -416,5 +418,5 @@ func (s *Store) appendLeaseEventLocked(id string, lease *domain.Lease, typ domai
 		Type:     typ,
 		Detail:   detail,
 		Redacted: true,
-	})
+	}, opAcquireLease)
 }

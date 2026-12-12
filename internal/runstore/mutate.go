@@ -158,7 +158,7 @@ func (tx *RunTx) LedgerState() (LedgerState, error) {
 
 func (tx *RunTx) ledgerState() (LedgerState, error) {
 	if !tx.haveLed {
-		state, err := tx.store.ledgerState(tx.dir)
+		state, err := tx.store.ledgerState(tx.dir, opAppendEvent)
 		if err != nil {
 			return LedgerState{}, err
 		}

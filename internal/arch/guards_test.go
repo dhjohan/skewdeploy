@@ -21,6 +21,15 @@ const (
 	pkgRunstore = "internal/runstore"
 )
 
+// hooksPattern is the attribute pattern the executed-files guard requires,
+// and the table labels the canonical tables by these names.
+const (
+	hooksPattern = "/.githooks/*"
+	closedTable  = "closed-store"
+	fencingTable = "fencing"
+	classTable   = "classification"
+)
+
 // sourceFile is one parsed Go file below internal/.
 type sourceFile struct {
 	path string // repository-relative, slash separated
@@ -329,15 +338,23 @@ type gitAttributeLine struct {
 // The semantics are deliberately narrow: a leading slash anchors the pattern
 // at the .gitattributes location and is stripped before matching, an exact
 // pattern matches itself, and an anchored pattern ending in * matches the
-// entries directly inside the pinned directory. A full gitattributes matcher
-// would be a guess at rules this guard has no need of.
+// entries directly inside the pinned directory. The wildcard does not cross a
+// slash, so a nested file is NOT covered by a star pattern — claiming
+// otherwise would turn an unpinned nested hook into a silent pass. A full
+// gitattributes matcher would be a guess at rules this guard has no need of.
 func (l gitAttributeLine) matches(file string) bool {
 	pattern := strings.TrimPrefix(l.pattern, "/")
 	if pattern == file {
 		return true
 	}
 	if strings.HasSuffix(pattern, "/*") {
-		return strings.HasPrefix(file, strings.TrimSuffix(pattern, "*"))
+		prefix := strings.TrimSuffix(pattern, "*")
+		if !strings.HasPrefix(file, prefix) {
+			return false
+		}
+		// The remainder is one path segment: a slash in it means a nested
+		// file the pattern does not cover.
+		return !strings.Contains(strings.TrimPrefix(file, prefix), "/")
 	}
 	return false
 }
@@ -388,7 +405,170 @@ func gitAttributeLines(t *testing.T, repoRelPath string) []gitAttributeLine {
 	return lines
 }
 
-// TestGitAttributesPinExecutedFiles is the falsification case for the line
+// TestGitAttributeLineMatches pins the narrow pattern semantics the executed-
+// files guard relies on. A gitattributes pattern ending in * matches only the
+// entries directly inside the pinned directory: the wildcard does not cross a
+// slash. The guard's matcher must not claim coverage of a nested file the
+// attribute line does not actually cover, because that would turn a real
+// breakage (a CRLF hook in a subdirectory) into a silent pass.
+func TestGitAttributeLineMatches(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		pattern string
+		file    string
+		want    bool
+	}{
+		{"anchored direct child", hooksPattern, ".githooks/pre-commit", true},
+		{"nested file is not covered by a star pattern", hooksPattern, ".githooks/nested/pre-push", false},
+		{"exact pattern", "/.gitignore", ".gitignore", true},
+		{"exact pattern does not cover a sibling", "/.gitignore", ".gitattributes", false},
+		{"unanchored direct child", ".githooks/*", ".githooks/pre-commit", true},
+		{"different directory is never a prefix match", hooksPattern, ".githooksx/pre-commit", false},
+	}
+	for _, tc := range cases {
+		got := gitAttributeLine{pattern: tc.pattern}.matches(tc.file)
+		if got != tc.want {
+			t.Fatalf("%s: matches(%q, %q) = %v, want %v", tc.name, tc.pattern, tc.file, got, tc.want)
+		}
+	}
+}
+
+// publicStoreMethods returns the exported method names of runstore.Store,
+// parsed from the package's product files. A guard that could observe an empty
+// list would pass vacuously, so a zero count fails.
+func publicStoreMethods(t *testing.T) []string {
+	t.Helper()
+
+	var methods []string
+	fset := token.NewFileSet()
+	err := filepath.WalkDir("../runstore", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		parsed, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", path, perr)
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.IsExported() == false {
+				continue
+			}
+			if fn.Recv == nil || len(fn.Recv.List) != 1 {
+				continue
+			}
+			star, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			ident, ok := star.X.(*ast.Ident)
+			if !ok || ident.Name != "Store" {
+				continue
+			}
+			methods = append(methods, fn.Name.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/runstore: %v", err)
+	}
+	if len(methods) == 0 {
+		t.Fatal("no public Store methods found; the guard must not pass vacuously")
+	}
+	return methods
+}
+
+// fileMentions reports whether one string appears in a repository file.
+// The canonical tables exercise each method by calling it on the store, so the
+// guard looks for the call form (s.Method() rather than the bare name: a name
+// mentioned in a comment, or in another call site that happens to share the
+// file, is not a table entry.
+func fileMentions(t *testing.T, repoRelPath, needle string) bool {
+	t.Helper()
+
+	data, err := os.ReadFile(repoRootPath(repoRelPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", repoRelPath, err)
+	}
+	return strings.Contains(string(data), needle)
+}
+
+// TestEveryPublicStoreMethodHasCanonicalTableCoverage is the guard for the
+// guard tables. Each of the canonical tables is a hand-written list, so a
+// public method that is added without extending them is not a failure of the
+// table: it simply passes nothing about the new method. This guard makes the
+// registration itself an architectural rule.
+//
+// The contract, measured from the current tables:
+//   - every public Store method is called in the closed-store table (a closed
+//     store must never reach durable state) and in the classified-errors table
+//     (every failure is classified and carries the caller's operation);
+//   - every public Store method is also called in the fencing table, except the
+//     listed exemptions, which are methods whose contract is the opposite of
+//     "refuse a stale holder" or which are not run-state access.
+func TestEveryPublicStoreMethodHasCanonicalTableCoverage(t *testing.T) {
+	t.Parallel()
+
+	methods := publicStoreMethods(t)
+
+	// An exemption needs a written reason, and a stale reason is a failure:
+	// the name must still be a real public method.
+	// Close exempts the closed-store and classification tables because their
+	// premises start from a closed store and a classified failure: calling
+	// Close again is the idempotence contract, asserted by the close tests
+	// themselves, not a rejection.
+	tableExempt := map[string]map[string]string{
+		"Close": {
+			closedTable:  "calling Close on a closed store is the idempotence contract, asserted by TestCloseIsIdempotentUnderConcurrency",
+			classTable:   "Close's failures are asserted in close_test.go itself, not through the generic classified-failure path",
+			fencingTable: "store lifecycle rather than run-state access",
+		},
+		"CreateRun": {
+			fencingTable: "creates the record before any lease can exist, so there is no lease to fence against",
+		},
+		"ReclaimLease": {
+			fencingTable: "installs the next generation on a lapsed lease by design; its own tests pin that behaviour, which is the opposite of the fencing table's assertion",
+		},
+		"WithLock": {
+			fencingTable: "the lock primitive the fence composes with, not a run-state mutation",
+		},
+	}
+	known := make(map[string]bool, len(methods))
+	for _, m := range methods {
+		known[m] = true
+	}
+	for name, reasons := range tableExempt {
+		if !known[name] {
+			t.Fatalf("exemption %q is not a public Store method; a stale exemption hides a real coverage gap (reasons: %v)", name, reasons)
+		}
+	}
+
+	closedStore := "internal/runstore/close_test.go"
+	fencingFile := "internal/runstore/lease_test.go"
+	classFile := "internal/runstore/classification_test.go"
+	tables := map[string]string{
+		closedStore: closedTable,
+		fencingFile: fencingTable,
+		classFile:   classTable,
+	}
+	for _, m := range methods {
+		for path, label := range tables {
+			if _, exempt := tableExempt[m][label]; exempt {
+				continue
+			}
+			if !fileMentions(t, path, "s."+m+"(") {
+				t.Fatalf("%s is public but not exercised in the %s table (%s): extend that table's test, or record a written exemption with a reason in TestEveryPublicStoreMethodHasCanonicalTableCoverage",
+					m, label, path)
+			}
+		}
+	}
+}
+
 // endings of the files git executes. .gitattributes pins LF for Go sources,
 // module files, docs, and config so a Windows worktree cannot reintroduce
 // CRLF into anything the toolchain reads; the files under .githooks/ are

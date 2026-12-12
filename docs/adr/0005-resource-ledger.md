@@ -34,7 +34,11 @@ close.
   `LEDGER_RESOURCE_ADDED` event in one fenced critical section. A crash
   between the ledger write and the resource creation leaves an entry with no
   resource behind it — a leak the shutdown path can see and close — rather
-  than a resource with no entry, which leaks invisibly.
+  than a resource with no entry, which leaks invisibly. An entry that arrives
+  already marked removed is rejected: an entry exists to record a resource
+  that does not exist yet, so a born-dead entry is a contradiction (the
+  general per-entry validator accepts removed entries because the update path
+  must write them).
 - **Verified removal.** `RemoveResource` refuses to mark a removal without
   the caller's proof that the resource itself is gone (`verified=false` is
   `INVALID_RECORD`), and a verified removal records the time, the proof, and
@@ -42,6 +46,19 @@ close.
   instead of dropping the resource. Marking a removal is **idempotent**: the
   durable entry already records it, so a retried close after a crash is a
   no-op with no duplicate event.
+- **`CloseError` is untrusted runtime text.** The store bounds its message
+  (`MaxEventDetailLen`) but never sanitizes it — the store has no redaction
+  seam and `ReportError` carries no redaction flag — so the contract is
+  caller-redacted, the same one `Manager.Finish`'s reason follows. Durable
+  state is copied into reports and issues, so a caller that passes unredacted
+  text is in breach of the redaction rule.
+- **A resource write is not a rollback.** The set write and the event append
+  are individual atomic writes inside one critical section; if the append
+  fails, the entry stays durable with no audit line, exactly as `AcquireLease`
+  accepts (the durable record is the source of truth, the events are its audit
+  trail). A retry then fails as a duplicate key, which keeps the ledger
+  non-duplicating under a crash-retry loop. This is pinned by
+  `TestResourceSetWriteIsDurableWhenTheEventAppendFails`.
 - **Fencing and terminal immutability.** Resource writes are fenced against
   the run's lease exactly like record and event writes, so a zombie holding an
   earlier generation gets `STALE_LEASE` and cannot change the set. A terminal

@@ -21,7 +21,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		if err := s.WriteRecord(testBackground, testRunID, nil, testRecord(t, testRunID)); err != nil {
 			t.Fatalf("WriteRecord = %v, want nil", err)
 		}
-		state, err := s.ledgerState(runDir(testRunID))
+		state, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		if err != nil {
 			t.Fatalf("ledgerState = %v, want nil", err)
 		}
@@ -34,7 +34,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		t.Parallel()
 		s, root := newTestStore(t, Options{})
 		advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 7)))
-		state, err := s.ledgerState(runDir(testRunID))
+		state, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		if err != nil {
 			t.Fatalf("ledgerState = %v, want nil", err)
 		}
@@ -47,7 +47,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		t.Parallel()
 		s, root := newTestStore(t, Options{MaxEventBytes: len(advEventLine(t, 1))})
 		advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 1)+advEventLine(t, 2)))
-		state, err := s.ledgerState(runDir(testRunID))
+		state, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		if err != nil {
 			t.Fatalf("ledgerState = %v, want nil", err)
 		}
@@ -60,7 +60,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		t.Parallel()
 		s, root := newTestStore(t, Options{MaxEventBytes: 8})
 		advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 1)+advEventLine(t, 2)))
-		_, err := s.ledgerState(runDir(testRunID))
+		_, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		requireKind(t, err, domain.ErrorKindCaptureLimit)
 	})
 
@@ -70,7 +70,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		lines := []byte(advEventLine(t, 1) + advEventLine(t, 2))
 		lines[len(lines)-2] = 'x'
 		advWriteFixture(t, root, eventsFileName, lines)
-		_, err := s.ledgerState(runDir(testRunID))
+		_, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
 	})
 
@@ -80,7 +80,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		first := []byte(advEventLine(t, 1))
 		first[1] = 'x'
 		advWriteFixture(t, root, eventsFileName, append(first, []byte(advEventLine(t, 2))...))
-		_, err := s.ledgerState(runDir(testRunID))
+		_, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
 	})
 
@@ -88,7 +88,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		t.Parallel()
 		s, root := newTestStore(t, Options{})
 		advWriteFixture(t, root, eventsFileName, nil)
-		_, err := s.ledgerState(runDir(testRunID))
+		_, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
 	})
 
@@ -96,7 +96,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		t.Parallel()
 		s, root := newTestStore(t, Options{})
 		advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 5)+advEventLine(t, 4)))
-		_, err := s.ledgerState(runDir(testRunID))
+		_, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		requireKind(t, err, domain.ErrorKindInvalidRecord)
 	})
 
@@ -105,7 +105,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		s, root := newTestStore(t, Options{})
 		advWriteFixture(t, root, eventsFileName, []byte(advEventLine(t, 4)+advEventLine(t, 5)))
 		advWriteFixture(t, root, eventsPreviousFileName, []byte(advEventLine(t, 1)+advEventLine(t, 2)))
-		if _, err := s.ledgerState(runDir(testRunID)); err == nil {
+		if _, err := s.ledgerState(runDir(testRunID), opAppendEvent); err == nil {
 			t.Fatal("ledgerState accepted a rolled-back previous ledger, want INVALID_RECORD")
 		} else {
 			requireKind(t, err, domain.ErrorKindInvalidRecord)
@@ -116,7 +116,7 @@ func TestLedgerStateDerivedFromHeadAndTail(t *testing.T) {
 		t.Parallel()
 		s, root := newTestStore(t, Options{})
 		advWriteFixture(t, root, eventsPreviousFileName, []byte(advEventLine(t, 1)+advEventLine(t, 2)+advEventLine(t, 3)))
-		state, err := s.ledgerState(runDir(testRunID))
+		state, err := s.ledgerState(runDir(testRunID), opAppendEvent)
 		if err != nil {
 			t.Fatalf("ledgerState = %v, want nil", err)
 		}

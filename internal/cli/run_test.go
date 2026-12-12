@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,22 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/domain"
 	"github.com/dhjohan/skewdeploy/internal/run"
 )
+
+// runsDirName is the durable run-state directory below a state root. It is
+// named here only so this test can apply the same cleanup guard the runstore
+// and run test helpers apply.
+const runsDirName = "runs"
+
+// guardRunStateCleanup removes the durable run tree explicitly, before
+// t.TempDir's own RemoveAll walks it. On Windows a directory whose entries
+// were just unlinked can still read as non-empty while the OS unwinds the
+// asynchronous unlink, so leaving the removal to TempDir makes these tests
+// intermittently fail for reasons unrelated to the CLI. Cleanup runs LIFO, so
+// this fires first. No sleeps are used.
+func guardRunStateCleanup(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(root, runsDirName)) })
+}
 
 // testBackground is the ambient context for the run command tests.
 var testBackground = context.Background()
@@ -40,6 +58,7 @@ func runTestDeps(t *testing.T) RunDeps {
 
 func TestRunCreateAndInspect(t *testing.T) {
 	root := t.TempDir()
+	guardRunStateCleanup(t, root)
 	deps := runTestDeps(t)
 
 	var out, errOut bytes.Buffer
@@ -131,6 +150,7 @@ func TestRunRejectsUnknownSubcommand(t *testing.T) {
 // run subcommand to a real manager over the given state root.
 func TestMainDispatchesRun(t *testing.T) {
 	root := t.TempDir()
+	guardRunStateCleanup(t, root)
 	var out, errOut bytes.Buffer
 	code := Main(testBackground, []string{"run", subCreate, flagStateRoot, root, testRunID2}, &out, &errOut)
 	if code != 0 {

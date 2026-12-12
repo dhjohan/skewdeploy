@@ -453,7 +453,7 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 		"add-resource": func() error {
 			return s.AddResource(testBackground, testRunID, old, domain.LedgerResource{
 				Key:       secondResourceKey,
-				Kind:      "volume",
+				Kind:      testResourceKind,
 				CreatedAt: testTime(),
 			})
 		},

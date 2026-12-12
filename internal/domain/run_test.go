@@ -477,6 +477,48 @@ func TestValidateLedgerResource(t *testing.T) {
 	}
 }
 
+func TestValidateNewLedgerResourceRejectsBornDeadEntries(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	removedAt := now.Add(time.Minute)
+
+	valid := LedgerResource{Key: "volume:0123456789abcdef", Kind: "volume", CreatedAt: now}
+	if err := ValidateNewLedgerResource(valid); err != nil {
+		t.Fatalf("ValidateNewLedgerResource = %v, want nil", err)
+	}
+
+	var runErr *RunError
+	// An entry that arrives already marked removed is born dead: nothing
+	// exists to clean up, and the removal transition was consumed before it
+	// happened. The general validator accepts it (the update path must), so the
+	// creation path needs its own rule.
+	bornDead := valid
+	bornDead.RemovedAt = &removedAt
+	bornDead.VerifiedRemoved = true
+	if err := ValidateNewLedgerResource(bornDead); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("pre-removed entry = %v, want INVALID_RECORD", err)
+	}
+	// The inconsistency alone is not enough for the creation rule: a verified
+	// flag without a removal time is still a born-dead entry.
+	bornVerified := valid
+	bornVerified.VerifiedRemoved = true
+	if err := ValidateNewLedgerResource(bornVerified); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("verified entry = %v, want INVALID_RECORD", err)
+	}
+	bornCloseError := valid
+	bornCloseError.CloseError = &ReportError{Kind: ErrorKindStoreIOFailed, Message: "failed before it existed"}
+	if err := ValidateNewLedgerResource(bornCloseError); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("entry with a close error = %v, want INVALID_RECORD", err)
+	}
+	// The general contract still accepts the same entries: the update path
+	// needs to be able to write them, which is why this rule lives beside it
+	// rather than inside it.
+	if err := ValidateLedgerResource(bornDead); err != nil {
+		t.Fatalf("ValidateLedgerResource(born dead) = %v, want nil (the update path writes removed entries)", err)
+	}
+}
+
 func TestValidateLedgerResourceSet(t *testing.T) {
 	t.Parallel()
 

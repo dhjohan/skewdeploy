@@ -113,13 +113,16 @@ func requireKind(t *testing.T, err error, want domain.ErrorKind) {
 // and resource tests, for the entry that is added after the seeded one.
 const secondResourceKey = "volume:fedcba9876543210"
 
+// testResourceKind is the resource kind the shared ledger fixtures use.
+const testResourceKind = "volume"
+
 // testLedgerResource returns one valid resource entry. The key charset is the
 // domain's ledger charset, so it passes ValidateLedgerResource unchanged.
 func testLedgerResource(t *testing.T) domain.LedgerResource {
 	t.Helper()
 	return domain.LedgerResource{
 		Key:       "volume:0123456789abcdef",
-		Kind:      "volume",
+		Kind:      testResourceKind,
 		CreatedAt: testTime(),
 	}
 }
