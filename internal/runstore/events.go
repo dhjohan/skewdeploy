@@ -80,11 +80,11 @@ func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent, 
 		return err
 	}
 	if state.ActiveCount >= s.maxEvents {
-		if err := s.rotateLocked(dir); err != nil {
+		if err := s.rotateLocked(dir, op); err != nil {
 			return err
 		}
 	}
-	return s.appendLineLocked(dir, line)
+	return s.appendLineLocked(dir, line, op)
 }
 
 // validateEventForAppend classifies one event against the ledger's current
@@ -119,11 +119,16 @@ func encodeEventLine(e domain.RunEvent, maxEventBytes int) ([]byte, error) {
 // file and reports success only after the write is verified, synced, and
 // closed. Rotation is the caller's decision so that a batched transaction
 // and an unbatched append rotate at exactly the same boundary.
-func (s *Store) appendLineLocked(dir string, line []byte) error {
+//
+// op is the operation the caller invoked. The line write is the last step of
+// every append path — including one composed inside a resource or lease
+// write — so its failures carry the caller's operation, exactly as the
+// guards above it do.
+func (s *Store) appendLineLocked(dir string, line []byte, op string) error {
 	active := path.Join(dir, eventsFileName)
 	f, err := s.root.OpenFile(active, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "failed to open event ledger", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to open event ledger", err)
 	}
 	n, werr := f.Write(line)
 	if werr == nil && n != len(line) {
@@ -131,18 +136,18 @@ func (s *Store) appendLineLocked(dir string, line []byte) error {
 	}
 	if werr != nil {
 		_ = f.Close()
-		return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "failed to append event", werr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to append event", werr)
 	}
 	if serr := f.Sync(); serr != nil {
 		_ = f.Close()
-		return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "failed to sync event ledger", serr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to sync event ledger", serr)
 	}
 	if cerr := f.Close(); cerr != nil {
-		return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "failed to close event ledger", cerr)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to close event ledger", cerr)
 	}
 	if s.afterAppend != nil {
 		if herr := s.afterAppend(); herr != nil {
-			return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "injected post-append failure", herr)
+			return newError(domain.ErrorKindStoreIOFailed, op, "injected post-append failure", herr)
 		}
 	}
 	return nil
@@ -152,22 +157,26 @@ func (s *Store) appendLineLocked(dir string, line []byte) error {
 // name, replacing any older previous file, so at most two ledger files are
 // retained. Sequence numbers continue across rotation. If rotation fails the
 // append fails and the old logs stay valid and sequence-intact.
-func (s *Store) rotateLocked(dir string) error {
+//
+// op is the operation the caller invoked, so a rotation failure inside a
+// composed write (a resource or lease write that also appends its audit
+// event) is labelled with the caller's operation rather than append-event.
+func (s *Store) rotateLocked(dir string, op string) error {
 	if s.beforeRotate != nil {
 		if herr := s.beforeRotate(); herr != nil {
-			return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "injected pre-rotation failure", herr)
+			return newError(domain.ErrorKindStoreIOFailed, op, "injected pre-rotation failure", herr)
 		}
 	}
 	active := path.Join(dir, eventsFileName)
 	previous := path.Join(dir, eventsPreviousFileName)
 	if err := s.root.Rename(active, previous); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "active ledger missing during rotation", err)
+			return newError(domain.ErrorKindStoreIOFailed, op, "active ledger missing during rotation", err)
 		}
-		return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "failed to rotate event ledger", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to rotate event ledger", err)
 	}
 	if err := syncDir(s.root, dir); err != nil {
-		return newError(domain.ErrorKindStoreIOFailed, opAppendEvent, "failed to sync directory after rotation", err)
+		return newError(domain.ErrorKindStoreIOFailed, op, "failed to sync directory after rotation", err)
 	}
 	return nil
 }

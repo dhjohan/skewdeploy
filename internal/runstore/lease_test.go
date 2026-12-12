@@ -415,8 +415,17 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 	// Seed a resource set with the current lease so the zombie's resource
 	// writes have something durable to fail against: a fenced rejection that
 	// changed the set would be indistinguishable from a successful write.
+	// The seeded entry is also marked removed, so the zombie's remove-resource
+	// case exercises the already-removed idempotent path: ownership must be
+	// proven before that early return, or the zombie gets a nil success for a
+	// removal it does not own. The dedicated case is
+	// TestRemoveResourceFencesAnAlreadyRemovedEntry.
 	if err := s.AddResource(testBackground, testRunID, reclaimed, testLedgerResource(t)); err != nil {
 		t.Fatalf("AddResource with the current lease = %v, want nil", err)
+	}
+	if err := s.RemoveResource(testBackground, testRunID, reclaimed, testLedgerResource(t).Key,
+		now.Add(time.Minute), true, nil); err != nil {
+		t.Fatalf("RemoveResource with the current lease = %v, want nil", err)
 	}
 	seeded, err := s.ReadResources(testBackground, testRunID)
 	if err != nil {
@@ -469,8 +478,8 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 
 	// Nothing the zombie tried landed: the record is still the reclaimed
 	// lease, the resource set is still the one the current holder seeded,
-	// and the ledger holds only the two acquisitions, the reclaim, and the
-	// seeded resource event.
+	// and the ledger holds only the two acquisitions, the reclaim, the
+	// seeded resource events, and nothing the zombie attempted.
 	after, err := s.ReadRecord(testBackground, testRunID)
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)
@@ -489,14 +498,14 @@ func TestEveryMutatingMethodIsFenced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadEvents = %v, want nil", err)
 	}
-	if len(events) != 4 {
-		t.Fatalf("events = %+v, want only ACQUIRED, RECLAIMED, ACQUIRED, LEDGER_RESOURCE_ADDED", events)
+	if len(events) != 5 {
+		t.Fatalf("events = %+v, want only ACQUIRED, RECLAIMED, ACQUIRED, LEDGER_RESOURCE_ADDED, LEDGER_RESOURCE_REMOVED", events)
 	}
 
 	// The fence is not a blanket refusal: the current holder still writes.
 	// The ledger carries the two acquisitions, the reclaim, and the seeded
-	// resource event, so the next sequence is 5.
-	if err := s.AppendEvent(testBackground, testRunID, reclaimed, testEvent(5)); err != nil {
+	// resource events, so the next sequence is 6.
+	if err := s.AppendEvent(testBackground, testRunID, reclaimed, testEvent(6)); err != nil {
 		t.Fatalf("AppendEvent with the current lease = %v, want nil", err)
 	}
 }
