@@ -499,6 +499,21 @@ func ValidateLedgerResource(r LedgerResource) error {
 	return nil
 }
 
+// ValidateNewLedgerResource classifies one entry that is about to be recorded
+// by AddResource. An entry added to the ledger is the durable record of a
+// resource that does not exist yet, so an entry that arrives already marked
+// removed is a contradiction: recovery would find nothing to clean up, and the
+// removal that should have been the accepted transition has already been
+// consumed. The general ValidateLedgerResource contract deliberately accepts a
+// consistent removed entry, because the update path needs to write one; the
+// creation path needs the narrower rule.
+func ValidateNewLedgerResource(r LedgerResource) error {
+	if r.RemovedAt != nil || r.VerifiedRemoved || r.CloseError != nil {
+		return newRunError(ErrorKindInvalidRecord, "a new ledger entry cannot already be removed")
+	}
+	return ValidateLedgerResource(r)
+}
+
 // ValidateLedgerResourceSet classifies one whole durable resource set. It
 // enforces the per-entry contract through ValidateLedgerResource and adds the
 // set-level rules that cannot be decided per entry: the count bound, key

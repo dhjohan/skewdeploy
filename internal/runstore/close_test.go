@@ -62,6 +62,10 @@ func TestClosedStoreRejectsEveryOperation(t *testing.T) {
 			_, err := s.AcquireLease(testBackground, testRunID, "holder-1", time.Hour)
 			return err
 		},
+		"reclaim-lease": func() error {
+			_, _, err := s.ReclaimLease(testBackground, testRunID, "holder-1", time.Hour)
+			return err
+		},
 		"heartbeat": func() error {
 			return s.Heartbeat(testBackground, testRunID, nil, time.Hour)
 		},
@@ -404,6 +408,10 @@ func TestAdmissionIsBalancedAcrossPublicAPI(t *testing.T) {
 	_, err = s.AcquireLease(testBackground, "run-4242-zzzz", testHolder, time.Hour)
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
 	balanced("failed AcquireLease")
+	if _, _, err := s.ReclaimLease(testBackground, "run-4242-zzzz", testHolder, time.Hour); err == nil {
+		t.Fatal("ReclaimLease on a missing run succeeded")
+	}
+	balanced("failed ReclaimLease")
 	requireKind(t, s.Heartbeat(testBackground, "run-4242-zzzz", nil, time.Hour), domain.ErrorKindRecordNotFound)
 	balanced("failed Heartbeat")
 	requireKind(t, s.ReleaseLease(testBackground, "run-4242-zzzz", nil), domain.ErrorKindRecordNotFound)

@@ -48,7 +48,12 @@ func (s *Store) AddResource(ctx context.Context, runID string, lease *domain.Lea
 	// Validate the entry before taking the lock: a malformed key or kind is a
 	// caller defect, and failing it before the critical section keeps the
 	// set-level rules the single place that decides set membership.
-	if err := domain.ValidateLedgerResource(res); err != nil {
+	// ValidateNewLedgerResource rather than the general validator: an entry
+	// being added is the durable record of a resource that does not exist yet,
+	// so an entry that arrives already marked removed is born dead and is
+	// rejected here. The general contract still accepts removed entries
+	// because the update path must be able to write them.
+	if err := domain.ValidateNewLedgerResource(res); err != nil {
 		return newError(kindOfRunError(err), opAddResource, "invalid ledger entry", err)
 	}
 	// create=false: a resource write never creates the run directory. The run
@@ -74,9 +79,10 @@ func (s *Store) addResourceLocked(id string, lease *domain.Lease, res domain.Led
 	if err != nil {
 		return err
 	}
-	if err := s.assertLedgerWritable(id, lease, op); err != nil {
-		return err
-	}
+	// The record assertion, the terminal check, and the lease fence all live in
+	// writeResourceSetLocked and run exactly once per write, after the set read:
+	// a zombie that cannot pass the fence changes nothing, so evaluating the
+	// fence earlier would only decode the record twice for the same decision.
 	set, err := readResourcesLocked(s, dir, op)
 	if err != nil {
 		return err
@@ -95,6 +101,13 @@ func (s *Store) addResourceLocked(id string, lease *domain.Lease, res domain.Led
 // can never be persisted as cleaning up. The closeErr, when non-nil, is
 // recorded on the entry as the reason the cleanup was imperfect: a shutdown
 // records what it could not verify instead of dropping the resource.
+//
+// closeErr is untrusted runtime text: the store bounds its message
+// (MaxEventDetailLen) but never sanitizes it, because the store has no
+// redaction seam and ReportError carries no redaction flag. The caller MUST
+// pass an already-redacted error — the same contract Manager.Finish's reason
+// follows — because durable state is copied into reports and issues. An
+// error that has not been through redact is a caller defect.
 //
 // Marking a removal is idempotent: an entry that is already removed is a
 // no-op with no second audit event, because the durable entry already records
@@ -142,9 +155,7 @@ func (s *Store) removeResourceLocked(id string, lease *domain.Lease, key string,
 	if err != nil {
 		return err
 	}
-	if err := s.assertLedgerWritable(id, lease, op); err != nil {
-		return err
-	}
+	// The fence and the terminal check run once, in writeResourceSetLocked.
 	set, err := readResourcesLocked(s, dir, op)
 	if err != nil {
 		return err
@@ -289,10 +300,13 @@ func writeResourceSetLocked(s *Store, id, dir, op string, lease *domain.Lease,
 
 // appendResourceEventLocked appends one ledger audit event through the same
 // locked append path the public AppendEvent uses, so sequence contiguity,
-// rotation, and the fence check are identical on this path.
+// rotation, and the fence check are identical on this path. op is threaded all
+// the way down: every failure the event chain can produce — the ledger state
+// read, the line parse, the fence against the durable lease — surfaces under
+// the operation the caller invoked, never as append-event.
 func (s *Store) appendResourceEventLocked(id, op string, lease *domain.Lease,
 	typ domain.RunEventType, detail string) error {
-	state, err := s.ledgerState(runDir(id))
+	state, err := s.ledgerState(runDir(id), op)
 	if err != nil {
 		return err
 	}
@@ -306,7 +320,7 @@ func (s *Store) appendResourceEventLocked(id, op string, lease *domain.Lease,
 	if err := validateEventForAppend(event, state.LastSeq); err != nil {
 		return newError(domain.ErrorKindInvalidRecord, op, "invalid resource event", err)
 	}
-	return s.appendLocked(id, lease, event)
+	return s.appendLocked(id, lease, event, op)
 }
 
 // ReadResources reads the durable resource set while the transaction lock is

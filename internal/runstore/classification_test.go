@@ -2,12 +2,18 @@ package runstore_test
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 	"github.com/dhjohan/skewdeploy/internal/runstore"
 )
+
+// externalResourceKind is the resource kind the external package fixtures use,
+// declared here because the internal package's constant is not visible here.
+const externalResourceKind = "volume"
 
 // TestPublicErrorsAreClassifiedAndLabelled is the architectural guard for the
 // store's error surface. Every public operation must fail with the store's
@@ -88,6 +94,15 @@ func TestPublicErrorsAreClassifiedAndLabelled(t *testing.T) {
 				return err
 			},
 		},
+		// ReclaimLease labels its failures with the acquire-family operation,
+		// because it installs the next generation through that path.
+		"reclaim-lease": {
+			op: "runstore acquire-lease",
+			call: func() error {
+				_, _, err := s.ReclaimLease(externalBackground, missingRun, "holder-1", time.Hour)
+				return err
+			},
+		},
 		"heartbeat": {
 			op:   "runstore heartbeat",
 			call: func() error { return s.Heartbeat(externalBackground, missingRun, nil, time.Hour) },
@@ -144,5 +159,83 @@ func TestPublicErrorsAreClassifiedAndLabelled(t *testing.T) {
 		if len(storeErr.Error()) > 512 {
 			t.Fatalf("%s rendered an unbounded message (%d bytes)", name, len(storeErr.Error()))
 		}
+	}
+}
+
+// TestLateStageFailuresKeepTheCallerOperationLabel is the falsification case
+// for the op-label contract at the composition seam. The table above fails
+// each operation before any durable write, so it cannot see the harder
+// failure: an operation that composes a second write through a shared helper
+// and is relabelled by it. A torn event ledger makes the ledger-state read
+// inside a resource write fail after the set write has landed, and the failure
+// must still carry the operation the caller invoked, not append-event.
+//
+// This test is the regression guard for the defect class #12 was opened for:
+// PR #16's resource path delegated to appendLocked, which labelled its record
+// read and lease fence with its own op. The helper now takes the caller's op.
+func TestLateStageFailuresKeepTheCallerOperationLabel(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	s, err := runstore.Open(root, runstore.Options{})
+	if err != nil {
+		t.Fatalf("Open = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = s.Close(externalBackground) })
+
+	const lateRun = "run-0007-wxyz"
+	resourceTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	created, err := domain.NewRunRecord(lateRun, resourceTime)
+	if err != nil {
+		t.Fatalf("NewRunRecord = %v, want nil", err)
+	}
+	if err := s.CreateRun(externalBackground, created); err != nil {
+		t.Fatalf("CreateRun = %v, want nil", err)
+	}
+	lease, err := s.AcquireLease(externalBackground, lateRun, "holder-1", time.Hour)
+	if err != nil {
+		t.Fatalf("AcquireLease = %v, want nil", err)
+	}
+	if err := s.AddResource(externalBackground, lateRun, lease, domain.LedgerResource{
+		Key: "volume:0123456789abcdef", Kind: externalResourceKind, CreatedAt: resourceTime,
+	}); err != nil {
+		t.Fatalf("seed AddResource = %v, want nil", err)
+	}
+
+	// Tear the final ledger line: the resource writes below land their set
+	// write first and then fail inside the event chain, which is the only way
+	// to reach the mislabel from the public API.
+	torn := filepath.Join(root, "runs", lateRun, "events.jsonl")
+	if err := os.WriteFile(torn, []byte("{\"seq\":1,\"ts\":\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(torn ledger) = %v, want nil", err)
+	}
+
+	requireLabelled(t, s.AddResource(externalBackground, lateRun, lease, domain.LedgerResource{
+		Key: "volume:fedcba9876543210", Kind: externalResourceKind, CreatedAt: resourceTime,
+	}), "runstore add-resource")
+	requireLabelled(t, s.RemoveResource(externalBackground, lateRun, lease,
+		"volume:0123456789abcdef", resourceTime.Add(time.Minute), true, nil),
+		"runstore remove-resource")
+	// A read against the same torn ledger keeps its own label too: the ledger
+	// parse helpers are shared with the append path.
+	requireLabelled(t, func() error {
+		_, rerr := s.ReadEvents(externalBackground, lateRun)
+		return rerr
+	}(), "runstore read-events")
+}
+
+// requireLabelled asserts that err is a classified *runstore.Error carrying
+// the wanted operation label.
+func requireLabelled(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want a labelled failure for %s", want)
+	}
+	var storeErr *runstore.Error
+	if !errors.As(err, &storeErr) {
+		t.Fatalf("err = %T (%v), want *runstore.Error", err, err)
+	}
+	if storeErr.Op != want {
+		t.Fatalf("op = %q, want %q (a shared helper relabelled the caller's operation)", storeErr.Op, want)
 	}
 }

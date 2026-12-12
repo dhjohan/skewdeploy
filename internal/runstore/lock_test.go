@@ -97,7 +97,7 @@ func TestSameStoreConcurrentAppendersSerializeWithoutSleeps(t *testing.T) {
 			if len(events) > 0 {
 				last = events[len(events)-1].Seq
 			}
-			err = s.appendLocked(id, nil, testEvent(last+1))
+			err = s.appendLocked(id, nil, testEvent(last+1), opAppendEvent)
 			if uerr := lock.Unlock(); err == nil {
 				err = uerr
 			}

@@ -39,7 +39,7 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lea
 	if err != nil {
 		return err
 	}
-	aerr := s.appendLocked(id, lease, e)
+	aerr := s.appendLocked(id, lease, e, opAppendEvent)
 	uerr := lock.Unlock()
 	if aerr != nil {
 		return aerr
@@ -52,16 +52,23 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lea
 // so appending one for a run that was never created is RECORD_NOT_FOUND
 // rather than a silently created run directory. The record also carries the
 // durable lease the append is fenced against.
-func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent) error {
-	rec, err := s.readRecordLocked(id, opAppendEvent)
+//
+// op is the operation the caller invoked, and every failure on this path is
+// labelled with it. The caller's operation, not this shared helper's name, is
+// what the error surface must show: a caller that composes an append inside a
+// larger write (AddResource, RemoveResource, AcquireLease) must not have its
+// failure relabelled as append-event. This is the same contract
+// readRecordLocked(id, op) follows.
+func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent, op string) error {
+	rec, err := s.readRecordLocked(id, op)
 	if err != nil {
 		return err
 	}
-	if err := fencedWriteGuard(rec.Lease, lease, s.now(), opAppendEvent); err != nil {
+	if err := fencedWriteGuard(rec.Lease, lease, s.now(), op); err != nil {
 		return err
 	}
 	dir := runDir(id)
-	state, err := s.ledgerState(dir)
+	state, err := s.ledgerState(dir, op)
 	if err != nil {
 		return err
 	}
@@ -196,24 +203,24 @@ type LedgerState struct {
 // parses and strictly validates every retained line, so a corrupt middle
 // line is rejected on every read, while a batch of appends no longer pays
 // O(n) to validate unaffected history each time.
-func (s *Store) ledgerState(dir string) (LedgerState, error) {
+func (s *Store) ledgerState(dir string, op string) (LedgerState, error) {
 	var state LedgerState
 
-	activeFirst, hasActive, err := s.ledgerFirstSeq(dir, eventsFileName)
+	activeFirst, hasActive, err := s.ledgerFirstSeq(dir, eventsFileName, op)
 	if err != nil {
 		return LedgerState{}, err
 	}
-	activeLast, hasActiveTail, err := s.ledgerLastSeq(dir, eventsFileName)
+	activeLast, hasActiveTail, err := s.ledgerLastSeq(dir, eventsFileName, op)
 	if err != nil {
 		return LedgerState{}, err
 	}
 	if hasActive != hasActiveTail {
 		// One bound says the file carries events and the other says it does
 		// not, so its shape is not what this store could have written.
-		return LedgerState{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger is inconsistent", nil)
+		return LedgerState{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger is inconsistent", nil)
 	}
 
-	previousLast, hasPrevious, err := s.ledgerLastSeq(dir, eventsPreviousFileName)
+	previousLast, hasPrevious, err := s.ledgerLastSeq(dir, eventsPreviousFileName, op)
 	if err != nil {
 		return LedgerState{}, err
 	}
@@ -223,18 +230,18 @@ func (s *Store) ledgerState(dir string) (LedgerState, error) {
 		state.LastSeq = activeLast
 		state.ActiveFirstSeq = activeFirst
 		if state.LastSeq < activeFirst {
-			return LedgerState{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger is not monotonic", nil)
+			return LedgerState{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger is not monotonic", nil)
 		}
 		// The active file can hold at most maxEvents lines, so a wider span
 		// of sequences is not a shape this store wrote. Bounding the span
 		// here also keeps the conversion to int provably in range.
 		span := state.LastSeq - activeFirst + 1 //nolint:gosec // G115: maxEvents is always positive because orDefault substitutes a positive default, so both directions of this comparison are in range.
 		if span > uint64(s.maxEvents) {         //nolint:gosec // G115: maxEvents is positive by construction.
-			return LedgerState{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger exceeds the event bound", nil)
+			return LedgerState{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger exceeds the event bound", nil)
 		}
 		state.ActiveCount = int(span) //nolint:gosec // G115: span is bounded above by maxEvents on the line above, so the conversion cannot overflow.
 		if hasPrevious && previousLast != activeFirst-1 {
-			return LedgerState{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "rotated event ledger does not continue the active ledger", nil)
+			return LedgerState{}, newError(domain.ErrorKindInvalidRecord, op, "rotated event ledger does not continue the active ledger", nil)
 		}
 		state.PreviousLastSeq = previousLast
 	case hasPrevious:
@@ -252,9 +259,9 @@ func (s *Store) ledgerState(dir string) (LedgerState, error) {
 // ledgerFirstSeq reads the first line of one ledger file with a bounded
 // prefix read. has is false only when the file is absent, which is a valid
 // state after rotation.
-func (s *Store) ledgerFirstSeq(dir, name string) (uint64, bool, error) {
+func (s *Store) ledgerFirstSeq(dir, name string, op string) (uint64, bool, error) {
 	window := int64(s.maxEventBytes) + 2
-	data, err := s.readOptionalFilePrefix(dir, name, window, opAppendEvent)
+	data, err := s.readOptionalFilePrefix(dir, name, window, op)
 	if err != nil {
 		return 0, false, err
 	}
@@ -267,15 +274,15 @@ func (s *Store) ledgerFirstSeq(dir, name string) (uint64, bool, error) {
 		// with no newline inside it is a line that exceeds the bound rather
 		// than a truncated head.
 		if len(data) == 0 {
-			return 0, false, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger is empty", nil)
+			return 0, false, newError(domain.ErrorKindInvalidRecord, op, "event ledger is empty", nil)
 		}
-		return 0, false, newError(domain.ErrorKindCaptureLimit, opAppendEvent, "first event ledger line exceeds the size bound", nil)
+		return 0, false, newError(domain.ErrorKindCaptureLimit, op, "first event ledger line exceeds the size bound", nil)
 	}
-	e, err := parseLedgerLine(line, s.maxEventBytes)
+	e, err := parseLedgerLine(line, s.maxEventBytes, op)
 	if err != nil {
 		return 0, false, err
 	}
-	if err := validateLedgerEntry(e); err != nil {
+	if err := validateLedgerEntry(e, op); err != nil {
 		return 0, false, err
 	}
 	return e.Seq, true, nil
@@ -283,9 +290,9 @@ func (s *Store) ledgerFirstSeq(dir, name string) (uint64, bool, error) {
 
 // ledgerLastSeq reads the last line of one ledger file with a bounded
 // suffix read. has is false only when the file is absent.
-func (s *Store) ledgerLastSeq(dir, name string) (uint64, bool, error) {
+func (s *Store) ledgerLastSeq(dir, name string, op string) (uint64, bool, error) {
 	window := int64(s.maxEventBytes) + 2
-	data, err := s.readOptionalFileSuffix(dir, name, window, opAppendEvent)
+	data, err := s.readOptionalFileSuffix(dir, name, window, op)
 	if err != nil {
 		return 0, false, err
 	}
@@ -295,15 +302,15 @@ func (s *Store) ledgerLastSeq(dir, name string) (uint64, bool, error) {
 	line, ok := lastLedgerLine(data)
 	if !ok {
 		if len(data) == 0 {
-			return 0, false, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger is empty", nil)
+			return 0, false, newError(domain.ErrorKindInvalidRecord, op, "event ledger is empty", nil)
 		}
-		return 0, false, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger is truncated", nil)
+		return 0, false, newError(domain.ErrorKindInvalidRecord, op, "event ledger is truncated", nil)
 	}
-	e, err := parseLedgerLine(line, s.maxEventBytes)
+	e, err := parseLedgerLine(line, s.maxEventBytes, op)
 	if err != nil {
 		return 0, false, err
 	}
-	if err := validateLedgerEntry(e); err != nil {
+	if err := validateLedgerEntry(e, op); err != nil {
 		return 0, false, err
 	}
 	return e.Seq, true, nil
@@ -314,11 +321,11 @@ func (s *Store) ledgerLastSeq(dir, name string) (uint64, bool, error) {
 // JSON object; a line can still carry a zero or invalid sequence, an
 // unknown type, or an unredacted detail, and the append path must reject
 // those on the lines it does read.
-func validateLedgerEntry(e domain.RunEvent) error {
+func validateLedgerEntry(e domain.RunEvent, op string) error {
 	// Validating against e.Seq-1 accepts any positive sequence number, so
 	// contiguity against history is not asserted here.
 	if err := domain.ValidateRunEvent(e, e.Seq-1); err != nil {
-		return newError(kindOfRunError(err), opAppendEvent, "event ledger entry is invalid", err)
+		return newError(kindOfRunError(err), op, "event ledger entry is invalid", err)
 	}
 	return nil
 }
@@ -445,7 +452,7 @@ func decodeLedger(data []byte, maxLines, maxLineBytes int, op string) ([]domain.
 	}
 	events := make([]domain.RunEvent, 0, len(lines))
 	for _, line := range lines {
-		e, err := parseLedgerLine(line, maxLineBytes)
+		e, err := parseLedgerLine(line, maxLineBytes, op)
 		if err != nil {
 			return nil, err
 		}
@@ -459,33 +466,33 @@ func decodeLedger(data []byte, maxLines, maxLineBytes int, op string) ([]domain.
 // every retained line; the bounded head and tail readers use it for the one
 // line they need. Keeping one implementation means the append path cannot
 // accept a shape the read path would reject.
-func parseLedgerLine(line []byte, maxLineBytes int) (domain.RunEvent, error) {
+func parseLedgerLine(line []byte, maxLineBytes int, op string) (domain.RunEvent, error) {
 	if len(line) == 0 {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger contains an empty line", nil)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger contains an empty line", nil)
 	}
 	if len(line) > maxLineBytes {
-		return domain.RunEvent{}, newError(domain.ErrorKindCaptureLimit, opAppendEvent, "event ledger line exceeds the size bound", nil)
+		return domain.RunEvent{}, newError(domain.ErrorKindCaptureLimit, op, "event ledger line exceeds the size bound", nil)
 	}
 	if bytes.IndexByte(line, '\r') >= 0 {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger line contains a carriage return", nil)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line contains a carriage return", nil)
 	}
 	if line[len(line)-1] != '}' {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger line has trailing content", nil)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line has trailing content", nil)
 	}
 	if !topLevelIsObject(line) {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger line is not a JSON object", nil)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line is not a JSON object", nil)
 	}
 	if err := checkNoDuplicateKeys(line); err != nil {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger line has duplicate or malformed JSON keys", err)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line has duplicate or malformed JSON keys", err)
 	}
 	var e domain.RunEvent
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&e); err != nil {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger line is malformed", err)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line is malformed", err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event ledger line has trailing content", nil)
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line has trailing content", nil)
 	}
 	return e, nil
 }
