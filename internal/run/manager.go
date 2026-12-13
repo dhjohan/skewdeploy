@@ -11,6 +11,7 @@ package run
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
@@ -79,25 +80,33 @@ func NewManager(store *runstore.Store, opts Options) *Manager {
 	return &Manager{store: store, now: now, holder: holder, ttl: ttl, verify: opts.CloseVerifier}
 }
 
-// Stable operation names for classified manager failures.
+// Stable operation names and diagnostics for classified manager failures.
 const (
-	opRunClose  = "run close"
-	opRunFinish = "run finish"
+	opRunClose               = "run close"
+	opRunFinish              = "run finish"
+	detailResourceSetChanged = "resource set changed during close"
 )
+
+// closeMutation is the one final state Close allows a ledger entry it swept to
+// be in. It is the postcondition the final transaction enforces, not a marker
+// that an entry was touched: a sweep that called RemoveResource must leave the
+// entry verified-removed with no close error, and a sweep that recorded a
+// verification failure must leave the entry unremoved carrying exactly the
+// error it recorded. Anything else — an outside edit to a swept entry under
+// the same lease, a removal that appeared without this sweep's verification —
+// is a resource-set change and is rejected before the terminal write.
+type closeMutation struct {
+	// removed reports that this sweep produced a verified removal.
+	removed bool
+	// closeError is the exact bounded error this sweep recorded for an entry
+	// whose verification failed. Nil for a removal.
+	closeError *domain.ReportError
+}
 
 // CloseStore shuts the store down: new operations are rejected, in-flight work
 // is drained within ctx, and only then is the state root released. It does not
 // close a run or write a terminal outcome.
 func (m *Manager) CloseStore(ctx context.Context) error { return m.store.Close(ctx) }
-
-// contextOrBackground lets a nil context degrade to Background instead of
-// panicking on nil-context method calls.
-func contextOrBackground(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
-}
 
 // Close shuts a run down: it verifies and removes the run's ledger resources
 // in reverse dependency order, then records the caller's terminal outcome.
@@ -112,6 +121,15 @@ func contextOrBackground(ctx context.Context) context.Context {
 // dropped. A resource that cannot be verified is not marked removed, but it
 // does not overwrite the caller's terminal outcome either.
 //
+// The terminal write is one final transaction that also revalidates the
+// resource set against the preflight snapshot: every swept entry must be in the
+// exactly allowed state the sweep produced for it, every untouched entry must
+// be unchanged, and no entry may have appeared or disappeared. Anything else is
+// a resource-set change, and the run stays resumable rather than terminal.
+//
+// Close requires a non-nil context. The caller owns the deadline for any
+// external verifier, because Close cannot know how long real cleanup takes.
+//
 // reason is untrusted text: it is redacted and bounded before persistence.
 func (m *Manager) Close(
 	ctx context.Context,
@@ -119,7 +137,13 @@ func (m *Manager) Close(
 	outcome domain.RunOutcome,
 	reason string,
 ) (domain.RunRecord, error) {
-	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic when Close sweeps resources.
+	if ctx == nil {
+		return domain.RunRecord{}, &domain.RunError{
+			Kind:   domain.ErrorKindInvalidRecord,
+			Op:     opRunClose,
+			Detail: "context is required",
+		}
+	}
 	rec, err := m.store.ReadRecord(ctx, runID)
 	if err != nil {
 		return domain.RunRecord{}, err
@@ -147,10 +171,11 @@ func (m *Manager) Close(
 	if err := m.recordCloseStarted(ctx, runID, rec.Lease, outcome); err != nil {
 		return domain.RunRecord{}, err
 	}
-	if err := m.closeResources(ctx, runID, rec.Lease, resources, order); err != nil {
+	managed, err := m.closeResources(ctx, runID, rec.Lease, resources, order)
+	if err != nil {
 		return domain.RunRecord{}, err
 	}
-	return m.finalizeClose(ctx, runID, rec.Lease, outcome, reason)
+	return m.finalizeClose(ctx, runID, rec.Lease, outcome, reason, resources, managed)
 }
 
 // Create brings a run into existence in CREATED and records the creation
@@ -327,20 +352,25 @@ func (m *Manager) recordCloseStarted(ctx context.Context, runID string, lease *d
 // verified removal is its own fenced critical section; each failure is recorded
 // durably and the sweep continues with independent siblings. Cancellation
 // stops the sweep: already-completed removals stay durable and a later Close
-// resumes from them.
+// resumes from them. The returned map carries, per key this sweep touched, the
+// exact final state that key is allowed to be in at the final transaction —
+// not merely the fact that the sweep attempted it. Entries already removed in
+// the preflight snapshot are skipped and left absent from the map, so they must
+// stay byte-identical to that snapshot.
 func (m *Manager) closeResources(ctx context.Context, runID string, lease *domain.Lease,
-	resources []domain.LedgerResource, order []string) error {
+	resources []domain.LedgerResource, order []string) (map[string]closeMutation, error) {
 	byKey := make(map[string]domain.LedgerResource, len(resources))
 	for _, res := range resources {
 		byKey[res.Key] = res
 	}
+	managed := make(map[string]closeMutation, len(resources))
 	for _, key := range order {
 		if err := ctx.Err(); err != nil {
-			return classifyContextFailure(opRunClose, err)
+			return nil, classifyContextFailure(opRunClose, err)
 		}
 		res, ok := byKey[key]
 		if !ok {
-			return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: "resource key not found in the ledger"}
+			return nil, &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: "resource key not found in the ledger"}
 		}
 		if res.RemovedAt != nil {
 			// Verified removal is already durable: no verifier call and no
@@ -353,16 +383,19 @@ func (m *Manager) closeResources(ctx context.Context, runID string, lease *domai
 			verifyErr = m.verify(ctx, res)
 		}
 		if verifyErr != nil {
-			if err := m.recordCloseFailure(ctx, runID, lease, key, verifyErr); err != nil {
-				return err
+			mutation, err := m.recordCloseFailure(ctx, runID, lease, key, verifyErr)
+			if err != nil {
+				return nil, err
 			}
+			managed[key] = mutation
 			continue
 		}
 		if err := m.store.RemoveResource(ctx, runID, lease, key, m.now().UTC(), true, nil); err != nil {
-			return err
+			return nil, err
 		}
+		managed[key] = closeMutation{removed: true}
 	}
-	return nil
+	return managed, nil
 }
 
 // recordCloseFailure marks one resource's failed verification durably without
@@ -371,10 +404,18 @@ func (m *Manager) closeResources(ctx context.Context, runID string, lease *domai
 // LEDGER_RESOURCE_CLOSE_FAILED event in the same critical section. The event
 // records only the validated key and error kind; the redacted message stays on
 // the ledger entry.
-func (m *Manager) recordCloseFailure(ctx context.Context, runID string, lease *domain.Lease, key string, cause error) error {
+//
+// It returns the postcondition the final transaction must then see for this
+// key. A concurrent holder that already removed the entry between the failed
+// verification and this write leaves a verified removal, which the sweep
+// reports as a removal rather than inventing a failure for a resource that is
+// gone; an entry no longer in the ledger is a classified failure.
+func (m *Manager) recordCloseFailure(ctx context.Context, runID string, lease *domain.Lease, key string, cause error) (closeMutation, error) {
 	kind := classifyCloseFailure(cause)
 	message := redact.RedactBound(cause.Error(), domain.MaxEventDetailLen)
-	return m.store.Mutate(ctx, runID, lease, func(tx *runstore.RunTx) error {
+	recorded := &domain.ReportError{Kind: kind, Message: message}
+	var mutation closeMutation
+	err := m.store.Mutate(ctx, runID, lease, func(tx *runstore.RunTx) error {
 		set, err := tx.ReadResources()
 		if err != nil {
 			return err
@@ -385,10 +426,12 @@ func (m *Manager) recordCloseFailure(ctx context.Context, runID string, lease *d
 				continue
 			}
 			if set[i].RemovedAt != nil {
-				// A concurrent close already removed it: nothing to record.
+				// A concurrent close already removed it: nothing to record, and
+				// the durable entry is already the accepted verified removal.
+				mutation = closeMutation{removed: true}
 				return nil
 			}
-			set[i].CloseError = &domain.ReportError{Kind: kind, Message: message}
+			set[i].CloseError = recorded
 			found = true
 			break
 		}
@@ -398,20 +441,26 @@ func (m *Manager) recordCloseFailure(ctx context.Context, runID string, lease *d
 		if err := tx.WriteResources(set); err != nil {
 			return err
 		}
+		mutation = closeMutation{closeError: recorded}
 		state, err := tx.LedgerState()
 		if err != nil {
 			return err
 		}
 		return tx.AppendEvent(m.event(state.LastSeq+1, domain.RunEventResourceCloseFailed, "key="+key+" kind="+string(kind)))
 	})
+	if err != nil {
+		return closeMutation{}, err
+	}
+	return mutation, nil
 }
 
 // finalizeClose writes the close-finished and status-change events and the
-// terminal record in one fenced critical section. The transition is
-// revalidated first, so two concurrent closes have exactly one terminal
-// winner.
+// terminal record in one fenced critical section. The transition and the
+// resource set are revalidated first, so two concurrent closes have exactly
+// one terminal winner and a store-side change outside the sweep cannot be
+// silently terminalized.
 func (m *Manager) finalizeClose(ctx context.Context, runID string, lease *domain.Lease,
-	outcome domain.RunOutcome, reason string) (domain.RunRecord, error) {
+	outcome domain.RunOutcome, reason string, original []domain.LedgerResource, managed map[string]closeMutation) (domain.RunRecord, error) {
 	var closed domain.RunRecord
 	err := m.store.Mutate(ctx, runID, lease, func(tx *runstore.RunTx) error {
 		current, err := tx.ReadRecord()
@@ -419,6 +468,13 @@ func (m *Manager) finalizeClose(ctx context.Context, runID string, lease *domain
 			return err
 		}
 		if err := validateTerminalRequest(current, outcome, opRunClose); err != nil {
+			return err
+		}
+		finalSet, err := tx.ReadResources()
+		if err != nil {
+			return err
+		}
+		if err := validateCloseSetFinal(original, finalSet, managed); err != nil {
 			return err
 		}
 		state, err := tx.LedgerState()
@@ -439,6 +495,100 @@ func (m *Manager) finalizeClose(ctx context.Context, runID string, lease *domain
 		return domain.RunRecord{}, err
 	}
 	return closed, nil
+}
+
+// validateCloseSetFinal refuses terminalizing against a resource set that
+// differs from the one the sweep planned from. Each preflight entry must still
+// be present, no key may have been added or dropped, unmanaged entries must be
+// exactly the entry the sweep read, and an entry the sweep touched must be in
+// the one final state that sweep was entitled to produce for it. Membership in
+// managed is never enough: an entry that was swept but then edited by someone
+// else is indistinguishable, from the terminal record's point of view, from a
+// resource that leaked. The caller holds the store lock, so the check and the
+// terminal write are one durable decision.
+func validateCloseSetFinal(original, current []domain.LedgerResource, managed map[string]closeMutation) error {
+	if len(current) != len(original) {
+		return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: detailResourceSetChanged}
+	}
+	currentByKey := make(map[string]domain.LedgerResource, len(current))
+	for _, res := range current {
+		currentByKey[res.Key] = res
+	}
+	for _, before := range original {
+		after, ok := currentByKey[before.Key]
+		if !ok {
+			return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: detailResourceSetChanged}
+		}
+		// A swept entry must match the one postcondition its sweep produced; an
+		// untouched entry must match its preflight snapshot exactly.
+		if mutation, ok := managed[before.Key]; ok {
+			if matchesCloseMutation(before, after, mutation) {
+				continue
+			}
+			return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: detailResourceSetChanged}
+		}
+		if sameLedgerResource(before, after) {
+			continue
+		}
+		return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: detailResourceSetChanged}
+	}
+	return nil
+}
+
+// matchesCloseMutation reports whether after is exactly the postcondition the
+// sweep was allowed to produce: the identity fields untouched, then either a
+// verified removal with no close error or an unremoved entry carrying the
+// recorded error and nothing else.
+func matchesCloseMutation(before, after domain.LedgerResource, mutation closeMutation) bool {
+	if !sameLedgerIdentity(before, after) {
+		return false
+	}
+	if mutation.removed {
+		return after.RemovedAt != nil && after.VerifiedRemoved && after.CloseError == nil
+	}
+	if mutation.closeError == nil {
+		// A sweep that recorded no outcome for this key has no postcondition
+		// to match, so nothing can satisfy it.
+		return false
+	}
+	return after.RemovedAt == nil &&
+		!after.VerifiedRemoved &&
+		after.CloseError != nil &&
+		*after.CloseError == *mutation.closeError
+}
+
+// sameLedgerIdentity compares the fields no close transition may rewrite. A
+// sweep that removes a resource, or records why it could not, is entitled to
+// change the removal and error fields only: key, kind, creation time and the
+// dependency edges are the resource's identity, and a close that finds them
+// different is looking at a different resource than it swept.
+func sameLedgerIdentity(before, after domain.LedgerResource) bool {
+	if before.Key != after.Key || before.Kind != after.Kind || !before.CreatedAt.Equal(after.CreatedAt) {
+		return false
+	}
+	return slices.Equal(before.DependsOn, after.DependsOn)
+}
+
+func sameLedgerResource(before, after domain.LedgerResource) bool {
+	if !sameLedgerIdentity(before, after) {
+		return false
+	}
+	if (before.RemovedAt == nil) != (after.RemovedAt == nil) {
+		return false
+	}
+	if before.RemovedAt != nil && !before.RemovedAt.Equal(*after.RemovedAt) {
+		return false
+	}
+	if before.VerifiedRemoved != after.VerifiedRemoved {
+		return false
+	}
+	if (before.CloseError == nil) != (after.CloseError == nil) {
+		return false
+	}
+	if before.CloseError != nil && *before.CloseError != *after.CloseError {
+		return false
+	}
+	return true
 }
 
 // classifyContextFailure maps a context failure to a classified run error.
