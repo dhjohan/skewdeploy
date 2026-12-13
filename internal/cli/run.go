@@ -119,7 +119,7 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 func closeRunManager(ctx context.Context, m *run.Manager) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RunCloseTimeout)
 	defer cancel()
-	_ = m.Close(cleanupCtx)
+	_ = m.CloseStore(cleanupCtx)
 }
 
 func encodeRunJSON(w io.Writer, v any, stderr io.Writer) int {

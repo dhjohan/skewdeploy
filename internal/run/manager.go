@@ -10,6 +10,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
@@ -36,6 +37,11 @@ type Options struct {
 	// Now is the manager's clock, also handed to the store it opens. Nil means
 	// time.Now. Tests inject a fixed or manually advanced clock.
 	Now func() time.Time
+	// CloseVerifier verifies that one ledger resource has actually been
+	// removed before Close marks it removed. Nil treats every resource as
+	// verified, which is the M1 seam: M2 installs real resource-specific
+	// verifiers. It always runs outside store locks.
+	CloseVerifier func(context.Context, domain.LedgerResource) error
 }
 
 // Manager drives run lifecycles against a durable store.
@@ -44,6 +50,7 @@ type Manager struct {
 	now    func() time.Time
 	holder string
 	ttl    time.Duration
+	verify func(context.Context, domain.LedgerResource) error
 }
 
 // OpenManager opens the durable state root and returns a Manager over it.
@@ -69,12 +76,82 @@ func NewManager(store *runstore.Store, opts Options) *Manager {
 	if ttl <= 0 {
 		ttl = DefaultLeaseTTL
 	}
-	return &Manager{store: store, now: now, holder: holder, ttl: ttl}
+	return &Manager{store: store, now: now, holder: holder, ttl: ttl, verify: opts.CloseVerifier}
 }
 
-// Close shuts the store down: new operations are rejected, in-flight work is
-// drained within ctx, and only then is the state root released.
-func (m *Manager) Close(ctx context.Context) error { return m.store.Close(ctx) }
+// Stable operation names for classified manager failures.
+const (
+	opRunClose  = "run close"
+	opRunFinish = "run finish"
+)
+
+// CloseStore shuts the store down: new operations are rejected, in-flight work
+// is drained within ctx, and only then is the state root released. It does not
+// close a run or write a terminal outcome.
+func (m *Manager) CloseStore(ctx context.Context) error { return m.store.Close(ctx) }
+
+// contextOrBackground lets a nil context degrade to Background instead of
+// panicking on nil-context method calls.
+func contextOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// Close shuts a run down: it verifies and removes the run's ledger resources
+// in reverse dependency order, then records the caller's terminal outcome.
+// CloseStore remains the distinct store-shutdown operation.
+//
+// The request is fully validated before the first write: an unknown outcome, an
+// illegal transition, an expired lease, or a malformed or cyclic resource set
+// produces no close-started event and invokes no verifier. Resources are then
+// swept outside store locks, one durable critical section per resource, so a
+// crash or cancellation leaves resumable progress: verified removals are
+// durable, and failed ones stay recorded with their error instead of being
+// dropped. A resource that cannot be verified is not marked removed, but it
+// does not overwrite the caller's terminal outcome either.
+//
+// reason is untrusted text: it is redacted and bounded before persistence.
+func (m *Manager) Close(
+	ctx context.Context,
+	runID string,
+	outcome domain.RunOutcome,
+	reason string,
+) (domain.RunRecord, error) {
+	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic when Close sweeps resources.
+	rec, err := m.store.ReadRecord(ctx, runID)
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	if err := validateTerminalRequest(rec, outcome, opRunClose); err != nil {
+		return domain.RunRecord{}, err
+	}
+	if rec.Lease != nil && rec.Lease.Expired(m.now()) {
+		return domain.RunRecord{}, &domain.RunError{
+			Kind:   domain.ErrorKindLeaseExpired,
+			Op:     opRunClose,
+			Detail: "lease has expired; reclaim the run before closing it",
+		}
+	}
+	resources, err := m.store.ReadResources(ctx, runID)
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	order, err := domain.LedgerCloseOrder(resources)
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	reason = redact.RedactBound(reason, domain.MaxTerminalReasonLen)
+
+	if err := m.recordCloseStarted(ctx, runID, rec.Lease, outcome); err != nil {
+		return domain.RunRecord{}, err
+	}
+	if err := m.closeResources(ctx, runID, rec.Lease, resources, order); err != nil {
+		return domain.RunRecord{}, err
+	}
+	return m.finalizeClose(ctx, runID, rec.Lease, outcome, reason)
+}
 
 // Create brings a run into existence in CREATED and records the creation
 // event. An existing run id is RUN_EXISTS, never an overwrite.
@@ -144,10 +221,47 @@ func (m *Manager) Heartbeat(ctx context.Context, runID string) error {
 	return m.store.Heartbeat(ctx, runID, rec.Lease, m.ttl)
 }
 
-// Finish is the one shutdown path. It records the status-change event while
-// the lease is still valid, then writes the terminal record, which is also
-// how a started run releases its lease. Appending the event afterward would
-// be fenced as stale, which is why the event comes first.
+// validateTerminalRequest rejects a terminal request before anything is
+// written: an unknown outcome must not fall through RunOutcome.Status as
+// ERROR, and the current status must legally transition to the requested
+// terminal status. It is shared by Finish and Close so both terminal paths
+// enforce the same preflight.
+func validateTerminalRequest(current domain.RunRecord, outcome domain.RunOutcome, op string) error {
+	if !outcome.IsValid() {
+		return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: op, Detail: "unknown run outcome"}
+	}
+	if err := domain.ValidateRunTransition(current.Status, outcome.Status()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// finishLocked persists a validated terminal record inside tx. It owns only
+// the terminal record mutation and write; the caller owns reading the current
+// record, validating the transition, choosing the event sequence, and appending
+// the audit events around this call. reason must already be redacted and
+// bounded by the caller.
+func (m *Manager) finishLocked(tx *runstore.RunTx, current domain.RunRecord, outcome domain.RunOutcome, reason string) (domain.RunRecord, error) {
+	now := m.now().UTC()
+	current.Status = outcome.Status()
+	current.Terminal = &domain.TerminalRecord{
+		Outcome:    outcome,
+		FinishedAt: now,
+		Reason:     reason,
+		Reconciled: false,
+	}
+	current.Lease = nil
+	current.UpdatedAt = now
+	if err := tx.WriteRecord(current); err != nil {
+		return domain.RunRecord{}, err
+	}
+	return current, nil
+}
+
+// Finish is the terminal-only lifecycle operation. It records the
+// status-change event while the lease is still valid, then writes the terminal
+// record, which is also how a started run releases its lease. Appending the
+// event afterward would be fenced as stale, which is why the event comes first.
 //
 // The terminal record is the source of truth for the outcome; the event is its
 // audit trail. reason is untrusted text and is redacted and bounded before it
@@ -157,7 +271,10 @@ func (m *Manager) Finish(ctx context.Context, runID string, outcome domain.RunOu
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
-	reason = redact.RedactString(reason)
+	if err := validateTerminalRequest(rec, outcome, opRunFinish); err != nil {
+		return domain.RunRecord{}, err
+	}
+	reason = redact.RedactBound(reason, domain.MaxTerminalReasonLen)
 
 	var finished domain.RunRecord
 	err = m.store.Mutate(ctx, runID, rec.Lease, func(tx *runstore.RunTx) error {
@@ -165,10 +282,10 @@ func (m *Manager) Finish(ctx context.Context, runID string, outcome domain.RunOu
 		if err != nil {
 			return err
 		}
-		terminal := outcome.Status()
-		if err := domain.ValidateRunTransition(current.Status, terminal); err != nil {
+		if err := validateTerminalRequest(current, outcome, opRunFinish); err != nil {
 			return err
 		}
+		terminal := outcome.Status()
 		state, err := tx.LedgerState()
 		if err != nil {
 			return err
@@ -177,25 +294,183 @@ func (m *Manager) Finish(ctx context.Context, runID string, outcome domain.RunOu
 			string(current.Status)+" -> "+string(terminal))); err != nil {
 			return err
 		}
-		now := m.now().UTC()
-		current.Status = terminal
-		current.Terminal = &domain.TerminalRecord{
-			Outcome:    outcome,
-			FinishedAt: now,
-			Reason:     reason,
-		}
-		current.Lease = nil
-		current.UpdatedAt = now
-		if err := tx.WriteRecord(current); err != nil {
-			return err
-		}
-		finished = current
-		return nil
+		finished, err = m.finishLocked(tx, current, outcome, reason)
+		return err
 	})
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
 	return finished, nil
+}
+
+// recordCloseStarted appends RUN_CLOSE_STARTED in one fenced critical section,
+// re-reading and revalidating the record so a status change between Close's
+// preflight and this write cannot slip a close into a terminal run.
+func (m *Manager) recordCloseStarted(ctx context.Context, runID string, lease *domain.Lease, outcome domain.RunOutcome) error {
+	return m.store.Mutate(ctx, runID, lease, func(tx *runstore.RunTx) error {
+		current, err := tx.ReadRecord()
+		if err != nil {
+			return err
+		}
+		if err := validateTerminalRequest(current, outcome, opRunClose); err != nil {
+			return err
+		}
+		state, err := tx.LedgerState()
+		if err != nil {
+			return err
+		}
+		return tx.AppendEvent(m.event(state.LastSeq+1, domain.RunEventCloseStarted, "outcome="+string(outcome)))
+	})
+}
+
+// closeResources sweeps the precomputed close order outside store locks. Each
+// verified removal is its own fenced critical section; each failure is recorded
+// durably and the sweep continues with independent siblings. Cancellation
+// stops the sweep: already-completed removals stay durable and a later Close
+// resumes from them.
+func (m *Manager) closeResources(ctx context.Context, runID string, lease *domain.Lease,
+	resources []domain.LedgerResource, order []string) error {
+	byKey := make(map[string]domain.LedgerResource, len(resources))
+	for _, res := range resources {
+		byKey[res.Key] = res
+	}
+	for _, key := range order {
+		if err := ctx.Err(); err != nil {
+			return classifyContextFailure(opRunClose, err)
+		}
+		res, ok := byKey[key]
+		if !ok {
+			return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: "resource key not found in the ledger"}
+		}
+		if res.RemovedAt != nil {
+			// Verified removal is already durable: no verifier call and no
+			// duplicate removal event on a resumed close.
+			continue
+		}
+
+		var verifyErr error
+		if m.verify != nil {
+			verifyErr = m.verify(ctx, res)
+		}
+		if verifyErr != nil {
+			if err := m.recordCloseFailure(ctx, runID, lease, key, verifyErr); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := m.store.RemoveResource(ctx, runID, lease, key, m.now().UTC(), true, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordCloseFailure marks one resource's failed verification durably without
+// pretending it was removed: the entry keeps RemovedAt nil and
+// VerifiedRemoved false, carries a bounded redacted close error, and gets a
+// LEDGER_RESOURCE_CLOSE_FAILED event in the same critical section. The event
+// records only the validated key and error kind; the redacted message stays on
+// the ledger entry.
+func (m *Manager) recordCloseFailure(ctx context.Context, runID string, lease *domain.Lease, key string, cause error) error {
+	kind := classifyCloseFailure(cause)
+	message := redact.RedactBound(cause.Error(), domain.MaxEventDetailLen)
+	return m.store.Mutate(ctx, runID, lease, func(tx *runstore.RunTx) error {
+		set, err := tx.ReadResources()
+		if err != nil {
+			return err
+		}
+		found := false
+		for i := range set {
+			if set[i].Key != key {
+				continue
+			}
+			if set[i].RemovedAt != nil {
+				// A concurrent close already removed it: nothing to record.
+				return nil
+			}
+			set[i].CloseError = &domain.ReportError{Kind: kind, Message: message}
+			found = true
+			break
+		}
+		if !found {
+			return &domain.RunError{Kind: domain.ErrorKindInvalidRecord, Op: opRunClose, Detail: "resource key not found in the ledger"}
+		}
+		if err := tx.WriteResources(set); err != nil {
+			return err
+		}
+		state, err := tx.LedgerState()
+		if err != nil {
+			return err
+		}
+		return tx.AppendEvent(m.event(state.LastSeq+1, domain.RunEventResourceCloseFailed, "key="+key+" kind="+string(kind)))
+	})
+}
+
+// finalizeClose writes the close-finished and status-change events and the
+// terminal record in one fenced critical section. The transition is
+// revalidated first, so two concurrent closes have exactly one terminal
+// winner.
+func (m *Manager) finalizeClose(ctx context.Context, runID string, lease *domain.Lease,
+	outcome domain.RunOutcome, reason string) (domain.RunRecord, error) {
+	var closed domain.RunRecord
+	err := m.store.Mutate(ctx, runID, lease, func(tx *runstore.RunTx) error {
+		current, err := tx.ReadRecord()
+		if err != nil {
+			return err
+		}
+		if err := validateTerminalRequest(current, outcome, opRunClose); err != nil {
+			return err
+		}
+		state, err := tx.LedgerState()
+		if err != nil {
+			return err
+		}
+		if err := tx.AppendEvent(m.event(state.LastSeq+1, domain.RunEventCloseFinished, "outcome="+string(outcome))); err != nil {
+			return err
+		}
+		if err := tx.AppendEvent(m.event(state.LastSeq+2, domain.RunEventStatusChanged,
+			string(current.Status)+" -> "+string(outcome.Status()))); err != nil {
+			return err
+		}
+		closed, err = m.finishLocked(tx, current, outcome, reason)
+		return err
+	})
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	return closed, nil
+}
+
+// classifyContextFailure maps a context failure to a classified run error.
+func classifyContextFailure(op string, err error) error {
+	kind := domain.ErrorKindCancelled
+	detail := "operation cancelled"
+	if errors.Is(err, context.DeadlineExceeded) {
+		kind = domain.ErrorKindTimeout
+		detail = "operation deadline exceeded"
+	}
+	return &domain.RunError{Kind: kind, Op: op, Detail: detail}
+}
+
+// classifyCloseFailure preserves a known classification from the verifier's
+// error and otherwise maps context failures and unknown causes.
+func classifyCloseFailure(err error) domain.ErrorKind {
+	var storeErr *runstore.Error
+	if errors.As(err, &storeErr) {
+		return storeErr.Kind
+	}
+	var runErr *domain.RunError
+	if errors.As(err, &runErr) {
+		return runErr.Kind
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return domain.ErrorKindCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		return domain.ErrorKindTimeout
+	default:
+		return domain.ErrorKindCommandFailed
+	}
 }
 
 // Reclaim is the resume path after a crash: it installs a new lease

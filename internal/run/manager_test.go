@@ -22,24 +22,51 @@ const testRunID = "run-0001-abcd"
 // manually advanced clock shared by the manager and the store.
 func newTestManager(t *testing.T, now *time.Time) (*run.Manager, string) {
 	t.Helper()
+	return newTestManagerWithOptions(t, now, run.Options{})
+}
+
+// newTestManagerWithOptions applies configure on top of the standard test
+// defaults, so a test can inject a verifier without losing the clock or TTL.
+func newTestManagerWithOptions(t *testing.T, now *time.Time, opts run.Options) (*run.Manager, string) {
+	t.Helper()
 	root := t.TempDir()
-	m, err := run.OpenManager(root, run.Options{
-		Now:      func() time.Time { return *now },
-		HolderID: "holder-1",
-		LeaseTTL: time.Hour,
-	})
+	opts.Now = func() time.Time { return *now }
+	if opts.HolderID == "" {
+		opts.HolderID = "holder-1"
+	}
+	if opts.LeaseTTL == 0 {
+		opts.LeaseTTL = time.Hour
+	}
+	m, err := run.OpenManager(root, opts)
 	if err != nil {
 		t.Fatalf("OpenManager = %v, want nil", err)
 	}
 	t.Cleanup(func() {
-		// Close, then remove the run tree explicitly before TempDir's own
-		// RemoveAll walks it: on Windows a directory whose entries were just
+		// Close the store, then remove the run tree explicitly before TempDir's
+		// own RemoveAll walks it: on Windows a directory whose entries were just
 		// unlinked can still read as non-empty while the OS unwinds the
 		// asynchronous unlink. LIFO cleanup order runs this first.
-		_ = m.Close(testBackground)
+		_ = m.CloseStore(testBackground)
 		_ = os.RemoveAll(filepath.Join(root, "runs"))
 	})
 	return m, root
+}
+
+// openManagerOn opens another manager on an existing state root, for tests
+// that need a second holder (reclaim, stale-generation fencing).
+func openManagerOn(t *testing.T, root string, now *time.Time, holder string, opts run.Options) *run.Manager {
+	t.Helper()
+	opts.Now = func() time.Time { return *now }
+	opts.HolderID = holder
+	if opts.LeaseTTL == 0 {
+		opts.LeaseTTL = time.Hour
+	}
+	m, err := run.OpenManager(root, opts)
+	if err != nil {
+		t.Fatalf("OpenManager(%s) = %v, want nil", holder, err)
+	}
+	t.Cleanup(func() { _ = m.CloseStore(testBackground) })
+	return m
 }
 
 func testNow() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) }
@@ -117,6 +144,93 @@ func TestCreateStartFinishLifecycle(t *testing.T) {
 	}
 	if insp.Events[3].Type != domain.RunEventStatusChanged {
 		t.Fatalf("last event type = %s, want STATUS_CHANGED", insp.Events[3].Type)
+	}
+}
+
+func TestFinishUsesTerminalRecordAfterStatusEvent(t *testing.T) {
+	now := testNow()
+	m, _ := newTestManager(t, &now)
+	if _, err := m.Create(testBackground, testRunID); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if _, err := m.Start(testBackground, testRunID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+
+	reason := "password=supersecret\x00 " + strings.Repeat("x", 1000)
+	finished, err := m.Finish(testBackground, testRunID, domain.RunOutcomeCompleted, reason)
+	if err != nil {
+		t.Fatalf("Finish = %v, want nil", err)
+	}
+
+	inspection, err := m.Inspect(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("Inspect after Finish = %v, want nil", err)
+	}
+	if len(inspection.Events) != 4 {
+		t.Fatalf("events = %+v, want created, acquired, and two status changes", inspection.Events)
+	}
+	wantTypes := []domain.RunEventType{
+		domain.RunEventCreated,
+		domain.RunEventLeaseAcquired,
+		domain.RunEventStatusChanged,
+		domain.RunEventStatusChanged,
+	}
+	for i, event := range inspection.Events {
+		if event.Seq != uint64(i+1) {
+			t.Fatalf("events[%d].Seq = %d, want %d", i, event.Seq, i+1)
+		}
+		if event.Type != wantTypes[i] {
+			t.Fatalf("events[%d].Type = %s, want %s", i, event.Type, wantTypes[i])
+		}
+		if !event.Redacted {
+			t.Fatalf("events[%d].Redacted = false, want true", i)
+		}
+	}
+	if got := inspection.Events[3].Detail; got != "RUNNING -> COMPLETED" {
+		t.Fatalf("final event detail = %q, want %q", got, "RUNNING -> COMPLETED")
+	}
+	if finished.Lease != nil {
+		t.Fatalf("finished lease = %+v, want nil", finished.Lease)
+	}
+	if finished.Terminal == nil {
+		t.Fatal("finished terminal record is nil")
+	}
+	if finished.Terminal.Reconciled {
+		t.Fatal("finished terminal record Reconciled = true, want false")
+	}
+	if strings.Contains(finished.Terminal.Reason, "supersecret") || strings.ContainsAny(finished.Terminal.Reason, "\x00\n") {
+		t.Fatalf("terminal reason was not redacted: %q", finished.Terminal.Reason)
+	}
+	if len(finished.Terminal.Reason) > domain.MaxTerminalReasonLen {
+		t.Fatalf("terminal reason = %d bytes, want at most %d", len(finished.Terminal.Reason), domain.MaxTerminalReasonLen)
+	}
+}
+
+func TestCloseRunLeavesStoreOpen(t *testing.T) {
+	now := testNow()
+	m, _ := newTestManager(t, &now)
+	if _, err := m.Create(testBackground, testRunID); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if _, err := m.Start(testBackground, testRunID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+
+	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	if err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+	if closed.Status != domain.RunStatusCompleted || closed.Lease != nil {
+		t.Fatalf("closed = %+v, want COMPLETED with the lease released", closed)
+	}
+
+	inspection, err := m.Inspect(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("Inspect after run Close = %v, want the store to remain open", err)
+	}
+	if inspection.Report.Status != domain.RunStatusCompleted {
+		t.Fatalf("status after Close = %s, want COMPLETED", inspection.Report.Status)
 	}
 }
 
@@ -273,7 +387,7 @@ func TestCrashRecoveryEndToEnd(t *testing.T) {
 		t.Fatalf("OpenManager(second) = %v, want nil", err)
 	}
 	t.Cleanup(func() {
-		_ = m2.Close(testBackground)
+		_ = m2.CloseStore(testBackground)
 		_ = os.RemoveAll(filepath.Join(root, "runs"))
 	})
 
