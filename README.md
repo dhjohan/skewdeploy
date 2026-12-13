@@ -98,14 +98,18 @@ section), and `Inspect` (record, retained events, and a derived
 memory — the durable record and ledger are the state — so one manager per
 command invocation is enough.
 
-`Close` validates the outcome, transition, lease, and dependency graph before
-its first write, then verifies and removes resources in reverse dependency
-order outside store locks, one durable critical section per resource. A
-verified removal is durable; a failed verification is retained on the entry as
-a bounded, redacted close error with a close-failed audit event, never dropped
+`Close` requires a non-nil context so the caller can bound external cleanup,
+validates the outcome, transition, lease, and dependency graph before its
+first write, then verifies and removes resources in reverse dependency order
+outside store locks, one durable critical section per resource. A verified
+removal is durable; a failed verification is retained on the entry as a
+bounded, redacted close error with a close-failed audit event, never dropped
 and never presented as removal. Cancellation or a crash leaves resumable
 progress: a retry skips already-removed entries without duplicating events.
-Only after the sweep does one final transaction record the terminal outcome.
+Only after the sweep does one final fenced transaction verify each resource
+entry against its preflight identity and the allowed close outcome, reject the
+terminal write if any entry was added, dropped, or left in a state the sweep
+cannot vouch for, and record the terminal outcome.
 `Finish` keeps its narrower audit sequence and does not run the sweep.
 
 Every resource a run creates is recorded before it exists. `resources.json`

@@ -99,14 +99,17 @@ the lease), resource-aware `Close`, store-only `CloseStore`, `Reclaim` (new
 generation plus ledger repair in one critical section), and `Inspect` with a
 derived lease state — behind the `skewdeploy run create` and `inspect`
 commands. `Close` validates the outcome, transition, lease, and dependency
-graph before its first write, appends `RUN_CLOSE_STARTED`, sweeps resources
-in reverse-dependency order outside store locks, verifies through
-`Options.CloseVerifier` (nil is the M1 verified seam), records failed closes
-as bounded redacted `CloseError` values plus `LEDGER_RESOURCE_CLOSE_FAILED`
-events, resumes cleanly after cancellation or a crash, then records
-`RUN_CLOSE_FINISHED`, the status change, and the terminal record in one final
-transaction. `Finish` keeps its audit sequence and shares only the terminal
-record write. Landed in `internal/runstore`: the resource ledger — a
+graph before its first write, sweeps resources in reverse-dependency order
+outside store locks, verifies through `Options.CloseVerifier` (nil is the M1
+verified seam), records failed closes as bounded redacted `CloseError` values
+plus `LEDGER_RESOURCE_CLOSE_FAILED` events, resumes cleanly after cancellation
+or a crash, and then validates the durable set per entry in the final
+transaction — every swept entry in the exactly allowed state it produced,
+every untouched entry identical to its preflight snapshot, no key added or
+dropped — before recording `RUN_CLOSE_FINISHED`, the status change, and the
+terminal record. `Close` requires a non-nil context so the caller can bound
+external cleanup. `Finish` keeps its audit sequence and shares only the
+terminal record write. Landed in `internal/runstore`: the resource ledger — a
 bounded, atomically replaced `resources.json` set per run (see
 `docs/adr/0005-resource-ledger.md` and `docs/adr/0006-run-shutdown-path.md`),
 with `AddResource` recording an entry under a stable key before the resource
@@ -129,9 +132,9 @@ every operation retires its admission exactly once, and every failure is a
 classified error labelled with the caller's operation — so a new public method
 that breaks one of those contracts fails a named test.
 
-### M1 Phase 2 — resource-aware `Manager.Close` (implemented)
+### M1 Phase 2 — resource-aware `Manager.Close` (merged)
 
-**Status: implemented on this branch.** This phase makes run shutdown consume the durable resource ledger
+**Status: merged as PR #20.** This phase makes run shutdown consume the durable resource ledger
 without changing the store schema, adding dependencies, or expanding into later
 phases.
 

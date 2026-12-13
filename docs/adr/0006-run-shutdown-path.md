@@ -29,7 +29,9 @@ names must say which is which:
 `Manager.CloseStore(ctx)` is the store shutdown (formerly `Manager.Close`).
 `Manager.Close(ctx, runID, outcome, reason)` is the run shutdown.
 `Manager.Finish(ctx, runID, outcome, reason)` remains the terminal-only
-operation. `runstore.Store.Close(ctx)` is unchanged.
+operation. `runstore.Store.Close(ctx)` is unchanged. `Close` requires a
+non-nil context: the caller owns any deadline for external verifiers, so a nil
+context is a classified caller error before any write or verifier is selected.
 
 ### Shared terminal write
 
@@ -70,11 +72,34 @@ completed removals stay durable, so a later close resumes without duplicate
 events.
 
 **Final transaction.** One fenced `Mutate` re-reads the record, revalidates
-the transition, appends `RUN_CLOSE_FINISHED`, appends `RUN_STATUS_CHANGED`,
-and calls `finishLocked`. `RUN_CLOSE_FINISHED` means the sweep and its evidence
-finished; it does not assert that every resource was removed. Cleanup failures
-never overwrite the caller's outcome. They stay visible through unremoved
-entries, `CloseError`, and close-failed events.
+the transition, validates the durable resource set as a whole, and only then
+appends `RUN_CLOSE_FINISHED`, `RUN_STATUS_CHANGED`, and calls `finishLocked`.
+`RUN_CLOSE_FINISHED` means the sweep and its evidence finished; it does not
+assert that every resource was removed. Cleanup failures never overwrite the
+caller's outcome. They stay visible through unremoved entries, `CloseError`,
+and close-failed events.
+
+**Final resource-set postconditions.** `validateCloseSetFinal` decides whether
+the set the close is about to terminalize is still the set it swept. It is a
+postcondition per entry, not a membership test, because "this sweep touched
+this key" says nothing about the state the sweep left it in:
+
+- an entry the sweep removed must be `RemovedAt != nil`, `VerifiedRemoved`,
+  and `CloseError == nil`;
+- an entry whose verification failed must be unremoved, unverified, and carry
+  exactly the bounded close error the sweep recorded for it;
+- an entry no sweep action applied to must equal its preflight entry field for
+  field;
+- `Key`, `Kind`, `CreatedAt`, and `DependsOn` must be unchanged for every
+  entry, because they are the resource's identity rather than its close state;
+- no key may be added or missing.
+
+Anything else is `INVALID_RECORD` and the terminal write is skipped, so the run
+stays resumable rather than terminalized against a set the sweep cannot vouch
+for. A concurrent removal the failure recorder observes is reported as a
+removal, so a resource that is genuinely gone is not stranded by its own
+cleanup race; an entry that was removed with an error still attached, or
+otherwise edited under the same lease, is not silently accepted.
 
 ### Terminal event immutability
 
@@ -117,3 +142,10 @@ unleased writer.
   `LEDGER_RESOURCE_CLOSE_FAILED` event; no new public store method is added, so
   the canonical store tables keep their existing rows.
 - Depends on ADR 0004 (durability and fencing) and ADR 0005 (resource ledger).
+- The final fence is a whole-set postcondition, so a close that fails it leaves
+  the run resumable with `RUN_CLOSE_STARTED` already recorded: that event means
+  "a close was attempted", not "the close completed". A retried close appends
+  its own `RUN_CLOSE_STARTED` and, on success, one `RUN_CLOSE_FINISHED`.
+- Concurrency stays inside the documented one-coordinator fencing model: the
+  final fence narrows the accepted post-close states instead of adding mutual
+  exclusion, so concurrent closes still have exactly one terminal winner.
