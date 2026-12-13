@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -370,16 +371,17 @@ func ValidateRunRecord(r RunRecord) error {
 type RunEventType string
 
 const (
-	RunEventCreated        RunEventType = "RUN_CREATED"
-	RunEventStatusChanged  RunEventType = "RUN_STATUS_CHANGED"
-	RunEventLeaseAcquired  RunEventType = "LEASE_ACQUIRED"
-	RunEventLeaseHeartbeat RunEventType = "LEASE_HEARTBEAT"
-	RunEventLeaseReclaimed RunEventType = "LEASE_RECLAIMED"
-	RunEventResourceAdded  RunEventType = "LEDGER_RESOURCE_ADDED"
-	RunEventResourceRemove RunEventType = "LEDGER_RESOURCE_REMOVED"
-	RunEventCloseStarted   RunEventType = "RUN_CLOSE_STARTED"
-	RunEventCloseFinished  RunEventType = "RUN_CLOSE_FINISHED"
-	RunEventReconciled     RunEventType = "RUN_RECONCILED"
+	RunEventCreated             RunEventType = "RUN_CREATED"
+	RunEventStatusChanged       RunEventType = "RUN_STATUS_CHANGED"
+	RunEventLeaseAcquired       RunEventType = "LEASE_ACQUIRED"
+	RunEventLeaseHeartbeat      RunEventType = "LEASE_HEARTBEAT"
+	RunEventLeaseReclaimed      RunEventType = "LEASE_RECLAIMED"
+	RunEventResourceAdded       RunEventType = "LEDGER_RESOURCE_ADDED"
+	RunEventResourceRemove      RunEventType = "LEDGER_RESOURCE_REMOVED"
+	RunEventResourceCloseFailed RunEventType = "LEDGER_RESOURCE_CLOSE_FAILED"
+	RunEventCloseStarted        RunEventType = "RUN_CLOSE_STARTED"
+	RunEventCloseFinished       RunEventType = "RUN_CLOSE_FINISHED"
+	RunEventReconciled          RunEventType = "RUN_RECONCILED"
 )
 
 // IsValid reports whether the event type is known.
@@ -387,8 +389,8 @@ func (t RunEventType) IsValid() bool {
 	switch t {
 	case RunEventCreated, RunEventStatusChanged, RunEventLeaseAcquired,
 		RunEventLeaseHeartbeat, RunEventLeaseReclaimed, RunEventResourceAdded,
-		RunEventResourceRemove, RunEventCloseStarted, RunEventCloseFinished,
-		RunEventReconciled:
+		RunEventResourceRemove, RunEventResourceCloseFailed,
+		RunEventCloseStarted, RunEventCloseFinished, RunEventReconciled:
 		return true
 	default:
 		return false
@@ -543,6 +545,63 @@ func ValidateLedgerResourceSet(set []LedgerResource) error {
 		}
 	}
 	return nil
+}
+
+// LedgerCloseOrder returns the deterministic order in which a validated
+// resource set must be closed. DependsOn is a creation dependency, so a
+// dependent closes before the resource it depends on. Ready keys are selected
+// lexicographically, which makes the audit order independent of map iteration
+// and of the order entries appear in the durable set.
+//
+// Already-removed entries remain part of the graph: the caller skips their
+// cleanup, but pruning them here could turn a consistent set into a dangling
+// dependency or hide a cycle. A cycle produces INVALID_RECORD and no order.
+func LedgerCloseOrder(set []LedgerResource) ([]string, error) {
+	if err := ValidateLedgerResourceSet(set); err != nil {
+		return nil, err
+	}
+
+	byKey := make(map[string]LedgerResource, len(set))
+	remaining := make(map[string]int, len(set))
+	for _, r := range set {
+		byKey[r.Key] = r
+		remaining[r.Key] = 0
+	}
+	// A resource cannot close until every resource that depends on it has
+	// closed. Count dependents, then release the dependency as each dependent
+	// is emitted.
+	for _, r := range set {
+		for _, dep := range r.DependsOn {
+			remaining[dep]++
+		}
+	}
+
+	ready := make([]string, 0, len(set))
+	for key, count := range remaining {
+		if count == 0 {
+			ready = append(ready, key)
+		}
+	}
+	slices.Sort(ready)
+
+	order := make([]string, 0, len(set))
+	for len(ready) > 0 {
+		key := ready[0]
+		ready = ready[1:]
+		order = append(order, key)
+		for _, dep := range byKey[key].DependsOn {
+			remaining[dep]--
+			if remaining[dep] == 0 {
+				ready = append(ready, dep)
+				slices.Sort(ready)
+			}
+		}
+	}
+
+	if len(order) != len(set) {
+		return nil, newRunError(ErrorKindInvalidRecord, "resource dependencies contain a cycle")
+	}
+	return order, nil
 }
 
 // RunReport is the public, path-free run report. It never contains a host
