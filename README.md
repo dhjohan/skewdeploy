@@ -50,7 +50,8 @@ This creates an isolated snapshot directory containing `manifest.json`, an isola
 
 M1 adds the durable foundation for later execution tiers: a run lifecycle
 state machine, a lease/heartbeat ownership model, an append-only event ledger,
-a resource ledger, and a single shutdown path.
+a resource ledger, and a resource-aware run shutdown path beside the store
+shutdown.
 
 At this point the pure contract layer exists — `internal/domain/run.go`
 (statuses, the closed transition table, lease and ledger contracts, run
@@ -88,12 +89,24 @@ lapses, and reads bypass it so a crashed run stays inspectable. All lease time
 comes from the store's injected clock.
 
 `internal/run` is the lifecycle manager over those primitives: `Create`,
-`Start` (CREATED → RUNNING with a new lease generation), `Heartbeat`, `Finish`
-(the one shutdown path, which also releases the lease), `Reclaim` (crash
-recovery: new generation plus ledger repair in one critical section), and
-`Inspect` (record, retained events, and a derived `NONE`/`ACTIVE`/`EXPIRED`
-lease state). Nothing lifecycle-critical lives in memory — the durable record
-and ledger are the state — so one manager per command invocation is enough.
+`Start` (CREATED → RUNNING with a new lease generation), `Heartbeat`,
+`Finish` (the terminal-only lifecycle write, which also releases the lease),
+`Close` (resource-aware run shutdown), `CloseStore` (store shutdown),
+`Reclaim` (crash recovery: new generation plus ledger repair in one critical
+section), and `Inspect` (record, retained events, and a derived
+`NONE`/`ACTIVE`/`EXPIRED` lease state). Nothing lifecycle-critical lives in
+memory — the durable record and ledger are the state — so one manager per
+command invocation is enough.
+
+`Close` validates the outcome, transition, lease, and dependency graph before
+its first write, then verifies and removes resources in reverse dependency
+order outside store locks, one durable critical section per resource. A
+verified removal is durable; a failed verification is retained on the entry as
+a bounded, redacted close error with a close-failed audit event, never dropped
+and never presented as removal. Cancellation or a crash leaves resumable
+progress: a retry skips already-removed entries without duplicating events.
+Only after the sweep does one final transaction record the terminal outcome.
+`Finish` keeps its narrower audit sequence and does not run the sweep.
 
 Every resource a run creates is recorded before it exists. `resources.json`
 holds the bounded per-run resource set — one atomically replaced whole-set
@@ -119,7 +132,7 @@ skewdeploy run inspect RUN_ID [--state-root DIR]
 
 No run performs migration work or emits a compatibility verdict yet.
 
-The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), and [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md).
+The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), and [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md).
 
 ## Roadmap summary
 

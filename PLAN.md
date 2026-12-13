@@ -21,7 +21,7 @@ Sections 1–2 are architecture. Section 3 is the milestone roadmap with gates. 
 
 **ADR-8 — Trust boundaries are explicit and asymmetric.** Untrusted code (N-1 and HEAD, possibly LLM-authored) runs only in hardened sandboxes with no Docker socket, no host credentials, no egress beyond the DB peer, bounded resources. Trusted services (Postgres) run under their own narrower policy. **[built]** both layers exist with mutation-tested escape invariants.
 
-**ADR-9 — Durable ledger + one shutdown path.** Every created resource is recorded under a stable key before creation and removed in dependency order after verified removal; `Run.Close(ctx, terminal)` is the single shutdown path owning lease completion, heartbeat shutdown, reconciliation, and terminal persistence. **[built]**, including the crash-reconcile tests.
+**ADR-9 — Durable ledger + verified run shutdown.** Every created resource is recorded under a stable key before creation and removed in dependency order after verified removal; `Run.Close(ctx, terminal, reason)` owns resource verification, ordering, and terminal persistence, while heartbeat shutdown and automatic reconciliation remain later phases. **[resource close built; Phase 3 hooks open]**.
 
 **ADR-10 — Git protocol: protected main, squash, runbook merge.** 1 code-owner review, strict required check, admins enforced, linear history, no force pushes; administrative merges follow the capture → relax-review-only → merge → restore → verify runbook. **[built]** and executed repeatedly.
 
@@ -81,10 +81,11 @@ manager that consumes them. Landed: contract layer (`internal/domain/run.go`,
 `internal/redact`); durable store in `internal/runstore` — atomic records,
 bounded two-file ledger, transactional `Mutate`, per-run locking; the
 record-first invariant, under which `CreateRun` is the only entry point that
-creates durable run state; and the single shutdown path — `Close(ctx)` rejects
-new work with `STORE_CLOSED`, drains in-flight operations within the given
-context, then closes the root, while reclaiming per-run lock slots so a
-long-lived store's map is bounded by concurrency rather than by runs touched;
+creates durable run state; and the single store shutdown path —
+`Store.Close(ctx)` rejects new work with `STORE_CLOSED`, drains in-flight
+operations within the given context, then closes the root, while reclaiming
+per-run lock slots so a long-lived store's map is bounded by concurrency rather
+than by runs touched;
 and the deterministic, idempotent `RepairLedger`, which recovers a crash-torn
 ledger tail by dropping at most one incomplete final line and validating the
 retained history with the same code the read path uses; and the lease layer —
@@ -93,23 +94,31 @@ path, with stale-lock reclamation gated on the durable lease and reads that
 stay inspectable after a crash.
 
 Landed in `internal/run`: the lifecycle manager — `Create`, `Start`,
-`Heartbeat`, `Finish` (the one shutdown path, which also releases the lease),
-`Reclaim` (new generation plus ledger repair in one critical section), and
-`Inspect` with a derived lease state — behind the `skewdeploy run create` and
-`inspect` commands. Landed in `internal/runstore`: the resource ledger — a
+`Heartbeat`, `Finish` (the terminal-only lifecycle operation, which releases
+the lease), resource-aware `Close`, store-only `CloseStore`, `Reclaim` (new
+generation plus ledger repair in one critical section), and `Inspect` with a
+derived lease state — behind the `skewdeploy run create` and `inspect`
+commands. `Close` validates the outcome, transition, lease, and dependency
+graph before its first write, appends `RUN_CLOSE_STARTED`, sweeps resources
+in reverse-dependency order outside store locks, verifies through
+`Options.CloseVerifier` (nil is the M1 verified seam), records failed closes
+as bounded redacted `CloseError` values plus `LEDGER_RESOURCE_CLOSE_FAILED`
+events, resumes cleanly after cancellation or a crash, then records
+`RUN_CLOSE_FINISHED`, the status change, and the terminal record in one final
+transaction. `Finish` keeps its audit sequence and shares only the terminal
+record write. Landed in `internal/runstore`: the resource ledger — a
 bounded, atomically replaced `resources.json` set per run (see
-`docs/adr/0005-resource-ledger.md`), with `AddResource` recording an entry
-under a stable key before the resource exists, `RemoveResource` marking a
-removal only after verified cleanup and idempotently afterwards, and
-`LEDGER_RESOURCE_ADDED`/`REMOVED` audit events appended in the same fenced
-critical section as the write.
+`docs/adr/0005-resource-ledger.md` and `docs/adr/0006-run-shutdown-path.md`),
+with `AddResource` recording an entry under a stable key before the resource
+exists, `RemoveResource` marking a removal only after verified cleanup and
+idempotently afterwards, and `LEDGER_RESOURCE_ADDED`/`REMOVED` audit events
+appended in the same fenced critical section as the write.
 
-Still open: the shutdown path *over* resources — `Run.Close` closing them in
-reverse dependency order, recording close errors instead of dropping resources
-— the heartbeat loop, crash reconciliation writing terminal `ERROR` records,
-and the `run list`/`reconcile` commands. Those consume the ledger that just
-landed; they do not change it. The ledger-tail repair and the lease work are
-fault findings on the store primitives, not new product behaviour.
+Still open: the heartbeat loop, crash reconciliation writing terminal
+`ERROR` records, and the `run close`/`list`/`reconcile` commands. Those either
+expose the resource-aware close or build on the same ledger; they do not
+change it. The ledger-tail repair and the lease work are fault findings on
+the store primitives, not new product behaviour.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,
@@ -119,6 +128,509 @@ own invariants have one canonical test each — every mutating method is fenced,
 every operation retires its admission exactly once, and every failure is a
 classified error labelled with the caller's operation — so a new public method
 that breaks one of those contracts fails a named test.
+
+### M1 Phase 2 — resource-aware `Manager.Close` (implemented)
+
+**Status: implemented on this branch.** This phase makes run shutdown consume the durable resource ledger
+without changing the store schema, adding dependencies, or expanding into later
+phases.
+
+#### Objective and boundaries
+
+`Manager.Close` must:
+
+- validate the requested terminal outcome and transition before writing;
+- adopt and fence the run's durable lease, refusing an expired one;
+- close resources in deterministic reverse-dependency order;
+- skip entries whose verified removal is already durable;
+- verify outside store locks, with one durable critical section per resource;
+- retain redacted, bounded close failures without marking those entries removed;
+- share terminal persistence and lease release with `Finish`;
+- remain resumable after cancellation or a crash partway through the sweep;
+- reject event appends to terminal runs on both store append paths.
+
+Non-goals: the heartbeat loop and automatic reconciliation (Phase 3), the
+`run close`/`list`/`reconcile` commands (Phase 4), real OCI/process cleanup (M2),
+multi-coordinator mutual exclusion, new dependencies, schema versions, CI jobs,
+or durable file formats. The one-coordinator fencing threat model remains as
+documented; this phase must not silently redesign it.
+
+#### 1. Resolve the manager API collision
+
+The existing `Manager.Close(ctx)` only drains and closes the store. Rename that
+passthrough to:
+
+```go
+func (m *Manager) CloseStore(ctx context.Context) error
+```
+
+Then add the run-shutdown API:
+
+```go
+func (m *Manager) Close(
+    ctx context.Context,
+    runID string,
+    outcome domain.RunOutcome,
+    reason string,
+) (domain.RunRecord, error)
+```
+
+Update the existing passthrough's call sites in `internal/cli/run.go` and
+`internal/run/manager_test.go`. Keep `runstore.Store.Close(ctx)` unchanged. Do
+not add a CLI close command in this phase.
+
+The documentation must distinguish three operations:
+
+- `Manager.Close`: resource-aware run shutdown;
+- `Manager.CloseStore`: store admission shutdown, drain, and root release;
+- `Manager.Finish`: terminal-only lifecycle operation using the same shared
+  terminal-write helper, without synthesizing close-lifecycle events.
+
+#### 2. Add pure deterministic resource ordering
+
+In `internal/domain/run.go`, add:
+
+```go
+func LedgerCloseOrder(set []LedgerResource) ([]string, error)
+```
+
+Contract:
+
+1. Call `ValidateLedgerResourceSet` first, preserving its classified failures
+   for malformed entries, duplicates, dangling dependencies, and bound overflow.
+2. Interpret `DependsOn` as a creation dependency: if `c` depends on `b` and `b`
+   depends on `a`, close in the order `c, b, a`.
+3. Use deterministic Kahn topological sorting. Track unresolved dependency
+   counts, index dependents by dependency, and select ready keys
+   lexicographically. Map iteration must never affect the audit order.
+4. Include already-removed entries in graph construction and cycle detection;
+   the manager, not this function, skips their cleanup.
+5. On a cycle, return `INVALID_RECORD` and no usable order. Empty and singleton
+   sets return their corresponding empty or one-key order.
+6. Keep the function pure: no I/O, clock, store import, or process execution.
+   The 64-resource bound makes a simple sorted-ready-slice implementation
+   preferable to unnecessary optimization.
+
+Add only the new event constant below and register it in `RunEventType.IsValid`:
+
+```go
+RunEventResourceCloseFailed RunEventType = "LEDGER_RESOURCE_CLOSE_FAILED"
+```
+
+Reuse the existing `RunEventCloseStarted` and `RunEventCloseFinished` constants;
+leave `RunEventReconciled` unused until Phase 3.
+
+Domain tests must cover empty, singleton, chain, diamond, independent-key
+tie-breaking, permuted inputs, cycles, dangling dependencies, already-removed
+entries in the graph, new-event validity, and continued rejection of unknown
+event types. Permutations must produce byte-for-byte identical key orders.
+
+Checkpoint:
+
+```bash
+gofmt -l ./internal/domain
+go test ./internal/domain -count=1
+go test ./internal/arch -count=1
+```
+
+#### 3. Reject terminal event appends on both store paths
+
+In `internal/runstore/events.go`, add an internal helper equivalent to:
+
+```go
+func (s *Store) assertEventAppendable(
+    id string,
+    lease *domain.Lease,
+    op string,
+) error
+```
+
+It must read the durable record under the caller's operation label, reject a
+terminal status with `TERMINAL_IMMUTABLE`, and otherwise apply
+`fencedWriteGuard(rec.Lease, lease, s.now(), op)`.
+
+The terminal check precedes fencing deliberately: a terminal record has no
+lease, so nil-on-nil fencing alone would incorrectly permit an append. An old
+non-nil lease on a terminal run is also terminal-immutable, not merely stale.
+
+Wire the helper into both:
+
+- `appendLocked`, replacing its separate record read and fence;
+- `RunTx.AppendEvent`, replacing its stat-only record assertion, durable-lease
+  read, and fence.
+
+Both callers already hold the per-run lock. Do not reacquire it. Preserve the
+caller's operation label on composed resource/lease writes and preserve the
+transaction's cached contiguous event sequencing.
+
+Add dedicated tests proving:
+
+1. public `AppendEvent` after terminal returns a classified
+   `TERMINAL_IMMUTABLE` labelled `runstore append-event`, including the former
+   nil-on-nil lease hole, and leaves the event ledger unchanged;
+2. `tx.AppendEvent` after terminal has the same behavior;
+3. a terminal `tx.WriteRecord` followed by `tx.AppendEvent` in the same
+   transaction rejects the append;
+4. legitimate pre-terminal appends, including multiple transaction appends and
+   `Finish`'s final status event, still succeed contiguously.
+
+Update the terminal-append expectation in
+`TestReleaseLeaseOnStartedRunPointsAtTerminalWrite` from `STALE_LEASE` to
+`TERMINAL_IMMUTABLE`; non-terminal released-lease cases remain `STALE_LEASE`.
+No new public store method is introduced, so the canonical registration tables
+need no new rows. Their existing cases must remain green, while the dedicated
+terminal tests falsify these specific paths.
+
+Checkpoint:
+
+```bash
+go test ./internal/runstore -count=1
+go test ./internal/runstore -count=5
+go test ./internal/arch -count=1
+```
+
+#### 4. Extract one shared terminal-write helper
+
+Before implementing `Close`, extract an internal helper in
+`internal/run/manager.go`:
+
+```go
+func (m *Manager) finishLocked(
+    tx *runstore.RunTx,
+    current domain.RunRecord,
+    outcome domain.RunOutcome,
+    reason string,
+) (domain.RunRecord, error)
+```
+
+Its only responsibility is the terminal record mutation and `tx.WriteRecord`:
+set status and terminal outcome, set `FinishedAt` and `UpdatedAt` from the
+injected clock, clear the lease, preserve `Reconciled == false`, write, and
+return the record.
+
+Callers retain responsibility for reading the current record, validating the
+transition, obtaining ledger state, and appending events. This lets `Close`
+insert `RUN_CLOSE_FINISHED` before the status event while `Finish` retains its
+exact existing sequence:
+
+```text
+RUN_STATUS_CHANGED -> terminal run.json write -> lease released
+```
+
+Pin that sequence with a regression test, including reason redaction and lease
+release. `Finish` must not delegate to the event-producing `Close`.
+
+#### 5. Implement `Manager.Close` as preflight, sweep, and final transaction
+
+Add to `run.Options` and retain on `Manager`:
+
+```go
+CloseVerifier func(context.Context, domain.LedgerResource) error
+```
+
+The verifier must not return success until actual resource removal has been
+verified. Nil means verified only for the current M1 seam; M2 will install real
+resource-specific verifiers. Verifier code always runs outside store locks.
+
+Use explicit bounds when sanitizing untrusted text:
+
+```go
+reason = redact.RedactBound(reason, domain.MaxTerminalReasonLen)
+closeMessage = redact.RedactBound(err.Error(), domain.MaxEventDetailLen)
+```
+
+##### A. Read-only preflight
+
+Read the durable record, then reject everything possible before the first
+write:
+
+1. Require `outcome.IsValid()` so an unknown outcome cannot fall through
+   `RunOutcome.Status()` as `ERROR`.
+2. Call `ValidateRunTransition(rec.Status, outcome.Status())`. This rejects
+   `CREATED` closes, gives `TERMINAL_IMMUTABLE` for terminal sources, and gives
+   `INVALID_TRANSITION` for cases such as `CANCELLING -> COMPLETED`.
+3. If the durable lease is expired at the manager's injected time, return
+   `LEASE_EXPIRED` with no event, verifier call, removal, or terminal write.
+   Recovery is `Reclaim` followed by `Close`.
+4. Read `resources.json` and call `LedgerCloseOrder`. An invalid set or cycle
+   fails before any write, including before `RUN_CLOSE_STARTED`.
+
+The store's fences remain authoritative because the lease can expire or change
+after this preflight.
+
+##### B. Append `RUN_CLOSE_STARTED`
+
+In one `Store.Mutate` using `rec.Lease`:
+
+1. re-read the record through `tx.ReadRecord`;
+2. revalidate the transition to close the preflight/write race;
+3. obtain `tx.LedgerState`;
+4. append `RUN_CLOSE_STARTED` at `LastSeq+1`.
+
+Use validated fields such as the outcome for detail, not the untrusted reason.
+If this transaction fails, return without invoking the verifier.
+
+##### C. Sweep resources outside the lock
+
+Iterate the precomputed key order and look up each preflight resource by key.
+
+- If `RemovedAt != nil`, skip the entry: no verifier call and no duplicate
+  removal event.
+- Check the context between resources so cancellation stops further external
+  work promptly.
+- Call `CloseVerifier`, or treat a nil verifier as success.
+
+On verified success, call the existing public `RemoveResource` with
+`rec.Lease`, `m.now().UTC()`, `verified=true`, and nil close error. This keeps
+one fenced critical section per resource and preserves verified-removal and
+idempotency behavior.
+
+On verifier failure, record the failure in its own `Mutate` and then continue
+with siblings:
+
+1. re-read the set with `tx.ReadResources`, avoiding a stale whole-set
+   overwrite;
+2. locate the entry by key;
+3. leave `RemovedAt == nil` and `VerifiedRemoved == false`;
+4. set a bounded, redacted `CloseError`;
+5. write with `tx.WriteResources`;
+6. append `LEDGER_RESOURCE_CLOSE_FAILED` in the same critical section.
+
+The close-failed event contains validated/classified fields such as resource
+key and error kind, not the raw verifier message. The redacted message remains
+on the ledger entry. Error-kind mapping is deterministic: preserve
+`*runstore.Error.Kind` and `*domain.RunError.Kind`, map context failures to
+`CANCELLED`/`TIMEOUT`, and otherwise use `COMMAND_FAILED`.
+
+Cancellation or deadline expiry stops the sweep rather than invoking more
+verifiers. Propagate the context failure or the store's classified cancellation
+error and do not write a terminal record. A store failure while recording
+either success or failure also aborts; never write a terminal outcome with
+incomplete evidence.
+
+##### D. Final critical section
+
+After the sweep, use one final `Store.Mutate` with the adopted lease:
+
+1. re-read `current`;
+2. revalidate `current.Status -> outcome.Status()` before appending anything;
+3. read transaction ledger state;
+4. append `RUN_CLOSE_FINISHED`;
+5. append `RUN_STATUS_CHANGED`;
+6. call `finishLocked` to persist the terminal record and release the lease;
+7. return the terminal record only after the final transaction succeeds.
+
+The durable sequence is:
+
+```text
+RUN_CLOSE_STARTED
+LEDGER_RESOURCE_REMOVED and/or LEDGER_RESOURCE_CLOSE_FAILED
+RUN_CLOSE_FINISHED
+RUN_STATUS_CHANGED
+terminal run.json write, lease cleared
+```
+
+`RUN_CLOSE_FINISHED` means the sweep and its evidence persistence finished; it
+does not assert that every resource was removed. Verification failures do not
+overwrite the caller-supplied run outcome. After all outcomes and the terminal
+record are durably written, return the terminal record; unverified resources
+remain visible through unremoved entries, `CloseError`, and close-failed events.
+
+Keep the implementation split into small unexported helpers for close-started,
+close-failure persistence, close-error classification, and terminal
+finalization. Do not add manager-owned filesystem access or a second terminal
+write implementation.
+
+#### 6. Add the manager falsification suite
+
+Extend `internal/run/manager_test.go` using the manually advanced injected
+clock. Seed resources through `runstore`'s public API rather than adding
+test-only product methods to `Manager`. Close any additional store in cleanup
+and retain the documented Windows `TempDir` removal guard.
+
+Required cases:
+
+1. **Zero resources:** exact close-started, close-finished, status-change
+   sequence; terminal outcome and reason; nil lease; `Reconciled == false`.
+2. **Chain:** verifier and removal order exactly `c, b, a`; every entry verified
+   removed with no close error; terminal inspection works.
+3. **Diamond and ties:** verifier order equals `LedgerCloseOrder` across
+   permuted insertion orders.
+4. **Already removed:** no verifier call and no duplicate removal event.
+5. **`Finish` unchanged:** no close events and the original status/terminal
+   ordering remains.
+6. **One verifier failure:** entry remains unremoved and unverified; bounded
+   redacted `CloseError`; one close-failed event; siblings close; terminal
+   record still lands and releases the lease.
+7. **Multiple failures:** every failure is recorded independently and no failed
+   entry is marked removed.
+8. **Failing dependency:** dependents close first and the failure remains
+   durable without dropping either entry's state.
+9. **Cycle:** `INVALID_RECORD`, zero verifier calls and removals, no
+   close-started event, record still `RUNNING` with its lease.
+10. **Invalid requests:** close from `CREATED`, `CANCELLING -> COMPLETED`, and
+    an invalid outcome are all rejected before events.
+11. **Cancellation terminal:** `CANCELLING -> CANCELLED` succeeds with matching
+    status and outcome.
+12. **Lapsed lease:** at the exact expiry boundary return `LEASE_EXPIRED` with
+    no writes or verifier calls; then reclaim and close successfully using the
+    new generation.
+13. **Double close:** the second call returns `TERMINAL_IMMUTABLE` with no more
+    events or verifier calls.
+14. **Concurrent closes:** synchronize through verifier channels; exactly one
+    terminal winner, one classified loser, and one final status transition. Do
+    not overassert one close-started event when both calls passed preflight.
+15. **Stale generation during sweep:** pause a verifier, expire and reclaim from
+    another manager, then release it; the old close is fenced and cannot write
+    terminal state, while the reclaimed manager can resume.
+16. **Reason redaction:** controls, credential-shaped text, and oversized input
+    do not survive unchanged; the reason obeys `MaxTerminalReasonLen`.
+17. **Close-error redaction:** secret-shaped text, controls, and long tails do
+    not survive in `resources.json` or events; the message obeys
+    `MaxEventDetailLen`.
+18. **Cancellation mid-sweep:** early removals stay durable, no close-finished
+    or terminal record appears, and a live retry skips removed entries and
+    completes the rest.
+19. **Failure recording close evidence:** cancellation or store failure at that
+    boundary aborts without a terminal record.
+20. **Store shutdown separation:** `CloseStore` still drains and closes the
+    store without requiring a run ID or writing a run outcome; existing CLI
+    create/inspect tests stay green.
+
+Every channel wait that expects a hook must also select on the operation's
+result channel so a broken fixture fails immediately instead of hanging. No
+sleeps, wall-clock expiry, or unjustified skips.
+
+#### 7. Update governed documentation with the implementation
+
+Add `docs/adr/0006-run-shutdown-path.md` recording:
+
+- `Close` versus `CloseStore` and the shared `finishLocked` decision;
+- unchanged `Finish` audit behavior;
+- outcome/transition/lease/dependency preflight and final revalidation;
+- deterministic ordering and inclusion of removed entries in cycle detection;
+- verification outside locks and one critical section per resource;
+- partial durable progress, resumability, and close-failed audit evidence;
+- terminal event rejection on both append paths;
+- caller outcome versus cleanup evidence and `Reconciled == false` on close.
+
+Rejected alternatives must include `Finish` delegating to `Close`, one
+sweep-wide `Mutate`, verification under the lock, ordering in `runstore`,
+pruning removed entries before cycle validation, dropping failed resources,
+auto-reclaim during close, and multi-coordinator redesign in M1.
+
+Update `README.md` to replace "`Finish` (the one shutdown path)" with the new
+operation distinctions, explain verified resource close and retained close
+errors, and link ADR 0006. Keep its command list limited to create/inspect.
+
+Update this file's M1 as-built section when merged: disambiguate store close
+from run close, mark resource-aware `Manager.Close` landed, remove it from
+"Still open", and leave heartbeat, reconciliation, and remaining CLI commands
+open. Do not claim the full M1 gate is complete after this phase.
+
+No changes are expected to `AGENTS.md` (no new repository rule or public store
+method), `.github/workflows/ci.yml` (existing jobs already cover these
+packages), `go.mod`, or `go.sum`.
+
+#### 8. Falsify the new invariants
+
+Use temporary targeted edits and confirm each probe actually changed the file:
+
+| Probe | Required failing test |
+|---|---|
+| Remove deterministic ready-key ordering | Diamond/tie/permutation tests |
+| Remove cycle detection | Domain and manager cycle tests |
+| Move cycle planning after close-started | Cycle zero-write test |
+| Remove terminal check only from `appendLocked` | Public terminal-append test |
+| Remove terminal check only from `RunTx.AppendEvent` | Transaction terminal-append tests |
+| Mark failed verification as removed | Close-failure ledger tests |
+| Omit the close-failed event | Audit-sequence test |
+| Skip close-error redaction | Secret/control/bounding test |
+| Remove final transition revalidation | Concurrent/transition race test |
+| Allow close after lease expiry | Lapsed-lease zero-write test |
+| Stop skipping removed entries | Retry/no-duplicate-event test |
+| Route `Finish` through close events | Finish-sequence regression test |
+
+Revert probes with targeted edits, never by discarding files containing real
+work, then rerun the affected tests to prove restoration. After every scripted
+or bulk edit immediately run:
+
+```bash
+go build ./...
+go vet ./...
+git diff --numstat
+```
+
+Review numstat for unexpectedly dropped declarations.
+
+#### 9. Run the complete verification matrix
+
+From the repository root:
+
+```bash
+gofmt -l .
+go vet ./...
+go test ./... -count=1
+go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore -count=5
+go test ./internal/arch ./internal/run -count=5
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --timeout 10m
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+```
+
+Static cross-builds:
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+```
+
+Security and whitespace checks:
+
+```bash
+go run github.com/zricethezav/gitleaks/v8@v8.30.1 dir --no-banner --verbose --redact --exit-code 1 --config .gitleaks.toml .
+go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --no-banner --verbose --redact --exit-code 1 --config .gitleaks.toml .
+git diff --check
+```
+
+`gofmt -l .` must be silent. Run `go test ./... -race -count=1` in Linux CI; do
+not claim it ran locally on the Windows machine without a C compiler.
+
+#### 10. Branch, PR, merge, and handoff
+
+1. Confirm a clean tree, configure `git config core.hooksPath .githooks`, and
+   create `feat/m1-run-close`.
+2. Use focused commits: domain ordering, terminal event guard, shared
+   finalization refactor, resource-aware close, and documentation.
+3. Stage named files only after reviewing `git status` and the diff; review
+   `git diff --cached`. Keep the local `HANDOFF.md` ignored and uncommitted.
+4. Open PR `feat(run): single shutdown path with verified resource close`.
+   Include the API rename, exact event order, cleanup-failure semantics,
+   resumability, threat-model limit, falsification evidence, and exact observed
+   verification results including the local race-test limitation.
+5. Require every PR check, including Linux `-race`, then squash-merge without
+   force-push or bypassed hooks.
+6. Fast-forward local `main`, delete the feature branch, verify post-merge CI
+   and secret scanning, confirm a clean tree, and refresh local `HANDOFF.md`
+   with the merge commit and Phase 3 as the next step.
+
+#### Acceptance criteria
+
+Phase 2 is accepted only when:
+
+- illegal close requests and cyclic ledgers write no close-started event;
+- verifier order is deterministic across input permutations;
+- verification never runs under a store lock;
+- only verified removals receive `RemovedAt` and `VerifiedRemoved`;
+- every retained close failure is redacted, bounded, and auditable;
+- partial progress can be retried without duplicate removal events;
+- expired leases require `Reclaim`;
+- `Finish` retains its audit sequence and shares only terminal finalization;
+- normal close leaves `Reconciled == false`;
+- both event append paths reject terminal runs with `TERMINAL_IMMUTABLE`;
+- absent or failed verification is never presented as successful removal;
+- all local and CI checks pass without new dependencies or CI exceptions;
+- documentation distinguishes run shutdown from store shutdown and does not
+  claim Phases 3–4 are complete.
 
 ## 4. Execution detail (your steps, hardened by as-built mechanics)
 

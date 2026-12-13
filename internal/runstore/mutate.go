@@ -108,16 +108,11 @@ func (tx *RunTx) WriteRecord(rec domain.RunRecord) error {
 // AppendEvent appends one event to the ledger. It is the locked half of
 // Store.AppendEvent: the sequence is validated against the transaction's own
 // view of the ledger, so consecutive appends inside one Mutate stay
-// contiguous without re-reading the durable file each time.
+// contiguous without re-reading the durable file each time. A terminal run
+// rejects the append with TERMINAL_IMMUTABLE, including a terminal record
+// written earlier in the same transaction.
 func (tx *RunTx) AppendEvent(e domain.RunEvent) error {
-	if err := tx.store.requireRunRecord(tx.dir, opAppendEvent); err != nil {
-		return err
-	}
-	durable, err := tx.store.durableLease(tx.runID, opAppendEvent)
-	if err != nil {
-		return err
-	}
-	if err := fencedWriteGuard(durable, tx.lease, tx.store.now(), opAppendEvent); err != nil {
+	if err := tx.store.assertEventAppendable(tx.runID, tx.lease, opAppendEvent); err != nil {
 		return err
 	}
 	state, err := tx.ledgerState()

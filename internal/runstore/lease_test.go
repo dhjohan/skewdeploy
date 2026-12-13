@@ -638,7 +638,7 @@ func TestReleaseLeaseOnStartedRunPointsAtTerminalWrite(t *testing.T) {
 	if final.Lease != nil || final.Status != domain.RunStatusCompleted {
 		t.Fatalf("record = %+v, want a terminal record with no lease", final)
 	}
-	requireKind(t, s.AppendEvent(testBackground, testRunID, lease, testEvent(3)), domain.ErrorKindStaleLease)
+	requireKind(t, s.AppendEvent(testBackground, testRunID, lease, testEvent(3)), domain.ErrorKindTerminalImmutable)
 }
 
 // TestLeaseOperationsWithoutLeaseAreNotOwned pins that renewing or releasing

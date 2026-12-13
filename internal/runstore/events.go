@@ -23,6 +23,10 @@ import (
 // reclaimed gets STALE_LEASE instead of appending into a run it no longer
 // owns. Fencing reads the record, which supersedes the earlier stat-only
 // record check: ownership cannot be verified without the stored lease.
+//
+// A terminal run rejects the append with TERMINAL_IMMUTABLE, even when both
+// the durable and presented leases are nil: a terminal record is immutable,
+// and its missing lease must not read as an unleased writer.
 func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lease, e domain.RunEvent) error {
 	ctx = contextOrBackground(ctx) //nolint:contextcheck // nil tolerance is deliberate: a nil context must not panic or silently wait forever
 	if err := s.admit(opAppendEvent); err != nil {
@@ -60,11 +64,7 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lea
 // failure relabelled as append-event. This is the same contract
 // readRecordLocked(id, op) follows.
 func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent, op string) error {
-	rec, err := s.readRecordLocked(id, op)
-	if err != nil {
-		return err
-	}
-	if err := fencedWriteGuard(rec.Lease, lease, s.now(), op); err != nil {
+	if err := s.assertEventAppendable(id, lease, op); err != nil {
 		return err
 	}
 	dir := runDir(id)
@@ -85,6 +85,23 @@ func (s *Store) appendLocked(id string, lease *domain.Lease, e domain.RunEvent, 
 		}
 	}
 	return s.appendLineLocked(dir, line, op)
+}
+
+// assertEventAppendable checks the two append-time fences in one place: a
+// terminal run is closed forever, even when both the durable and presented
+// leases are nil, and a live run still requires the exact fenced lease. The
+// terminal check deliberately precedes the lease guard because terminal
+// records carry no lease, so nil-on-nil would otherwise look like a valid
+// unleased writer.
+func (s *Store) assertEventAppendable(id string, lease *domain.Lease, op string) error {
+	rec, err := s.readRecordLocked(id, op)
+	if err != nil {
+		return err
+	}
+	if rec.Status.IsTerminal() {
+		return newError(domain.ErrorKindTerminalImmutable, op, "a terminal run cannot accept events", nil)
+	}
+	return fencedWriteGuard(rec.Lease, lease, s.now(), op)
 }
 
 // validateEventForAppend classifies one event against the ledger's current

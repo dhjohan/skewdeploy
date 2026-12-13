@@ -370,6 +370,20 @@ func TestValidateRunEventSequence(t *testing.T) {
 		t.Fatalf("ValidateRunEvent: %v", err)
 	}
 
+	closeFailed := valid
+	closeFailed.Type = RunEventResourceCloseFailed
+	if !RunEventResourceCloseFailed.IsValid() {
+		t.Fatal("LEDGER_RESOURCE_CLOSE_FAILED is not a valid event type")
+	}
+	// The wire value is a durable audit surface: appending to a ledger is
+	// irreversible, so a rename would orphan every historical event.
+	if got := string(RunEventResourceCloseFailed); got != "LEDGER_RESOURCE_CLOSE_FAILED" {
+		t.Fatalf("LEDGER_RESOURCE_CLOSE_FAILED wire value = %q, want %q", got, "LEDGER_RESOURCE_CLOSE_FAILED")
+	}
+	if err := ValidateRunEvent(closeFailed, 2); err != nil {
+		t.Fatalf("ValidateRunEvent(close failed): %v", err)
+	}
+
 	var runErr *RunError
 	if err := ValidateRunEvent(valid, 4); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
 		t.Fatalf("non-contiguous sequence = %v, want INVALID_RECORD", err)
@@ -567,6 +581,242 @@ func TestValidateLedgerResourceSet(t *testing.T) {
 	if err := ValidateLedgerResourceSet(overflow); !errors.As(err, &runErr) || runErr.Kind != ErrorKindCaptureLimit {
 		t.Fatalf("over-count = %v, want CAPTURE_LIMIT", err)
 	}
+}
+
+// Shared names for the close-ordering fixtures: the values repeat across the
+// table, the permutation test, and the invalid-set test.
+const (
+	closeOrderTestKind = "test"
+	closeOrderKeyA     = "volume:a"
+	closeOrderKeyB     = "volume:b"
+	closeOrderKeyC     = "volume:c"
+	closeOrderKeyD     = "volume:d"
+	closeOrderKeyM     = "volume:m"
+	closeOrderKeyZ     = "volume:z"
+)
+
+func TestLedgerCloseOrder(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	resource := func(key string, deps ...string) LedgerResource {
+		return LedgerResource{Key: key, Kind: closeOrderTestKind, CreatedAt: now, DependsOn: deps}
+	}
+
+	removedAt := now.Add(time.Minute)
+	removedRoot := resource(closeOrderKeyA)
+	removedRoot.RemovedAt = &removedAt
+	removedRoot.VerifiedRemoved = true
+
+	tests := []struct {
+		name string
+		set  []LedgerResource
+		want []string
+	}{
+		{
+			name: "empty",
+			want: []string{},
+		},
+		{
+			name: "singleton",
+			set:  []LedgerResource{resource(closeOrderKeyA)},
+			want: []string{closeOrderKeyA},
+		},
+		{
+			name: "chain",
+			set: []LedgerResource{
+				resource(closeOrderKeyA),
+				resource(closeOrderKeyB, closeOrderKeyA),
+				resource(closeOrderKeyC, closeOrderKeyB),
+			},
+			want: []string{closeOrderKeyC, closeOrderKeyB, closeOrderKeyA},
+		},
+		{
+			name: "diamond",
+			set: []LedgerResource{
+				resource(closeOrderKeyA),
+				resource(closeOrderKeyB, closeOrderKeyA),
+				resource(closeOrderKeyC, closeOrderKeyA),
+				resource(closeOrderKeyD, closeOrderKeyB, closeOrderKeyC),
+			},
+			want: []string{closeOrderKeyD, closeOrderKeyB, closeOrderKeyC, closeOrderKeyA},
+		},
+		{
+			name: "independent lexical ties",
+			set: []LedgerResource{
+				resource(closeOrderKeyZ),
+				resource(closeOrderKeyA),
+				resource(closeOrderKeyM),
+			},
+			want: []string{closeOrderKeyA, closeOrderKeyM, closeOrderKeyZ},
+		},
+		{
+			name: "already removed entries stay in the graph",
+			set: []LedgerResource{
+				removedRoot,
+				resource(closeOrderKeyB, closeOrderKeyA),
+				resource(closeOrderKeyC, closeOrderKeyB),
+			},
+			want: []string{closeOrderKeyC, closeOrderKeyB, closeOrderKeyA},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := LedgerCloseOrder(tc.set)
+			if err != nil {
+				t.Fatalf("LedgerCloseOrder = %v, want nil", err)
+			}
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("order = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLedgerCloseOrderIgnoresInputPermutation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	resource := func(key string, deps ...string) LedgerResource {
+		return LedgerResource{Key: key, Kind: closeOrderTestKind, CreatedAt: now, DependsOn: deps}
+	}
+
+	sets := [][]LedgerResource{
+		{
+			resource(closeOrderKeyA),
+			resource(closeOrderKeyB, closeOrderKeyA),
+			resource(closeOrderKeyC, closeOrderKeyB),
+		},
+		{
+			resource(closeOrderKeyA),
+			resource(closeOrderKeyB, closeOrderKeyA),
+			resource(closeOrderKeyC, closeOrderKeyA),
+			resource(closeOrderKeyD, closeOrderKeyB, closeOrderKeyC),
+		},
+		{
+			resource(closeOrderKeyZ),
+			resource(closeOrderKeyA),
+			resource(closeOrderKeyM),
+		},
+	}
+	for _, set := range sets {
+		want, err := LedgerCloseOrder(set)
+		if err != nil {
+			t.Fatalf("LedgerCloseOrder = %v, want nil", err)
+		}
+		forEachLedgerPermutation(set, func(permuted []LedgerResource) {
+			got, err := LedgerCloseOrder(permuted)
+			if err != nil {
+				t.Fatalf("LedgerCloseOrder(permuted) = %v, want nil", err)
+			}
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("permuted order = %v, want %v (input %v)", got, want, permuted)
+			}
+		})
+	}
+}
+
+func TestLedgerCloseOrderRejectsInvalidSets(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	resource := func(key string, deps ...string) LedgerResource {
+		return LedgerResource{Key: key, Kind: closeOrderTestKind, CreatedAt: now, DependsOn: deps}
+	}
+
+	removedAt := now.Add(time.Minute)
+	removedCycle := resource(closeOrderKeyA, closeOrderKeyB)
+	removedCycle.RemovedAt = &removedAt
+	removedCycle.VerifiedRemoved = true
+
+	overflow := make([]LedgerResource, MaxResourcesPerRun+1)
+	for i := range overflow {
+		overflow[i] = resource(fmt.Sprintf("volume:%032d", i))
+	}
+
+	tests := []struct {
+		name string
+		set  []LedgerResource
+		kind ErrorKind
+	}{
+		{
+			name: "cycle",
+			set: []LedgerResource{
+				resource(closeOrderKeyA, closeOrderKeyB),
+				resource(closeOrderKeyB, closeOrderKeyA),
+			},
+			kind: ErrorKindInvalidRecord,
+		},
+		{
+			name: "cycle including an already removed entry",
+			set: []LedgerResource{
+				removedCycle,
+				resource(closeOrderKeyB, closeOrderKeyA),
+			},
+			kind: ErrorKindInvalidRecord,
+		},
+		{
+			name: "dangling dependency",
+			set:  []LedgerResource{resource(closeOrderKeyB, closeOrderKeyA)},
+			kind: ErrorKindInvalidRecord,
+		},
+		{
+			name: "duplicate key",
+			set: []LedgerResource{
+				resource(closeOrderKeyA),
+				resource(closeOrderKeyA),
+			},
+			kind: ErrorKindInvalidRecord,
+		},
+		{
+			name: "malformed entry",
+			set:  []LedgerResource{resource("../escape")},
+			kind: ErrorKindInvalidRecord,
+		},
+		{
+			name: "bound overflow",
+			set:  overflow,
+			kind: ErrorKindCaptureLimit,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			order, err := LedgerCloseOrder(tc.set)
+			if order != nil {
+				t.Fatalf("order = %v, want no usable order", order)
+			}
+			var runErr *RunError
+			if !errors.As(err, &runErr) || runErr.Kind != tc.kind {
+				t.Fatalf("LedgerCloseOrder = %v, want %s", err, tc.kind)
+			}
+		})
+	}
+}
+
+// forEachLedgerPermutation visits every ordering of set. The set is small
+// enough that exhaustive permutation is cheaper than trusting one fixture
+// order to catch map- or input-order dependence.
+func forEachLedgerPermutation(set []LedgerResource, visit func([]LedgerResource)) {
+	items := append([]LedgerResource(nil), set...)
+	var walk func(int)
+	walk = func(i int) {
+		if i == len(items) {
+			visit(append([]LedgerResource(nil), items...))
+			return
+		}
+		for j := i; j < len(items); j++ {
+			items[i], items[j] = items[j], items[i]
+			walk(i + 1)
+			items[i], items[j] = items[j], items[i]
+		}
+	}
+	walk(0)
 }
 
 func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {

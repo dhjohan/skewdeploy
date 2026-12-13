@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -291,4 +292,155 @@ func TestReadEventsEmptyRunDir(t *testing.T) {
 	}
 	_, err = s.ReadEvents(testBackground, other)
 	requireKind(t, err, domain.ErrorKindRecordNotFound)
+}
+
+func TestAppendEventRejectsTerminalRunClosed(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	id := testRunID
+	lease := acquireTestLease(t, s, id)
+	running := runningRecord(testRecord(t, id))
+	if err := s.WriteRecord(testBackground, id, lease, running); err != nil {
+		t.Fatalf("WriteRecord(RUNNING) = %v, want nil", err)
+	}
+	terminal := terminalRecord(running, running.UpdatedAt.Add(time.Minute))
+	if err := s.WriteRecord(testBackground, id, lease, terminal); err != nil {
+		t.Fatalf("WriteRecord(terminal) = %v, want nil", err)
+	}
+
+	before := readRunFile(t, s, eventsFileName)
+	err := s.AppendEvent(testBackground, id, nil, testEvent(2))
+	requireStoreError(t, err, domain.ErrorKindTerminalImmutable, "runstore append-event")
+	after := readRunFile(t, s, eventsFileName)
+	if string(after) != string(before) {
+		t.Fatalf("terminal append changed the event ledger")
+	}
+	events, err := s.ReadEvents(testBackground, id)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	if len(events) != 1 || events[0].Seq != 1 {
+		t.Fatalf("events = %+v, want only the lease-acquire event", events)
+	}
+}
+
+func TestAppendEventRejectsTerminalRecordWrittenInSameTransaction(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	id := testRunID
+	lease := acquireTestLease(t, s, id)
+
+	err := s.Mutate(testBackground, id, lease, func(tx *RunTx) error {
+		current, err := tx.ReadRecord()
+		if err != nil {
+			return err
+		}
+		running := runningRecord(current)
+		if err := tx.WriteRecord(running); err != nil {
+			return err
+		}
+		terminal := terminalRecord(running, running.UpdatedAt.Add(time.Minute))
+		if err := tx.WriteRecord(terminal); err != nil {
+			return err
+		}
+		return tx.AppendEvent(testEvent(2))
+	})
+	requireStoreError(t, err, domain.ErrorKindTerminalImmutable, "runstore append-event")
+
+	events, err := s.ReadEvents(testBackground, id)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	if len(events) != 1 || events[0].Seq != 1 {
+		t.Fatalf("events = %+v, want only the lease-acquire event", events)
+	}
+}
+
+func TestAppendEventRejectsTerminalRunClosedWithinTransaction(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	id := testRunID
+	lease := acquireTestLease(t, s, id)
+	running := runningRecord(testRecord(t, id))
+	if err := s.WriteRecord(testBackground, id, lease, running); err != nil {
+		t.Fatalf("WriteRecord(RUNNING) = %v, want nil", err)
+	}
+	terminal := terminalRecord(running, running.UpdatedAt.Add(time.Minute))
+	if err := s.WriteRecord(testBackground, id, lease, terminal); err != nil {
+		t.Fatalf("WriteRecord(terminal) = %v, want nil", err)
+	}
+
+	before := readRunFile(t, s, eventsFileName)
+	err := s.Mutate(testBackground, id, nil, func(tx *RunTx) error {
+		return tx.AppendEvent(testEvent(2))
+	})
+	requireStoreError(t, err, domain.ErrorKindTerminalImmutable, "runstore append-event")
+	if after := readRunFile(t, s, eventsFileName); string(after) != string(before) {
+		t.Fatal("terminal append changed the event ledger")
+	}
+}
+
+func TestAppendEventAllowsContiguousPreterminalTransactionEvents(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	id := testRunID
+	lease := acquireTestLease(t, s, id)
+	err := s.Mutate(testBackground, id, lease, func(tx *RunTx) error {
+		for seq := uint64(2); seq <= 3; seq++ {
+			if err := tx.AppendEvent(testEvent(seq)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Mutate = %v, want nil", err)
+	}
+	events, err := s.ReadEvents(testBackground, id)
+	if err != nil {
+		t.Fatalf("ReadEvents = %v, want nil", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("len(events) = %d, want 3", len(events))
+	}
+	for i, event := range events {
+		if event.Seq != uint64(i+1) {
+			t.Fatalf("events[%d].Seq = %d, want %d", i, event.Seq, i+1)
+		}
+	}
+}
+
+func terminalRecord(rec domain.RunRecord, finishedAt time.Time) domain.RunRecord {
+	out := rec
+	out.Status = domain.RunStatusCompleted
+	out.Lease = nil
+	out.UpdatedAt = finishedAt
+	out.Terminal = &domain.TerminalRecord{
+		Outcome:    domain.RunOutcomeCompleted,
+		FinishedAt: finishedAt,
+		Reason:     "done",
+	}
+	return out
+}
+
+func requireStoreError(t *testing.T, err error, kind domain.ErrorKind, op string) {
+	t.Helper()
+	var storeErr *Error
+	if !errors.As(err, &storeErr) {
+		t.Fatalf("err = %T (%v), want *Error", err, err)
+	}
+	if storeErr.Kind != kind {
+		t.Fatalf("kind = %q, want %q (err=%v)", storeErr.Kind, kind, err)
+	}
+	if storeErr.Op != op {
+		t.Fatalf("op = %q, want %q (err=%v)", storeErr.Op, op, err)
+	}
 }
