@@ -62,6 +62,275 @@ func seedResource(t *testing.T, peer *runstore.Store, lease *domain.Lease, key s
 	}
 }
 
+// rewriteResourceKind re-records one ledger entry through the peer store, the
+// way a same-lease writer outside the close sweep changes the durable set. It
+// is the single tamper primitive the final resource-set postconditions must
+// catch, whatever key it is aimed at.
+func rewriteResourceKind(ctx context.Context, t *testing.T, peer *runstore.Store, lease *domain.Lease, key, kind string) {
+	t.Helper()
+	err := peer.Mutate(ctx, testRunID, lease, func(tx *runstore.RunTx) error {
+		set, err := tx.ReadResources()
+		if err != nil {
+			return err
+		}
+		found := false
+		for i := range set {
+			if set[i].Key != key {
+				continue
+			}
+			set[i].Kind = kind
+			found = true
+			break
+		}
+		if !found {
+			return errors.New("resource not found: " + key)
+		}
+		return tx.WriteResources(set)
+	})
+	if err != nil {
+		t.Fatalf("rewrite %s = %v, want nil", key, err)
+	}
+}
+
+func TestCloseRejectsResourceSetChangeBeforeTerminalWrite(t *testing.T) {
+	now := testNow()
+	var peer *runstore.Store
+	var lease *domain.Lease
+	var added int32
+	m, root := newTestManagerWithOptions(t, &now, run.Options{
+		CloseVerifier: func(ctx context.Context, res domain.LedgerResource) error {
+			if res.Key == closeKeyA && atomic.AddInt32(&added, 1) == 1 && peer != nil {
+				return peer.AddResource(ctx, testRunID, lease, domain.LedgerResource{
+					Key:       closeKeyB,
+					Kind:      closeKind,
+					CreatedAt: testNow(),
+				})
+			}
+			return nil
+		},
+	})
+	lease = startTestRun(t, m)
+	peer = openPeer(t, root, &now)
+	seedResource(t, peer, lease, closeKeyA)
+
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindInvalidRecord)
+
+	insp := inspectRun(t, m)
+	if insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING after the resource set changed", insp.Report.Status)
+	}
+	if insp.Report.Terminal != nil {
+		t.Fatalf("terminal = %+v, want nil", insp.Report.Terminal)
+	}
+	if got := countEvents(insp.Events, domain.RunEventCloseFinished); got != 0 {
+		t.Fatalf("close-finished events = %d, want 0", got)
+	}
+	set, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	if got := len(set); got != 2 {
+		t.Fatalf("resource count = %d, want the original resource plus the concurrent addition", got)
+	}
+
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "retry"); err != nil {
+		t.Fatalf("retry Close = %v, want nil", err)
+	}
+	// The retry is a complete close over the widened set: the added resource is
+	// swept too, and the terminal record asserts the caller's outcome.
+	insp = inspectRun(t, m)
+	if insp.Report.Status != domain.RunStatusCompleted {
+		t.Fatalf("status after retry = %s, want COMPLETED", insp.Report.Status)
+	}
+	if got := countEvents(insp.Events, domain.RunEventCloseFinished); got != 1 {
+		t.Fatalf("close-finished events = %d, want exactly 1 after the retry", got)
+	}
+	final, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	for _, res := range final {
+		if res.RemovedAt == nil || !res.VerifiedRemoved || res.CloseError != nil {
+			t.Fatalf("resource %q = %+v, want a verified removal with no close error after the retry", res.Key, res)
+		}
+	}
+	for _, key := range []string{closeKeyA, closeKeyB} {
+		if got := countRemovalEvents(insp.Events, key); got != 1 {
+			t.Fatalf("removal events for %s = %d, want exactly 1 (no duplicate sweep)", key, got)
+		}
+	}
+}
+
+// TestCloseRejectsUnmanagedResourceChangeDuringSweep covers the path a
+// key-membership check cannot see: an entry the sweep already moved past (or
+// never touched) is edited by a same-lease writer during the sweep. The close
+// must refuse to terminalize rather than treat a set it no longer recognizes
+// as the set it planned from.
+func TestCloseRejectsUnmanagedResourceChangeDuringSweep(t *testing.T) {
+	now := testNow()
+	var peer *runstore.Store
+	var lease *domain.Lease
+	m, root := newTestManagerWithOptions(t, &now, run.Options{
+		CloseVerifier: func(ctx context.Context, res domain.LedgerResource) error {
+			// The sweep reaches volume:b first (volume:a is already removed and
+			// skipped), so tampering with volume:a here edits an entry that is
+			// in no managed set at all: pure set drift, not a close outcome.
+			if res.Key == closeKeyB && peer != nil {
+				rewriteResourceKind(ctx, t, peer, lease, closeKeyA, "network")
+			}
+			return nil
+		},
+	})
+	lease = startTestRun(t, m)
+	peer = openPeer(t, root, &now)
+	seedResource(t, peer, lease, closeKeyA)
+	seedResource(t, peer, lease, closeKeyB)
+	if err := peer.RemoveResource(testBackground, testRunID, lease, closeKeyA,
+		testNow().Add(time.Minute), true, nil); err != nil {
+		t.Fatalf("RemoveResource(%s) = %v, want nil", closeKeyA, err)
+	}
+
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindInvalidRecord)
+
+	insp := inspectRun(t, m)
+	if insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING after an unmanaged entry changed", insp.Report.Status)
+	}
+	if insp.Report.Terminal != nil {
+		t.Fatalf("terminal = %+v, want nil", insp.Report.Terminal)
+	}
+	if got := countEvents(insp.Events, domain.RunEventCloseFinished); got != 0 {
+		t.Fatalf("close-finished events = %d, want 0", got)
+	}
+	set, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	if got := len(set); got != 2 {
+		t.Fatalf("resource count = %d, want the same 2 entries (nothing added or dropped)", got)
+	}
+	if res := resourceByKey(t, set, closeKeyA); res.Kind != "network" {
+		t.Fatalf("kind = %q, want the rewriter's tampered kind preserved as durable evidence", res.Kind)
+	}
+}
+
+// TestCloseRejectsManagedResourceTamperingBeforeTerminalWrite is the review
+// finding's case: an entry the sweep itself removed is edited afterwards by
+// another same-lease writer. Key membership in a managed set is not a
+// postcondition, so the close must reject the final state instead of
+// terminalizing a set the sweep can no longer vouch for.
+func TestCloseRejectsManagedResourceTamperingBeforeTerminalWrite(t *testing.T) {
+	now := testNow()
+	var peer *runstore.Store
+	var lease *domain.Lease
+	m, root := newTestManagerWithOptions(t, &now, run.Options{
+		CloseVerifier: func(ctx context.Context, res domain.LedgerResource) error {
+			// volume:a is swept and removed before volume:b is verified, so
+			// editing volume:a here edits an entry the sweep already closed.
+			if res.Key == closeKeyB && peer != nil {
+				rewriteResourceKind(ctx, t, peer, lease, closeKeyA, "network")
+			}
+			return nil
+		},
+	})
+	lease = startTestRun(t, m)
+	peer = openPeer(t, root, &now)
+	seedResource(t, peer, lease, closeKeyA)
+	seedResource(t, peer, lease, closeKeyB)
+
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindInvalidRecord)
+
+	insp := inspectRun(t, m)
+	if insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING after a managed entry was tampered with", insp.Report.Status)
+	}
+	if insp.Report.Terminal != nil {
+		t.Fatalf("terminal = %+v, want nil", insp.Report.Terminal)
+	}
+	if got := countEvents(insp.Events, domain.RunEventCloseFinished); got != 0 {
+		t.Fatalf("close-finished events = %d, want 0", got)
+	}
+	set, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	tampered := resourceByKey(t, set, closeKeyA)
+	if tampered.Kind != "network" {
+		t.Fatalf("kind = %q, want the tampered kind kept durable", tampered.Kind)
+	}
+	if tampered.RemovedAt == nil {
+		t.Fatalf("entry = %+v, want the sweep's removal to stay durable (the tamper is evidence, not an undo)", tampered)
+	}
+
+	// The retry takes a fresh preflight: the tampered-but-removed entry is now
+	// part of the snapshot, so the close can finish.
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "retry"); err != nil {
+		t.Fatalf("retry Close = %v, want nil", err)
+	}
+	after, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	for _, res := range after {
+		if res.RemovedAt == nil {
+			t.Fatalf("resource %q = %+v, want removed after the retry", res.Key, res)
+		}
+	}
+	if got := countEvents(inspectRun(t, m).Events, domain.RunEventCloseFinished); got != 1 {
+		t.Fatalf("close-finished events = %d, want 1 after the retry", got)
+	}
+}
+
+// TestCloseTreatsConcurrentRemovalAsRemoved covers the one postcondition a
+// failed verification must accept: the entry was already removed by another
+// holder by the time the failure was recorded. The resource is gone, so the
+// sweep must report a verified removal rather than invent a failure for it, and
+// no close-failed event may be written for a resource that no longer exists.
+func TestCloseTreatsConcurrentRemovalAsRemoved(t *testing.T) {
+	now := testNow()
+	var peer *runstore.Store
+	var lease *domain.Lease
+	var failed int32
+	m, root := newTestManagerWithOptions(t, &now, run.Options{
+		CloseVerifier: func(ctx context.Context, res domain.LedgerResource) error {
+			if res.Key == closeKeyA && peer != nil && atomic.AddInt32(&failed, 1) == 1 {
+				if err := peer.RemoveResource(ctx, testRunID, lease, closeKeyA,
+					testNow().Add(time.Minute), true, nil); err != nil {
+					t.Fatalf("peer RemoveResource = %v, want nil", err)
+				}
+				return errors.New("verifier lost the race")
+			}
+			return nil
+		},
+	})
+	lease = startTestRun(t, m)
+	peer = openPeer(t, root, &now)
+	seedResource(t, peer, lease, closeKeyA)
+
+	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	if err != nil {
+		t.Fatalf("Close = %v, want nil (the entry ended verified-removed)", err)
+	}
+	if closed.Status != domain.RunStatusCompleted {
+		t.Fatalf("status = %s, want COMPLETED", closed.Status)
+	}
+	set, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	res := resourceByKey(t, set, closeKeyA)
+	if res.RemovedAt == nil || !res.VerifiedRemoved || res.CloseError != nil {
+		t.Fatalf("resource = %+v, want a verified removal with no close error", res)
+	}
+	insp := inspectRun(t, m)
+	if got := countEvents(insp.Events, domain.RunEventResourceCloseFailed); got != 0 {
+		t.Fatalf("close-failed events = %d, want 0 for a resource that was already removed", got)
+	}
+}
+
 // inspectRun reads the run's record and retained events.
 func inspectRun(t *testing.T, m *run.Manager) run.Inspection {
 	t.Helper()
@@ -904,10 +1173,12 @@ func TestCloseRevalidatesFinalTransition(t *testing.T) {
 	}
 }
 
-func TestCloseNilContextDoesNotPanic(t *testing.T) {
+func TestCloseNilContextIsClassified(t *testing.T) {
 	now := testNow()
+	var calls int32
 	m, root := newTestManagerWithOptions(t, &now, run.Options{
 		CloseVerifier: func(context.Context, domain.LedgerResource) error {
+			atomic.AddInt32(&calls, 1)
 			return nil
 		},
 	})
@@ -916,8 +1187,25 @@ func TestCloseNilContextDoesNotPanic(t *testing.T) {
 	seedResource(t, peer, lease, closeKeyA)
 
 	var nilContext context.Context
-	if _, err := m.Close(nilContext, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close(nil context) = %v, want nil", err)
+	_, err := m.Close(nilContext, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindInvalidRecord)
+	if calls != 0 {
+		t.Fatalf("verifier calls = %d, want 0 for a missing context", calls)
+	}
+	// The rejection precedes the whole shutdown path: no close-started event,
+	// no removal, no terminal record, and a run that can still be closed.
+	insp := inspectRun(t, m)
+	if got := countEvents(insp.Events, domain.RunEventCloseStarted); got != 0 {
+		t.Fatalf("close-started events = %d, want 0", got)
+	}
+	if insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING", insp.Report.Status)
+	}
+	if insp.Report.Terminal != nil {
+		t.Fatalf("terminal = %+v, want nil", insp.Report.Terminal)
+	}
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
+		t.Fatalf("Close with a context = %v, want nil", err)
 	}
 }
 
