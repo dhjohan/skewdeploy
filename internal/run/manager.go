@@ -1,11 +1,13 @@
 // Package run owns the M1 run lifecycle on top of the durable store: create,
-// start, heartbeat, finish, reclaim, and inspect. It owns no filesystem or
+// start, heartbeat, run, finish, reclaim, and inspect. It owns no filesystem or
 // process code of its own: every durable effect goes through runstore, and
 // every lifecycle rule comes from domain.
 //
-// A Manager is cheap to construct once per command invocation, because nothing
-// lifecycle-critical lives in memory. The durable record and the event ledger
-// are the state; the manager is the code that moves a run between them.
+// Heartbeat is the single renewal; Run is the loop that keeps a live run's
+// lease renewed while the caller does its work. A Manager is cheap to construct
+// once per command invocation, because nothing lifecycle-critical lives in
+// memory. The durable record and the event ledger are the state; the manager is
+// the code that moves a run between them.
 package run
 
 import (
@@ -21,8 +23,8 @@ import (
 
 // DefaultLeaseTTL is the lease lifetime a Manager acquires and renews. A
 // crashed holder stops fencing other writers this long after its last
-// heartbeat. Heartbeats here are driven on demand rather than on a timer, so
-// the TTL is the recovery latency an operator should expect after a crash.
+// heartbeat. Heartbeat renews on demand and Run renews on a timer, so the TTL
+// is also the recovery latency an operator should expect after a crash.
 const DefaultLeaseTTL = 30 * time.Second
 
 // Options configures a Manager.
@@ -43,15 +45,34 @@ type Options struct {
 	// verified, which is the M1 seam: M2 installs real resource-specific
 	// verifiers. It always runs outside store locks.
 	CloseVerifier func(context.Context, domain.LedgerResource) error
+	// HeartbeatInterval is the lease renewal rhythm Run uses. Zero means a
+	// third of LeaseTTL, which keeps each renewal well inside the slot the
+	// lease grants. A non-zero interval must be below LeaseTTL: an interval at
+	// or beyond the TTL lets the lease lapse before the next renewal, so it is
+	// a misconfiguration rather than a slow loop.
+	HeartbeatInterval time.Duration
+	// HeartbeatGate bounds Run's wait between renewals. It blocks until the
+	// next renewal is due and returns the context's error when the caller
+	// ends the wait. Nil means the real clock, which waits one
+	// HeartbeatInterval on a ticker.
+	//
+	// It is a seam rather than a hook: tests replace it with a handshake that
+	// reports "the loop is parked, nothing in flight" and then lets a renewal
+	// through on demand, so a test drives exactly the renewal it means to
+	// assert without ever sleeping or racing an in-flight write.
+	HeartbeatGate func(ctx context.Context) error
 }
 
 // Manager drives run lifecycles against a durable store.
 type Manager struct {
-	store  *runstore.Store
-	now    func() time.Time
-	holder string
-	ttl    time.Duration
-	verify func(context.Context, domain.LedgerResource) error
+	store     *runstore.Store
+	now       func() time.Time
+	holder    string
+	ttl       time.Duration
+	interval  time.Duration
+	verify    func(context.Context, domain.LedgerResource) error
+	gate      func(context.Context) error
+	newTicker func(time.Duration) (<-chan time.Time, func())
 }
 
 // OpenManager opens the durable state root and returns a Manager over it.
@@ -77,13 +98,30 @@ func NewManager(store *runstore.Store, opts Options) *Manager {
 	if ttl <= 0 {
 		ttl = DefaultLeaseTTL
 	}
-	return &Manager{store: store, now: now, holder: holder, ttl: ttl, verify: opts.CloseVerifier}
+	interval := opts.HeartbeatInterval
+	if interval < 0 {
+		interval = 0
+	}
+	return &Manager{
+		store:    store,
+		now:      now,
+		holder:   holder,
+		ttl:      ttl,
+		interval: interval,
+		verify:   opts.CloseVerifier,
+		gate:     opts.HeartbeatGate,
+		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
+			t := time.NewTicker(d)
+			return t.C, t.Stop
+		},
+	}
 }
 
 // Stable operation names and diagnostics for classified manager failures.
 const (
 	opRunClose               = "run close"
 	opRunFinish              = "run finish"
+	opRunHeartbeat           = "run heartbeat"
 	detailResourceSetChanged = "resource set changed during close"
 )
 
@@ -237,13 +275,155 @@ func (m *Manager) Start(ctx context.Context, runID string) (domain.RunRecord, er
 
 // Heartbeat renews the run's current lease. An unleased run, a run whose
 // lease lapsed, or a run reclaimed by another holder is a classified failure,
-// never a silent renewal.
+// never a silent renewal. It is the single renewal; Run is the loop built on
+// the same store operation for a run the caller is actively working.
 func (m *Manager) Heartbeat(ctx context.Context, runID string) error {
 	rec, err := m.store.ReadRecord(ctx, runID)
 	if err != nil {
 		return err
 	}
 	return m.store.Heartbeat(ctx, runID, rec.Lease, m.ttl)
+}
+
+// RunSummary is what a completed heartbeat loop did. It carries no durable
+// state of its own: the store is the authority for the lease the loop renewed,
+// and this only reports how many renewals the loop committed and the span it
+// covered, both measured with the manager's injected clock.
+type RunSummary struct {
+	RunID     string
+	Renewals  int
+	StartedAt time.Time
+	StoppedAt time.Time
+}
+
+// Run keeps a live run's lease renewed until something stops it, so a caller
+// can hold a run for the length of its work without hand-driving renewals. It
+// renews once immediately, then once per interval, waiting between renewals on
+// the configured gate.
+//
+// Run never returns nil on a lost lease. Every exit is a classified error and
+// the kind names the reason the loop ended, because a caller that ignored a
+// silent nil would believe its run is still owned when it is not:
+//
+//   - the caller cancelling ctx is CANCELLED, and ctx exceeding its deadline
+//     is TIMEOUT;
+//   - a lapsed lease is LEASE_EXPIRED, and a run reclaimed by another holder
+//     is STALE_LEASE — the loop never spins on a lease it no longer owns;
+//   - a run another path terminalized is TERMINAL_IMMUTABLE;
+//   - a store shut down underneath the loop is STORE_CLOSED.
+//
+// The request is validated before the first renewal, so a nil context, a
+// terminal run, an unleased run, or an interval at or beyond the lease TTL
+// writes nothing and invokes no renewal. An interrupted loop leaves the
+// durable lease exactly as it was, so restarting Run resumes the run after
+// Reclaim.
+func (m *Manager) Run(ctx context.Context, runID string) (RunSummary, error) {
+	if ctx == nil {
+		return RunSummary{}, &domain.RunError{
+			Kind:   domain.ErrorKindInvalidRecord,
+			Op:     opRunHeartbeat,
+			Detail: "context is required",
+		}
+	}
+	summary := RunSummary{RunID: runID, StartedAt: m.now().UTC()}
+	rec, err := m.store.ReadRecord(ctx, runID)
+	if err != nil {
+		return summary.withStop(m.now()), err
+	}
+	if err := validateRunRequest(rec, opRunHeartbeat); err != nil {
+		return summary.withStop(m.now()), err
+	}
+	interval, err := m.heartbeatInterval()
+	if err != nil {
+		return summary.withStop(m.now()), err
+	}
+	// The lease the preflight read is presented on every renewal: identity and
+	// generation are what the fence compares, and neither changes while this
+	// holder owns the run.
+	lease := rec.Lease
+	wait := m.heartbeatGate(interval)
+	defer wait.stop()
+
+	for {
+		if err := m.store.Heartbeat(ctx, runID, lease, m.ttl); err != nil {
+			return summary.withStop(m.now()), err
+		}
+		summary.Renewals++
+		if err := wait.next(ctx); err != nil {
+			return summary.withStop(m.now()), classifyContextFailure(opRunHeartbeat, err)
+		}
+	}
+}
+
+// heartbeatWait is one loop's pause between renewals: a function that blocks
+// until the next renewal is due, and a release for the pause's resources.
+type heartbeatWait struct {
+	next func(ctx context.Context) error
+	stop func()
+}
+
+// heartbeatGate builds the loop's pause from Options. An injected gate is used
+// as given; otherwise one ticker is created for the loop's whole life, because
+// an interval is a period and a fresh ticker per iteration would drift.
+func (m *Manager) heartbeatGate(interval time.Duration) heartbeatWait {
+	if m.gate != nil {
+		return heartbeatWait{next: m.gate, stop: func() {}}
+	}
+	ticks, stop := m.newTicker(interval)
+	return heartbeatWait{
+		next: func(ctx context.Context) error {
+			select {
+			case <-ticks:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		stop: stop,
+	}
+}
+
+// withStop stamps the loop's exit time. The clock is the manager's injected
+// one, so a caller that advances it sees the span it drove.
+func (s RunSummary) withStop(now time.Time) RunSummary {
+	s.StoppedAt = now
+	return s
+}
+
+// validateRunRequest rejects starting a heartbeat loop against a run that has
+// no lease to renew: a terminal run has already released its lease, and an
+// unleased run never acquired one. Both are classified failures rather than a
+// loop that immediately exhausts itself against the store.
+func validateRunRequest(current domain.RunRecord, op string) error {
+	if current.Status.IsTerminal() {
+		return &domain.RunError{Kind: domain.ErrorKindTerminalImmutable, Op: op, Detail: "a terminal run has no lease to renew"}
+	}
+	if current.Lease == nil {
+		return &domain.RunError{Kind: domain.ErrorKindLeaseNotOwned, Op: op, Detail: "run has no lease to renew"}
+	}
+	return nil
+}
+
+// heartbeatInterval resolves the loop interval from Options and the lease TTL.
+// Zero means a third of the TTL; a configured value must sit inside the slot,
+// so a caller cannot configure a loop that lets its own lease lapse. A TTL too
+// short to be divided into thirds is refused rather than silently becoming a
+// zero interval, which would panic the ticker instead of failing classified.
+func (m *Manager) heartbeatInterval() (time.Duration, error) {
+	refuse := func(detail string) (time.Duration, error) {
+		return 0, &domain.RunError{Kind: domain.ErrorKindInvalidLease, Op: opRunHeartbeat, Detail: detail}
+	}
+	if m.interval > 0 {
+		if m.interval >= m.ttl {
+			return refuse("heartbeat interval must be below the lease TTL")
+		}
+		return m.interval, nil
+	}
+	interval := m.ttl / 3
+	if interval <= 0 {
+		return refuse("the lease TTL is too short to renew")
+	}
+	return interval, nil
 }
 
 // validateTerminalRequest rejects a terminal request before anything is
