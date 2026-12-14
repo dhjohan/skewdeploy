@@ -93,7 +93,8 @@ comes from the store's injected clock.
 `Finish` (the terminal-only lifecycle write, which also releases the lease),
 `Close` (resource-aware run shutdown), `CloseStore` (store shutdown),
 `Reclaim` (crash recovery: new generation plus ledger repair in one critical
-section), and `Inspect` (record, retained events, and a derived
+section), `Run` (the heartbeat loop that holds a live run's lease while the
+caller does its work), and `Inspect` (record, retained events, and a derived
 `NONE`/`ACTIVE`/`EXPIRED` lease state). Nothing lifecycle-critical lives in
 memory — the durable record and ledger are the state — so one manager per
 command invocation is enough.
@@ -111,6 +112,16 @@ entry against its preflight identity and the allowed close outcome, reject the
 terminal write if any entry was added, dropped, or left in a state the sweep
 cannot vouch for, and record the terminal outcome.
 `Finish` keeps its narrower audit sequence and does not run the sweep.
+
+`Run` holds a live run's lease while the caller does its work: it renews once
+immediately and then on `HeartbeatInterval` (a third of the lease TTL by
+default), and it never returns nil on a lost lease. Every exit is a classified
+error that names the reason the loop ended — the caller's cancellation or
+deadline, a lapsed or fenced lease, a run another path terminalized, or a store
+closed underneath it — so a caller that ignores the result cannot believe a run
+is still owned when it is not. An interrupted loop leaves the durable lease
+untouched, so `Reclaim` followed by `Run` resumes the run.
+`Heartbeat` remains the single on-demand renewal.
 
 Every resource a run creates is recorded before it exists. `resources.json`
 holds the bounded per-run resource set — one atomically replaced whole-set
@@ -136,7 +147,7 @@ skewdeploy run inspect RUN_ID [--state-root DIR]
 
 No run performs migration work or emits a compatibility verdict yet.
 
-The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), and [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md).
+The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md).
 
 ## Roadmap summary
 
