@@ -357,7 +357,7 @@ func TestRunStopsWhenAnotherHolderReclaims(t *testing.T) {
 		t.Fatalf("generation = %d, want 1", lease.Generation)
 	}
 	peer := openPeer(t, root, &now)
-	other := openManagerOn(t, root, &now, "holder-2", run.Options{LeaseTTL: time.Hour})
+	other := openManagerOn(t, root, &now, run.Options{LeaseTTL: time.Hour})
 
 	out := runLoop(t, m, testBackground)
 
@@ -456,7 +456,7 @@ func TestRunIsResumableAfterReclaim(t *testing.T) {
 	hs := newHandshake()
 	m, root := newTestManagerWithOptions(t, &now, run.Options{HeartbeatGate: hs.gate})
 	startTestRun(t, m)
-	other := openManagerOn(t, root, &now, "holder-2", run.Options{})
+	other := openManagerOn(t, root, &now, run.Options{})
 
 	out := runLoop(t, m, testBackground)
 	hs.awaitPark(t)

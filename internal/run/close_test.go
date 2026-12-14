@@ -920,7 +920,7 @@ func TestCloseStaleGenerationDuringSweep(t *testing.T) {
 	lease := startTestRun(t, m1)
 	peer := openPeer(t, root, &now)
 	seedResource(t, peer, lease, closeKeyA)
-	m2 := openManagerOn(t, root, &now, "holder-2", run.Options{})
+	m2 := openManagerOn(t, root, &now, run.Options{})
 
 	done := make(chan error, 1)
 	go func() {
