@@ -18,6 +18,14 @@ var testBackground = context.Background()
 
 const testRunID = "run-0001-abcd"
 
+// Holder names for the two managers a test opens on one state root: the
+// primary holder owns the run, the secondary is the other process that
+// reclaims, reconciles, or races it.
+const (
+	testHolderPrimary   = "holder-1"
+	testHolderSecondary = "holder-2"
+)
+
 // newTestManager opens a manager on a fresh state root with an injected,
 // manually advanced clock shared by the manager and the store.
 func newTestManager(t *testing.T, now *time.Time) (*run.Manager, string) {
@@ -32,7 +40,7 @@ func newTestManagerWithOptions(t *testing.T, now *time.Time, opts run.Options) (
 	root := t.TempDir()
 	opts.Now = func() time.Time { return *now }
 	if opts.HolderID == "" {
-		opts.HolderID = "holder-1"
+		opts.HolderID = testHolderPrimary
 	}
 	if opts.LeaseTTL == 0 {
 		opts.LeaseTTL = time.Hour
@@ -52,18 +60,19 @@ func newTestManagerWithOptions(t *testing.T, now *time.Time, opts run.Options) (
 	return m, root
 }
 
-// openManagerOn opens another manager on an existing state root, for tests
-// that need a second holder (reclaim, stale-generation fencing).
-func openManagerOn(t *testing.T, root string, now *time.Time, holder string, opts run.Options) *run.Manager {
+// openManagerOn opens another manager on an existing state root as the
+// secondary holder, for tests that need a second process (reclaim,
+// stale-generation fencing, racing callers).
+func openManagerOn(t *testing.T, root string, now *time.Time, opts run.Options) *run.Manager {
 	t.Helper()
 	opts.Now = func() time.Time { return *now }
-	opts.HolderID = holder
+	opts.HolderID = testHolderSecondary
 	if opts.LeaseTTL == 0 {
 		opts.LeaseTTL = time.Hour
 	}
 	m, err := run.OpenManager(root, opts)
 	if err != nil {
-		t.Fatalf("OpenManager(%s) = %v, want nil", holder, err)
+		t.Fatalf("OpenManager(%s) = %v, want nil", opts.HolderID, err)
 	}
 	t.Cleanup(func() { _ = m.CloseStore(testBackground) })
 	return m
@@ -380,7 +389,7 @@ func TestCrashRecoveryEndToEnd(t *testing.T) {
 
 	m2, err := run.OpenManager(root, run.Options{
 		Now:      func() time.Time { return now },
-		HolderID: "holder-2",
+		HolderID: testHolderSecondary,
 		LeaseTTL: time.Hour,
 	})
 	if err != nil {
@@ -398,7 +407,7 @@ func TestCrashRecoveryEndToEnd(t *testing.T) {
 	if repair.TruncatedBytes == 0 {
 		t.Fatalf("repair = %+v, want the torn tail reported as dropped", repair)
 	}
-	if lease.Generation != 2 || lease.Holder != "holder-2" {
+	if lease.Generation != 2 || lease.Holder != testHolderSecondary {
 		t.Fatalf("lease = %+v, want generation 2 holder-2", lease)
 	}
 	insp, err := m2.Inspect(testBackground, testRunID)

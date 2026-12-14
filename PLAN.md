@@ -117,7 +117,15 @@ by renewing once immediately and then on a third of the lease TTL (or an
 terminalized run, or a closed store. It never returns nil on a lost lease, so a
 caller cannot mistake a run it no longer owns for one it still holds, and an
 interrupted loop leaves the durable lease untouched so `Reclaim` plus `Run`
-resumes it (see `docs/adr/0007-heartbeat-loop.md`). Landed in
+resumes it (see `docs/adr/0007-heartbeat-loop.md`). `Reconcile` is the crash
+reconciliation path: it refuses a live lease at the manager (`LEASE_NOT_OWNED`,
+because a caller that merely read the record presents a lease that passes the
+generation fence), reclaims the lapsed lease — which repairs a torn ledger
+tail in the same critical section — then appends `RUN_RECONCILED` and
+`RUN_STATUS_CHANGED` before writing terminal `ERROR` with `Reconciled: true`
+through the shared `finishLocked`, which is now parameterized with a
+`reconciled` flag that `Finish` and `Close` leave false. It never runs the
+resource sweep (see `docs/adr/0008-crash-reconciliation.md`). Landed in
 `internal/runstore`: the resource ledger — a
 bounded, atomically replaced `resources.json` set per run (see
 `docs/adr/0005-resource-ledger.md` and `docs/adr/0006-run-shutdown-path.md`),
@@ -126,12 +134,10 @@ exists, `RemoveResource` marking a removal only after verified cleanup and
 idempotently afterwards, and `LEDGER_RESOURCE_ADDED`/`REMOVED` audit events
 appended in the same fenced critical section as the write.
 
-Still open: crash reconciliation writing terminal `ERROR` records with
-`Reconciled: true` and a `RUN_RECONCILED` event, and the
-`run close`/`list`/`reconcile` commands. Those either expose the
-resource-aware close or build on the same ledger; they do not change it. The
-ledger-tail repair and the lease work are fault findings on the store
-primitives, not new product behaviour.
+Still open: the `run close`/`list`/`reconcile` commands. Those expose the
+resource-aware close, the heartbeat loop, and reconciliation; they build on
+the same ledger and do not change it. The ledger-tail repair and the lease
+work are fault findings on the store primitives, not new product behaviour.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,
