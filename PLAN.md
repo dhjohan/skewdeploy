@@ -109,7 +109,16 @@ every untouched entry identical to its preflight snapshot, no key added or
 dropped — before recording `RUN_CLOSE_FINISHED`, the status change, and the
 terminal record. `Close` requires a non-nil context so the caller can bound
 external cleanup. `Finish` keeps its audit sequence and shares only the
-terminal record write. Landed in `internal/runstore`: the resource ledger — a
+terminal record write. `Run` is the heartbeat loop: it holds a live run's lease
+by renewing once immediately and then on a third of the lease TTL (or an
+`Options.HeartbeatInterval` below the TTL), renews through the existing fenced
+`Heartbeat` store path, and stops with a classified error that names the reason
+— the caller's cancellation or deadline, a lapsed or reclaimed lease, a
+terminalized run, or a closed store. It never returns nil on a lost lease, so a
+caller cannot mistake a run it no longer owns for one it still holds, and an
+interrupted loop leaves the durable lease untouched so `Reclaim` plus `Run`
+resumes it (see `docs/adr/0007-heartbeat-loop.md`). Landed in
+`internal/runstore`: the resource ledger — a
 bounded, atomically replaced `resources.json` set per run (see
 `docs/adr/0005-resource-ledger.md` and `docs/adr/0006-run-shutdown-path.md`),
 with `AddResource` recording an entry under a stable key before the resource
@@ -117,11 +126,12 @@ exists, `RemoveResource` marking a removal only after verified cleanup and
 idempotently afterwards, and `LEDGER_RESOURCE_ADDED`/`REMOVED` audit events
 appended in the same fenced critical section as the write.
 
-Still open: the heartbeat loop, crash reconciliation writing terminal
-`ERROR` records, and the `run close`/`list`/`reconcile` commands. Those either
-expose the resource-aware close or build on the same ledger; they do not
-change it. The ledger-tail repair and the lease work are fault findings on
-the store primitives, not new product behaviour.
+Still open: crash reconciliation writing terminal `ERROR` records with
+`Reconciled: true` and a `RUN_RECONCILED` event, and the
+`run close`/`list`/`reconcile` commands. Those either expose the
+resource-aware close or build on the same ledger; they do not change it. The
+ledger-tail repair and the lease work are fault findings on the store
+primitives, not new product behaviour.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,
