@@ -819,6 +819,11 @@ func forEachLedgerPermutation(set []LedgerResource, visit func([]LedgerResource)
 	walk(0)
 }
 
+// forbiddenReportJSON lists JSON fragments no public report may contain: no
+// compatibility verdict, no skew naming. Shared so the literal is not
+// repeated across the report tests (goconst).
+var forbiddenReportJSON = []string{`"PASS"`, `"FAIL"`, `"verdict"`, `"skew"`, `"COMPATIBLE"`, `"INCOMPATIBLE"`}
+
 func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {
 	t.Parallel()
 
@@ -841,7 +846,7 @@ func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {
 			t.Fatalf("marshal report: %v", err)
 		}
 		text := string(encoded)
-		for _, forbidden := range []string{`"PASS"`, `"FAIL"`, `"verdict"`, `"skew"`, `"COMPATIBLE"`, `"INCOMPATIBLE"`} {
+		for _, forbidden := range forbiddenReportJSON {
 			if strings.Contains(text, forbidden) {
 				t.Fatalf("run report contains forbidden field/value %q: %s", forbidden, text)
 			}
@@ -856,7 +861,7 @@ func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {
 
 	// Structural falsification: no durable contract field may name a verdict.
 	for _, sample := range []any{
-		RunRecord{}, RunEvent{}, LedgerResource{}, RunReport{}, Lease{}, TerminalRecord{},
+		RunRecord{}, RunEvent{}, LedgerResource{}, RunReport{}, RunListReport{}, Lease{}, TerminalRecord{},
 	} {
 		rt := reflect.TypeOf(sample)
 		for i := 0; i < rt.NumField(); i++ {
@@ -867,6 +872,42 @@ func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestNewRunListReportIsPathFreeAndOrdered(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	first, err := NewRunRecord("run-0001-abcd", now)
+	if err != nil {
+		t.Fatalf("NewRunRecord: %v", err)
+	}
+	second, err := NewRunRecord("run-0002-efgh", now)
+	if err != nil {
+		t.Fatalf("NewRunRecord: %v", err)
+	}
+
+	list := NewRunListReport([]RunReport{NewRunReport(first), NewRunReport(second)})
+	if list.SchemaVersion != RunListSchemaVersion {
+		t.Fatalf("schema version = %q, want %q", list.SchemaVersion, RunListSchemaVersion)
+	}
+	if len(list.Runs) != 2 || list.Runs[0].RunID != "run-0001-abcd" || list.Runs[1].RunID != "run-0002-efgh" {
+		t.Fatalf("list runs = %+v, want the caller's order preserved", list.Runs)
+	}
+
+	encoded, err := json.Marshal(list)
+	if err != nil {
+		t.Fatalf("marshal list report: %v", err)
+	}
+	text := string(encoded)
+	for _, forbidden := range forbiddenReportJSON {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("run list report contains forbidden field/value %q: %s", forbidden, text)
+		}
+	}
+	if strings.Contains(text, `C:\`) || strings.Contains(text, `\`) {
+		t.Fatalf("run list report contains a host path: %s", text)
 	}
 }
 

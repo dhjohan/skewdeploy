@@ -18,6 +18,12 @@ var testBackground = context.Background()
 
 const testRunID = "run-0001-abcd"
 
+// Extra run ids for tests that need more than one run in a store.
+const (
+	testRunID2 = "run-0002-efgh"
+	testRunID3 = "run-0003-cdef"
+)
+
 // Holder names for the two managers a test opens on one state root: the
 // primary holder owns the run, the secondary is the other process that
 // reclaims, reconciles, or races it.
