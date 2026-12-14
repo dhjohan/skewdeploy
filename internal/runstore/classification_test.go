@@ -136,6 +136,21 @@ func TestPublicErrorsAreClassifiedAndLabelled(t *testing.T) {
 				return err
 			},
 		},
+		"list-runs": {
+			op: "runstore list-runs",
+			call: func() error {
+				// "runs" is the durable layout name below the state root
+				// (unexported in the package, so spelled out here). Planting
+				// an entry that is not a valid run id must fail closed with
+				// the caller's operation label, not skip the entry.
+				bad := filepath.Join(root, "runs", "run-UPPER")
+				if err := os.MkdirAll(bad, 0o700); err != nil {
+					t.Fatalf("MkdirAll(%q) = %v, want nil", bad, err)
+				}
+				_, err := s.ListRuns(externalBackground)
+				return err
+			},
+		},
 	}
 
 	for name, tc := range cases {
