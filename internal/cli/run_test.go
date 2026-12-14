@@ -37,6 +37,7 @@ var testBackground = context.Background()
 // the production constants in run.go.
 const (
 	flagStateRoot = "--state-root"
+	flagOutcome   = "--outcome"
 	testRunID     = "run-0001-abcd"
 	testRunID2    = "run-0002-efgh"
 )
@@ -45,14 +46,42 @@ const (
 // the CLI is exercised against the same durable behavior production uses.
 func runTestDeps(t *testing.T) RunDeps {
 	t.Helper()
+	return runTestDepsAt(t, func() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) })
+}
+
+// runTestDepsAt is runTestDeps with an injectable clock, so a test can lapse a
+// lease by advancing now instead of sleeping.
+func runTestDepsAt(t *testing.T, now func() time.Time) RunDeps {
+	t.Helper()
 	return RunDeps{
 		NewManager: func(stateRoot string) (*run.Manager, error) {
 			return run.OpenManager(stateRoot, run.Options{
-				Now:      func() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) },
+				Now:      now,
 				HolderID: "holder-1",
 				LeaseTTL: time.Hour,
 			})
 		},
+	}
+}
+
+// startRunViaManager creates and starts the shared test run through a
+// manager from deps, so a CLI test has a RUNNING run with a live lease to
+// close or reconcile. The manager is a separate short-lived handle on the
+// same durable state root.
+func startRunViaManager(t *testing.T, deps RunDeps, root string) {
+	t.Helper()
+	m, err := deps.NewManager(root)
+	if err != nil {
+		t.Fatalf("NewManager = %v, want nil", err)
+	}
+	if _, err := m.Create(testBackground, testRunID); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if _, err := m.Start(testBackground, testRunID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+	if err := m.CloseStore(testBackground); err != nil {
+		t.Fatalf("CloseStore = %v, want nil", err)
 	}
 }
 
@@ -168,5 +197,232 @@ func TestMainDispatchesRun(t *testing.T) {
 	}
 	if inspection.Report.RunID != "run-0002-efgh" || inspection.Report.Status != domain.RunStatusCreated {
 		t.Fatalf("inspection = %+v, want CREATED run-0002-efgh", inspection.Report)
+	}
+}
+
+// TestRunCloseCompletesARun: close prints the terminal report only after the
+// durable transition committed, with the reason redacted in transit (the
+// JSON encoder HTML-escapes it) and no host path on stdout.
+func TestRunCloseCompletesARun(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	deps := runTestDeps(t)
+	startRunViaManager(t, deps, root)
+
+	var out, errOut bytes.Buffer
+	args := []string{flagStateRoot, root, flagOutcome, "COMPLETED", "--reason", "done <b>", testRunID}
+	code := RunRun(testBackground, subClose, args, deps, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("run close exit = %d, want 0 (stderr=%s)", code, errOut.String())
+	}
+	var report domain.RunReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("run close output is not valid JSON: %v\n%s", err, out.String())
+	}
+	if report.RunID != testRunID || report.Status != domain.RunStatusCompleted {
+		t.Fatalf("report = %+v, want COMPLETED %s", report, testRunID)
+	}
+	if report.Terminal == nil || report.Terminal.Outcome != domain.RunOutcomeCompleted {
+		t.Fatalf("terminal = %+v, want outcome COMPLETED", report.Terminal)
+	}
+	if report.Terminal.Reconciled {
+		t.Fatal("close must never mark the run reconciled")
+	}
+	if report.Terminal.Reason != "done <b>" {
+		t.Fatalf("reason = %q, want the redacted reason echoed back", report.Terminal.Reason)
+	}
+	// The encoder escapes HTML-significant characters: the raw markup must
+	// never appear and the escaped form must.
+	if strings.Contains(out.String(), "<b>") {
+		t.Fatalf("raw markup in the JSON output: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "u003c") {
+		t.Fatalf("reason must appear HTML-escaped in the JSON output: %s", out.String())
+	}
+	if strings.Contains(out.String(), root) {
+		t.Fatalf("output leaks the state root path: %s", out.String())
+	}
+}
+
+// TestRunCloseWithoutReason: --reason is optional; an empty reason persists
+// as an empty one.
+func TestRunCloseWithoutReason(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	deps := runTestDeps(t)
+	startRunViaManager(t, deps, root)
+
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subClose, []string{flagStateRoot, root, flagOutcome, "FAILED", testRunID}, deps, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("run close exit = %d, want 0 (stderr=%s)", code, errOut.String())
+	}
+	var report domain.RunReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("run close output is not valid JSON: %v\n%s", err, out.String())
+	}
+	if report.Status != domain.RunStatusFailed || report.Terminal == nil || report.Terminal.Reason != "" {
+		t.Fatalf("report = %+v, want FAILED with an empty reason", report)
+	}
+}
+
+// TestRunCloseOutcomeValidation pins the flag contract: --outcome is required,
+// unknown values are rejected, and ERROR is reserved for reconcile.
+func TestRunCloseOutcomeValidation(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	deps := runTestDeps(t)
+	startRunViaManager(t, deps, root)
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"missing outcome", []string{flagStateRoot, root, testRunID}, "--outcome is required"},
+		{"error reserved for reconcile", []string{flagStateRoot, root, flagOutcome, "ERROR", testRunID}, "reserved for 'run reconcile'"},
+		{"unknown outcome", []string{flagStateRoot, root, flagOutcome, "BOGUS", testRunID}, "unknown outcome"},
+	}
+	for _, tc := range cases {
+		var out, errOut bytes.Buffer
+		code := RunRun(testBackground, subClose, tc.args, deps, &out, &errOut)
+		if code != 2 {
+			t.Fatalf("%s: exit = %d, want 2", tc.name, code)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("%s: stdout = %q, want empty on a usage failure", tc.name, out.String())
+		}
+		if !strings.Contains(errOut.String(), tc.wantErr) {
+			t.Fatalf("%s: stderr = %q, want it to mention %q", tc.name, errOut.String(), tc.wantErr)
+		}
+	}
+}
+
+// TestRunCloseUnknownRunFails: a close against a run that does not exist
+// writes nothing to stdout and exits non-zero.
+func TestRunCloseUnknownRunFails(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subClose, []string{flagStateRoot, t.TempDir(), flagOutcome, "COMPLETED", "run-9999-zzzz"}, runTestDeps(t), &out, &errOut)
+	if code == 0 {
+		t.Fatal("close of an unknown run exit = 0, want a classified failure")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty when the durable write did not commit", out.String())
+	}
+	if errOut.Len() == 0 {
+		t.Fatal("stderr is empty, want the classified error")
+	}
+}
+
+// TestRunReconcileAfterCrash: a lapsed lease is a crash; reconcile writes the
+// terminal ERROR report with Reconciled: true.
+func TestRunReconcileAfterCrash(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	deps := runTestDepsAt(t, func() time.Time { return now })
+	startRunViaManager(t, deps, root)
+
+	now = now.Add(2 * time.Hour) // the lease TTL is one hour: the lease lapsed
+
+	var out, errOut bytes.Buffer
+	args := []string{flagStateRoot, root, "--reason", "worker process died", testRunID}
+	code := RunRun(testBackground, subReconcile, args, deps, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("run reconcile exit = %d, want 0 (stderr=%s)", code, errOut.String())
+	}
+	var report domain.RunReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("run reconcile output is not valid JSON: %v\n%s", err, out.String())
+	}
+	if report.Status != domain.RunStatusError || report.Terminal == nil || !report.Terminal.Reconciled {
+		t.Fatalf("report = %+v, want terminal ERROR with Reconciled = true", report)
+	}
+	if report.Terminal.Reason != "worker process died" {
+		t.Fatalf("reason = %q, want the redacted reason echoed back", report.Terminal.Reason)
+	}
+	if strings.Contains(out.String(), root) {
+		t.Fatalf("output leaks the state root path: %s", out.String())
+	}
+}
+
+// TestRunReconcileRefusesALiveRun: reconcile against a run whose lease is
+// still live fails classified and writes nothing to stdout.
+func TestRunReconcileRefusesALiveRun(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	deps := runTestDeps(t)
+	startRunViaManager(t, deps, root)
+
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subReconcile, []string{flagStateRoot, root, testRunID}, deps, &out, &errOut)
+	if code == 0 {
+		t.Fatal("reconcile of a live run exit = 0, want LEASE_NOT_OWNED")
+	}
+	if !strings.Contains(errOut.String(), "lease is still live") {
+		t.Fatalf("stderr = %q, want the live-lease refusal", errOut.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty when the durable write did not commit", out.String())
+	}
+}
+
+// TestRunList: list emits the path-free envelope with every run in sorted
+// order; on an empty root it is an empty list, not an error.
+func TestRunList(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	deps := runTestDeps(t)
+	for _, id := range []string{testRunID2, testRunID} {
+		var out, errOut bytes.Buffer
+		if code := RunRun(testBackground, subCreate, []string{flagStateRoot, root, id}, deps, &out, &errOut); code != 0 {
+			t.Fatalf("create %s exit = %d, want 0 (stderr=%s)", id, code, errOut.String())
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subList, []string{flagStateRoot, root}, deps, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("run list exit = %d, want 0 (stderr=%s)", code, errOut.String())
+	}
+	var report domain.RunListReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("run list output is not valid JSON: %v\n%s", err, out.String())
+	}
+	if report.SchemaVersion != domain.RunListSchemaVersion {
+		t.Fatalf("schemaVersion = %q, want %q", report.SchemaVersion, domain.RunListSchemaVersion)
+	}
+	if len(report.Runs) != 2 || report.Runs[0].RunID != testRunID || report.Runs[1].RunID != testRunID2 {
+		t.Fatalf("runs = %+v, want [%s %s] in sorted order", report.Runs, testRunID, testRunID2)
+	}
+	if strings.Contains(out.String(), root) {
+		t.Fatalf("output leaks the state root path: %s", out.String())
+	}
+
+	var emptyOut, emptyErr bytes.Buffer
+	emptyRoot := t.TempDir()
+	guardRunStateCleanup(t, emptyRoot)
+	code = RunRun(testBackground, subList, []string{flagStateRoot, emptyRoot}, deps, &emptyOut, &emptyErr)
+	if code != 0 {
+		t.Fatalf("run list on an empty root exit = %d, want 0 (stderr=%s)", code, emptyErr.String())
+	}
+	var emptyReport domain.RunListReport
+	if err := json.Unmarshal(emptyOut.Bytes(), &emptyReport); err != nil {
+		t.Fatalf("empty list output is not valid JSON: %v", err)
+	}
+	if len(emptyReport.Runs) != 0 {
+		t.Fatalf("runs = %+v, want empty", emptyReport.Runs)
+	}
+}
+
+// TestRunListRejectsARunID: list takes no positional argument.
+func TestRunListRejectsARunID(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subList, []string{flagStateRoot, t.TempDir(), testRunID}, runTestDeps(t), &out, &errOut)
+	if code != 2 {
+		t.Fatalf("list with a run id exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut.String(), "takes no run id") {
+		t.Fatalf("stderr = %q, want the no-positional explanation", errOut.String())
 	}
 }
