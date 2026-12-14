@@ -151,13 +151,21 @@ Two commands expose it, with JSON output and the state root defaulting to the
 OS user cache directory (outside the target repository):
 
 ```text
-skewdeploy run create RUN_ID [--state-root DIR]
-skewdeploy run inspect RUN_ID [--state-root DIR]
+skewdeploy run create    [--state-root DIR] RUN_ID
+skewdeploy run inspect   [--state-root DIR] RUN_ID
+skewdeploy run close     [--state-root DIR] --outcome OUTCOME [--reason TEXT] RUN_ID
+skewdeploy run reconcile [--state-root DIR] [--reason TEXT] RUN_ID
+skewdeploy run list      [--state-root DIR]
 ```
 
-No run performs migration work or emits a compatibility verdict yet.
+Output is one path-free JSON document on stdout, written only after the
+durable transition committed; on failure stdout stays empty and the
+classified error goes to stderr (exit 2, or 130 on cancellation). `close`
+accepts `COMPLETED`, `FAILED`, or `CANCELLED` — `ERROR` is reserved for
+`reconcile`. No run performs migration work or emits a compatibility
+verdict yet.
 
-The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), and [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md).
+The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md), and [`docs/adr/0009-run-cli-surface.md`](./docs/adr/0009-run-cli-surface.md).
 
 ## Roadmap summary
 
