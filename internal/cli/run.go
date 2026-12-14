@@ -20,8 +20,11 @@ const RunCloseTimeout = 5 * time.Second
 
 // The run subcommands.
 const (
-	subCreate  = "create"
-	subInspect = "inspect"
+	subCreate    = "create"
+	subInspect   = "inspect"
+	subClose     = "close"
+	subReconcile = "reconcile"
+	subList      = "list"
 )
 
 // RunDeps carries injectable collaborators for the run command surface. The
@@ -56,11 +59,18 @@ func DefaultStateRoot() string {
 	return filepath.Join(cache, "skewdeploy", "state")
 }
 
-// RunRun executes the run subcommands: create and inspect. The subcommand is
-// an explicit parameter and args are the arguments after it, so this function
-// never slices the command line itself.
+// RunRun executes the run subcommands: create, inspect, close, reconcile, and
+// list. The subcommand is an explicit parameter and args are the arguments
+// after it, so this function never slices the command line itself.
+//
+// Success means the durable transition committed: the report is written to
+// stdout only after the manager returned it without error. On any failure
+// stdout stays empty and the classified error goes to stderr with a non-zero
+// exit code.
 func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout, stderr io.Writer) int {
-	if sub != subCreate && sub != subInspect {
+	switch sub {
+	case subCreate, subInspect, subClose, subReconcile, subList:
+	default:
 		_, _ = fmt.Fprintf(stderr, "skewdeploy run: unknown subcommand %q\n", sub)
 		writeRunUsage(stderr)
 		return 2
@@ -69,17 +79,35 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 	fs := flag.NewFlagSet("run "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	stateRoot := fs.String("state-root", DefaultStateRoot(), "durable run-state root (outside the repository)")
+	var reason, outcome *string
+	if sub == subClose || sub == subReconcile {
+		reason = fs.String("reason", "", "terminal reason; redacted and bounded before it is persisted")
+	}
+	if sub == subClose {
+		outcome = fs.String("outcome", "", "terminal outcome: COMPLETED, FAILED, or CANCELLED")
+	}
 	// Flags precede the run id, the Go flag convention: the package stops
 	// parsing at the first positional argument, and peeling a leading id off by
 	// hand is how "exactly one run id is required" claims started.
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintf(stderr, "skewdeploy run %s: exactly one run id is required\n", sub)
+	wantArgs := 1
+	if sub == subList {
+		wantArgs = 0
+	}
+	if fs.NArg() != wantArgs {
+		if wantArgs == 1 {
+			_, _ = fmt.Fprintf(stderr, "skewdeploy run %s: exactly one run id is required\n", sub)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "skewdeploy run %s: takes no run id\n", sub)
+		}
 		return 2
 	}
-	runID := fs.Arg(0)
+	runID := ""
+	if wantArgs == 1 {
+		runID = fs.Arg(0)
+	}
 	if *stateRoot == "" {
 		_, _ = fmt.Fprintln(stderr, "skewdeploy run: a state root is required (use --state-root)")
 		return 2
@@ -93,23 +121,69 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 	defer closeRunManager(ctx, manager)
 
 	switch sub {
-	case "create":
+	case subCreate:
 		rec, err := manager.Create(ctx, runID)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "skewdeploy run create: %v\n", err)
 			return exitCodeForError(err)
 		}
 		return encodeRunJSON(stdout, domain.NewRunReport(rec), stderr)
-	case "inspect":
+	case subInspect:
 		inspection, err := manager.Inspect(ctx, runID)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "skewdeploy run inspect: %v\n", err)
 			return exitCodeForError(err)
 		}
 		return encodeRunJSON(stdout, inspection, stderr)
+	case subClose:
+		parsed, ok := parseCloseOutcome(*outcome, stderr)
+		if !ok {
+			return 2
+		}
+		rec, err := manager.Close(ctx, runID, parsed, *reason)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "skewdeploy run close: %v\n", err)
+			return exitCodeForError(err)
+		}
+		return encodeRunJSON(stdout, domain.NewRunReport(rec), stderr)
+	case subReconcile:
+		rec, err := manager.Reconcile(ctx, runID, *reason)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "skewdeploy run reconcile: %v\n", err)
+			return exitCodeForError(err)
+		}
+		return encodeRunJSON(stdout, domain.NewRunReport(rec), stderr)
+	case subList:
+		report, err := manager.List(ctx)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "skewdeploy run list: %v\n", err)
+			return exitCodeForError(err)
+		}
+		return encodeRunJSON(stdout, report, stderr)
 	default:
 		return 2 // unreachable: sub was validated above
 	}
+}
+
+// parseCloseOutcome validates the --outcome flag for run close. ERROR is
+// rejected here on purpose: reconciliation owns the Reconciled: true ERROR
+// write (ADR 0008), and the transition table would otherwise let a close
+// write an ERROR record with Reconciled: false.
+func parseCloseOutcome(raw string, stderr io.Writer) (domain.RunOutcome, bool) {
+	if raw == "" {
+		_, _ = fmt.Fprintln(stderr, "skewdeploy run close: --outcome is required (COMPLETED, FAILED, or CANCELLED)")
+		return "", false
+	}
+	outcome := domain.RunOutcome(raw)
+	if outcome == domain.RunOutcomeError {
+		_, _ = fmt.Fprintln(stderr, "skewdeploy run close: outcome ERROR is reserved for 'run reconcile'")
+		return "", false
+	}
+	if !outcome.IsValid() {
+		_, _ = fmt.Fprintf(stderr, "skewdeploy run close: unknown outcome %q (want COMPLETED, FAILED, or CANCELLED)\n", raw)
+		return "", false
+	}
+	return outcome, true
 }
 
 // closeRunManager drains the store on a detached, bounded context, so a
@@ -135,4 +209,7 @@ func encodeRunJSON(w io.Writer, v any, stderr io.Writer) int {
 func writeRunUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  skewdeploy run create [--state-root DIR] RUN_ID")
 	_, _ = fmt.Fprintln(w, "  skewdeploy run inspect [--state-root DIR] RUN_ID")
+	_, _ = fmt.Fprintln(w, "  skewdeploy run close [--state-root DIR] --outcome OUTCOME [--reason TEXT] RUN_ID")
+	_, _ = fmt.Fprintln(w, "  skewdeploy run reconcile [--state-root DIR] [--reason TEXT] RUN_ID")
+	_, _ = fmt.Fprintln(w, "  skewdeploy run list [--state-root DIR]")
 }
