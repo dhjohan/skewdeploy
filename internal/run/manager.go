@@ -1,7 +1,7 @@
 // Package run owns the M1 run lifecycle on top of the durable store: create,
-// start, heartbeat, run, finish, reclaim, and inspect. It owns no filesystem or
-// process code of its own: every durable effect goes through runstore, and
-// every lifecycle rule comes from domain.
+// start, heartbeat, run, finish, reclaim, reconcile, and inspect. It owns no
+// filesystem or process code of its own: every durable effect goes through
+// runstore, and every lifecycle rule comes from domain.
 //
 // Heartbeat is the single renewal; Run is the loop that keeps a live run's
 // lease renewed while the caller does its work. A Manager is cheap to construct
@@ -122,7 +122,9 @@ const (
 	opRunClose               = "run close"
 	opRunFinish              = "run finish"
 	opRunHeartbeat           = "run heartbeat"
+	opRunReconcile           = "run reconcile"
 	detailResourceSetChanged = "resource set changed during close"
+	detailContextRequired    = "context is required"
 )
 
 // closeMutation is the one final state Close allows a ledger entry it swept to
@@ -179,7 +181,7 @@ func (m *Manager) Close(
 		return domain.RunRecord{}, &domain.RunError{
 			Kind:   domain.ErrorKindInvalidRecord,
 			Op:     opRunClose,
-			Detail: "context is required",
+			Detail: detailContextRequired,
 		}
 	}
 	rec, err := m.store.ReadRecord(ctx, runID)
@@ -322,7 +324,7 @@ func (m *Manager) Run(ctx context.Context, runID string) (RunSummary, error) {
 		return RunSummary{}, &domain.RunError{
 			Kind:   domain.ErrorKindInvalidRecord,
 			Op:     opRunHeartbeat,
-			Detail: "context is required",
+			Detail: detailContextRequired,
 		}
 	}
 	summary := RunSummary{RunID: runID, StartedAt: m.now().UTC()}
@@ -445,15 +447,17 @@ func validateTerminalRequest(current domain.RunRecord, outcome domain.RunOutcome
 // the terminal record mutation and write; the caller owns reading the current
 // record, validating the transition, choosing the event sequence, and appending
 // the audit events around this call. reason must already be redacted and
-// bounded by the caller.
-func (m *Manager) finishLocked(tx *runstore.RunTx, current domain.RunRecord, outcome domain.RunOutcome, reason string) (domain.RunRecord, error) {
+// bounded by the caller. reconciled is set only by Reconcile and stays false
+// for Finish and Close, so the terminal record states how the run ended rather
+// than guessing from the events.
+func (m *Manager) finishLocked(tx *runstore.RunTx, current domain.RunRecord, outcome domain.RunOutcome, reason string, reconciled bool) (domain.RunRecord, error) {
 	now := m.now().UTC()
 	current.Status = outcome.Status()
 	current.Terminal = &domain.TerminalRecord{
 		Outcome:    outcome,
 		FinishedAt: now,
 		Reason:     reason,
-		Reconciled: false,
+		Reconciled: reconciled,
 	}
 	current.Lease = nil
 	current.UpdatedAt = now
@@ -499,13 +503,119 @@ func (m *Manager) Finish(ctx context.Context, runID string, outcome domain.RunOu
 			string(current.Status)+" -> "+string(terminal))); err != nil {
 			return err
 		}
-		finished, err = m.finishLocked(tx, current, outcome, reason)
+		finished, err = m.finishLocked(tx, current, outcome, reason, false)
 		return err
 	})
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
 	return finished, nil
+}
+
+// Reconcile writes the terminal ERROR record for a run whose holder has
+// crashed. It is the operator's crash-recovery path: the lease lapsed, the
+// holder is not coming back, and the run must not be left RUNNING forever.
+//
+// The preflight refuses anything that is not a clear crash: a terminal run
+// (TERMINAL_IMMUTABLE, so a second reconcile is a no-op), a run whose lease is
+// still live (LEASE_NOT_OWNED), and a run that never held a lease
+// (INVALID_RECORD). The live-lease check is the fence: the store's fence
+// compares generations, not holder identity, so a caller who merely read the
+// record can present a lease that passes — reconciliation refuses it here
+// instead of terminating a run its holder is still heartbeating. The same
+// refusal covers a run another holder reclaimed after the crash: a live lease
+// is live whoever owns it.
+//
+// Reconciliation reclaims the lapsed lease first, exactly as Manager.Reclaim
+// does, which repairs a torn ledger tail in the same critical section; the
+// crashed holder's events may be missing from the tail, so this is not
+// optional. The terminal write then appends RUN_RECONCILED and RUN_STATUS_CHANGED
+// before the record, in one fenced transaction. Reconciliation never runs the
+// resource sweep: leaked resources stay visible through unremoved ledger
+// entries and the report, which is the honest picture of a crash. To clean
+// them up, call Close on the reconciled run, which will treat the leftover
+// entries as an unfinished close.
+//
+// Reconciling a live-but-slow holder is accepted, deliberately: lapsed is the
+// only crash signal available, and it is the same rule Reclaim uses.
+// reason is untrusted text and is redacted and bounded before it is persisted.
+func (m *Manager) Reconcile(ctx context.Context, runID string, reason string) (domain.RunRecord, error) {
+	if ctx == nil {
+		return domain.RunRecord{}, &domain.RunError{
+			Kind:   domain.ErrorKindInvalidRecord,
+			Op:     opRunReconcile,
+			Detail: detailContextRequired,
+		}
+	}
+	rec, err := m.store.ReadRecord(ctx, runID)
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	if err := validateTerminalRequest(rec, domain.RunOutcomeError, opRunReconcile); err != nil {
+		return domain.RunRecord{}, err
+	}
+	if err := validateReconcileRequest(rec, m.now()); err != nil {
+		return domain.RunRecord{}, err
+	}
+	reason = redact.RedactBound(reason, domain.MaxTerminalReasonLen)
+
+	// Reclaim the lapsed lease: it installs a new generation and repairs a
+	// torn ledger tail in one fenced section, which is the supported recovery
+	// path for a crashed holder. From here on this manager owns the run until
+	// the terminal write clears the lease.
+	reclaimed, _, err := m.store.ReclaimLease(ctx, runID, m.holder, m.ttl)
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	var reconciled domain.RunRecord
+	err = m.store.Mutate(ctx, runID, reclaimed, func(tx *runstore.RunTx) error {
+		current, err := tx.ReadRecord()
+		if err != nil {
+			return err
+		}
+		if err := validateTerminalRequest(current, domain.RunOutcomeError, opRunReconcile); err != nil {
+			return err
+		}
+		state, err := tx.LedgerState()
+		if err != nil {
+			return err
+		}
+		if err := tx.AppendEvent(m.event(state.LastSeq+1, domain.RunEventReconciled, "outcome=ERROR")); err != nil {
+			return err
+		}
+		if err := tx.AppendEvent(m.event(state.LastSeq+2, domain.RunEventStatusChanged,
+			string(current.Status)+" -> "+string(domain.RunStatusError))); err != nil {
+			return err
+		}
+		reconciled, err = m.finishLocked(tx, current, domain.RunOutcomeError, reason, true)
+		return err
+	})
+	if err != nil {
+		return domain.RunRecord{}, err
+	}
+	return reconciled, nil
+}
+
+// validateReconcileRequest refuses to reconcile a run whose holder is not a
+// crashed holder. It is deliberately separate from the terminal-request check:
+// a live lease is legal for the transition preflight, so it is refused here
+// with its own classified failure instead.
+func validateReconcileRequest(rec domain.RunRecord, now time.Time) error {
+	if rec.Lease == nil {
+		return &domain.RunError{
+			Kind:   domain.ErrorKindInvalidRecord,
+			Op:     opRunReconcile,
+			Detail: "run has no lease to reconcile",
+		}
+	}
+	if !rec.Lease.Expired(now) {
+		return &domain.RunError{
+			Kind:   domain.ErrorKindLeaseNotOwned,
+			Op:     opRunReconcile,
+			Detail: "the run's lease is still live; its holder has not crashed",
+		}
+	}
+	return nil
 }
 
 // recordCloseStarted appends RUN_CLOSE_STARTED in one fenced critical section,
@@ -668,7 +778,7 @@ func (m *Manager) finalizeClose(ctx context.Context, runID string, lease *domain
 			string(current.Status)+" -> "+string(outcome.Status()))); err != nil {
 			return err
 		}
-		closed, err = m.finishLocked(tx, current, outcome, reason)
+		closed, err = m.finishLocked(tx, current, outcome, reason, false)
 		return err
 	})
 	if err != nil {
