@@ -94,10 +94,11 @@ comes from the store's injected clock.
 `Close` (resource-aware run shutdown), `CloseStore` (store shutdown),
 `Reclaim` (crash recovery: new generation plus ledger repair in one critical
 section), `Run` (the heartbeat loop that holds a live run's lease while the
-caller does its work), and `Inspect` (record, retained events, and a derived
-`NONE`/`ACTIVE`/`EXPIRED` lease state). Nothing lifecycle-critical lives in
-memory — the durable record and ledger are the state — so one manager per
-command invocation is enough.
+caller does its work), `Reconcile` (writes the terminal `ERROR` record for a
+run whose holder crashed — its lease has lapsed), and `Inspect` (record,
+retained events, and a derived `NONE`/`ACTIVE`/`EXPIRED` lease state). Nothing
+lifecycle-critical lives in memory — the durable record and ledger are the
+state — so one manager per command invocation is enough.
 
 `Close` requires a non-nil context so the caller can bound external cleanup,
 validates the outcome, transition, lease, and dependency graph before its
@@ -123,6 +124,15 @@ is still owned when it is not. An interrupted loop leaves the durable lease
 untouched, so `Reclaim` followed by `Run` resumes the run.
 `Heartbeat` remains the single on-demand renewal.
 
+`Reconcile` reclaims the lapsed lease (which also repairs a crash-torn ledger
+tail) and writes terminal `ERROR` with `Reconciled: true` plus one
+`RUN_RECONCILED` event. It refuses a run whose lease is still live — a caller
+that merely read the record can present a lease that passes the generation
+fence, so liveness is checked at the manager — and it never runs the resource
+sweep: a crashed run's leftover resources stay visible as unremoved entries.
+`Reconciled` in the report is true only for a reconciled run; `Finish` and
+`Close` leave it false.
+
 Every resource a run creates is recorded before it exists. `resources.json`
 holds the bounded per-run resource set — one atomically replaced whole-set
 document, because entries are updated in place when a resource is removed —
@@ -147,7 +157,7 @@ skewdeploy run inspect RUN_ID [--state-root DIR]
 
 No run performs migration work or emits a compatibility verdict yet.
 
-The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md).
+The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), and [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md).
 
 ## Roadmap summary
 
