@@ -24,7 +24,8 @@ const (
 // traffic on the internal bridge, no daemon socket inside the workload,
 // read-only rootfs, unprivileged UID. It runs only where a daemon is
 // reachable (Linux CI) and skips with a written reason elsewhere; CI
-// runs it in the dedicated integration step only.
+// runs it in the dedicated integration step and the repeated-core
+// list, while the unit and race steps skip `Integration`.
 
 // requireDockerRuntime returns a daemon-backed runtime or skips, exactly
 // like the oci integration fixture (bounded ping inside construction).
@@ -75,7 +76,7 @@ func inspectUntil(t *testing.T, rt oci.Runtime, id string, pred func(oci.State) 
 		}
 		state, err := rt.Inspect(ctx, id)
 		if err != nil {
-			t.Fatalf("Inspect(%s) = %v, want nil while polling", id, err)
+			t.Fatalf("Inspect(%s) = %v, want nil while polling; chain: %s", id, err, errChain(err))
 		}
 		if pred(state) {
 			return state
@@ -91,7 +92,7 @@ func compiledSpec(t *testing.T, rt oci.Runtime, command []string, name string) o
 	defer cancel()
 	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", oci.Platform{OS: itestOSLinux, Arch: itestArchAMD64})
 	if err != nil {
-		t.Fatalf("ResolveImage = %v, want nil", err)
+		t.Fatalf("ResolveImage = %v, want nil; chain: %s", err, errChain(err))
 	}
 	out, err := sandbox.Compile(sandbox.Spec{
 		Image:            resolved.Reference,
@@ -133,7 +134,7 @@ func expectExit(t *testing.T, rt oci.Runtime, spec oci.ContainerSpec) int {
 	}
 	removeOnCleanup(t, rt, c.ID)
 	if err := rt.Start(itestBackground, c.ID); err != nil {
-		t.Fatalf("Start = %v, want nil", err)
+		t.Fatalf("Start = %v, want nil; chain: %s", err, errChain(err))
 	}
 	state := inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Exited })
 	return state.ExitCode

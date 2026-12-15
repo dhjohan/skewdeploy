@@ -183,8 +183,14 @@ live registry. Two design points:
   integration fixtures. On this Windows workstation (no daemon) the
   suite skips; on `ubuntu-latest` CI it runs for real, in the dedicated
   `OCI integration tests (real Docker)` step of the `verify` job. The
-  general unit-test step passes `-skip Integration` so the real-Docker
-  suite runs exactly once, under the dedicated step.
+  general unit-test step passes `-skip Integration`, and so does the
+  Race-tests step: re-running the real-Docker suite under the race
+  detector was observed borderline-unstable on `main` (two same-shape
+  `ResolveImage` daemon failures — run 49482788305 and its rerun — on a
+  tree whose pull-request run was fully green), while the dedicated and
+  repeated-core steps passed on the same runners; the race detector's
+  job is data-race detection, not daemon gating. The repeated-core list
+  additionally exercises the suite at `-count=5`.
 - **OOM observability.** The kernel kills an over-limit container with
   SIGKILL (exit 137), but the daemon's `OOMKilled` flag is not reliably
   propagated (observed false on ubuntu-latest's daemon), so the

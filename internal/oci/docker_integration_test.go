@@ -58,7 +58,7 @@ func inspectUntil(t *testing.T, rt oci.Runtime, id string, pred func(oci.State) 
 		}
 		state, err := rt.Inspect(ctx, id)
 		if err != nil {
-			t.Fatalf("Inspect(%s) = %v, want nil while polling", id, err)
+			t.Fatalf("Inspect(%s) = %v, want nil while polling; chain: %s", id, err, errChain(err))
 		}
 		if pred(state) {
 			return state
@@ -77,7 +77,7 @@ func TestDockerLifecycleIntegration(t *testing.T) {
 
 	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", integrationPlatform)
 	if err != nil {
-		t.Fatalf("ResolveImage = %v, want nil", err)
+		t.Fatalf("ResolveImage = %v, want nil; chain: %s", err, errChain(err))
 	}
 	if err := resolved.Validate(); err != nil {
 		t.Fatalf("Resolved.Validate = %v, want nil", err)
@@ -89,12 +89,12 @@ func TestDockerLifecycleIntegration(t *testing.T) {
 		Command: []string{testSleepCmd, "30"},
 	})
 	if err != nil {
-		t.Fatalf("Create = %v, want nil", err)
+		t.Fatalf("Create = %v, want nil; chain: %s", err, errChain(err))
 	}
 	removeOnCleanup(t, rt, c.ID)
 
 	if err := rt.Start(ctx, c.ID); err != nil {
-		t.Fatalf("Start = %v, want nil", err)
+		t.Fatalf("Start = %v, want nil; chain: %s", err, errChain(err))
 	}
 	state := inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Ready() })
 	if !state.Running {
@@ -102,7 +102,7 @@ func TestDockerLifecycleIntegration(t *testing.T) {
 	}
 
 	if err := rt.Stop(ctx, c.ID, 5*time.Second); err != nil {
-		t.Fatalf("Stop = %v, want nil", err)
+		t.Fatalf("Stop = %v, want nil; chain: %s", err, errChain(err))
 	}
 	state = inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Exited })
 	if state.Running {
@@ -110,10 +110,10 @@ func TestDockerLifecycleIntegration(t *testing.T) {
 	}
 
 	if err := rt.Remove(ctx, c.ID); err != nil {
-		t.Fatalf("Remove = %v, want nil", err)
+		t.Fatalf("Remove = %v, want nil; chain: %s", err, errChain(err))
 	}
 	if _, err := rt.Inspect(ctx, c.ID); !oci.IsNotFound(err) {
-		t.Fatalf("Inspect after remove = %v, want not-found", err)
+		t.Fatalf("Inspect after remove = %v, want not-found; chain: %s", err, errChain(err))
 	}
 }
 
@@ -128,7 +128,7 @@ func TestDockerOOMKilledIntegration(t *testing.T) {
 
 	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", integrationPlatform)
 	if err != nil {
-		t.Fatalf("ResolveImage = %v, want nil", err)
+		t.Fatalf("ResolveImage = %v, want nil; chain: %s", err, errChain(err))
 	}
 
 	c, err := rt.Create(ctx, oci.ContainerSpec{
@@ -139,12 +139,12 @@ func TestDockerOOMKilledIntegration(t *testing.T) {
 			`awk 'BEGIN{s=""; while(length(s)<300000000) s=s s "x"; print length(s)}'`},
 	})
 	if err != nil {
-		t.Fatalf("Create = %v, want nil", err)
+		t.Fatalf("Create = %v, want nil; chain: %s", err, errChain(err))
 	}
 	removeOnCleanup(t, rt, c.ID)
 
 	if err := rt.Start(ctx, c.ID); err != nil {
-		t.Fatalf("Start = %v, want nil", err)
+		t.Fatalf("Start = %v, want nil; chain: %s", err, errChain(err))
 	}
 	state := inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Exited })
 	// Assert the stable observable: killed by SIGKILL. The OOMKilled flag is
@@ -192,11 +192,11 @@ func TestDockerDoubleResolutionStableIntegration(t *testing.T) {
 
 	first, err := rt.ResolveImage(testBackground, "alpine:3.23", integrationPlatform)
 	if err != nil {
-		t.Fatalf("first ResolveImage = %v, want nil", err)
+		t.Fatalf("first ResolveImage = %v, want nil; chain: %s", err, errChain(err))
 	}
 	second, err := rt.ResolveImage(testBackground, "alpine:3.23", integrationPlatform)
 	if err != nil {
-		t.Fatalf("second ResolveImage = %v, want nil", err)
+		t.Fatalf("second ResolveImage = %v, want nil; chain: %s", err, errChain(err))
 	}
 	if first.Digest != second.Digest || first.Reference != second.Reference {
 		t.Fatalf("resolutions disagree: %+v vs %+v", first, second)
