@@ -313,6 +313,24 @@ func TestDockerResolveRegistryNotFoundText(t *testing.T) {
 	}
 }
 
+// TestDockerResolveUnauthorizedIsNotFound: against Docker Hub, a missing
+// repository surfaces as 401 "unauthorized: authentication required" (the
+// auth service refuses a token scope for a nonexistent repo), which the
+// client classifies ErrUnauthenticated. Anonymous resolution must read
+// that as IMAGE_NOT_FOUND, not a pull failure.
+func TestDockerResolveUnauthorizedIsNotFound(t *testing.T) {
+	t.Parallel()
+	unauthenticated := errors.Join(
+		errors.New("Error response from daemon: errors:\nunauthorized: authentication required"),
+		errdefs.ErrUnauthenticated)
+	fake := &fakeDockerClient{distQueue: []distOutcome{{err: unauthenticated}}}
+	r := oci.NewDockerRuntime(fake)
+
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND for a registry unauthorized", oci.KindOf(err), err)
+	}
+}
+
 // TestDockerResolveIndexPlatformNotListed: requesting a platform the index
 // does not carry fails before any pull.
 func TestDockerResolveIndexPlatformNotListed(t *testing.T) {

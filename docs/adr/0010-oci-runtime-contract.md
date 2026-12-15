@@ -183,16 +183,20 @@ live registry. Two design points:
   integration fixtures. On this Windows workstation (no daemon) the
   suite skips; on `ubuntu-latest` CI it runs for real, in the `verify`
   job (`OCI integration tests (real Docker)` step).
-- **Registry not-found quirk (found by the suite's first CI run).** The
-  daemon's distribution endpoint does not surface a missing manifest as
-  an errdefs not-found: it returns a daemon 500 carrying the registry's
-  `MANIFEST_UNKNOWN` error, so `errdefs.IsNotFound` misses it and the
-  adapter initially classified a missing image `PULL_FAILED`. The
-  adapter's `distribution()` therefore also matches the stable OCI
-  distribution codes (`MANIFEST_UNKNOWN`/`NAME_UNKNOWN`, case-insensitive)
-  as an absence signal — scoped to distribution reads only; container and
-  volume absence still goes through `errdefs.IsNotFound` on the cause.
-  Unit-tested both ways (registry-code error → `IMAGE_NOT_FOUND`;
+- **Registry not-found quirk (found by the suite's first CI runs).** The
+  daemon's distribution endpoint does not surface a missing image as an
+  errdefs not-found. Observed against a real daemon: Docker Hub's auth
+  service answers `401 unauthorized: authentication required` for a
+  token scope naming a nonexistent repository, and the adapter initially
+  classified that `PULL_FAILED`. `distribution()` therefore treats two
+  further absence signals as `IMAGE_NOT_FOUND`, scoped to distribution
+  reads only: `errdefs.ErrUnauthenticated` (the 401 arm; for anonymous
+  public resolution a private image without credentials reads the same
+  way — "not resolvable" is the actionable classification) and the
+  stable OCI distribution codes (`MANIFEST_UNKNOWN`/`NAME_UNKNOWN`) for
+  daemons/registries that propagate them. Container and volume absence
+  still goes through `errdefs.IsNotFound` on the cause. Unit-tested both
+  ways (registry-code and unauthorized errors → `IMAGE_NOT_FOUND`;
   generic registry failure → `PULL_FAILED`).
 - **Spec growth.** The OOM test needed a command, so `ContainerSpec`
   gained `Command []string` (nil = image default; validated pre-contact:
