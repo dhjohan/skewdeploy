@@ -65,6 +65,11 @@ type fakeDockerClient struct {
 
 	removeErr  error
 	removeOpts client.ContainerRemoveOptions
+
+	volumeOut        client.VolumeInspectResult
+	volumeInspectErr error
+	volumeRemoveErr  error
+	volumeRemoveOpts client.VolumeRemoveOptions
 }
 
 func (f *fakeDockerClient) record(name string) { f.calls = append(f.calls, name) }
@@ -155,6 +160,21 @@ func (f *fakeDockerClient) ContainerRemove(_ context.Context, _ string, options 
 	f.record("remove")
 	f.removeOpts = options
 	return client.ContainerRemoveResult{}, f.removeErr
+}
+
+func (f *fakeDockerClient) VolumeInspect(_ context.Context, _ string, _ client.VolumeInspectOptions) (client.VolumeInspectResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("volume-inspect")
+	return f.volumeOut, f.volumeInspectErr
+}
+
+func (f *fakeDockerClient) VolumeRemove(_ context.Context, _ string, options client.VolumeRemoveOptions) (client.VolumeRemoveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("volume-remove")
+	f.volumeRemoveOpts = options
+	return client.VolumeRemoveResult{}, f.volumeRemoveErr
 }
 
 // manifestResult builds a single-manifest distribution reply.
@@ -382,6 +402,38 @@ func TestDockerLifecycleOptions(t *testing.T) {
 	}
 	if !fake.removeOpts.Force {
 		t.Fatal("remove options Force = false, want forced deletion")
+	}
+}
+
+// TestDockerVolumeOps: volume inspect/remove map through the adapter with
+// forced removal, and absence stays INSPECT_FAILED wrapping not-found.
+func TestDockerVolumeOps(t *testing.T) {
+	t.Parallel()
+	fake := &fakeDockerClient{}
+	fake.volumeOut.Volume.Name = testVolumeID
+	r := oci.NewDockerRuntime(fake)
+
+	v, err := r.InspectVolume(testBackground, testVolumeID)
+	if err != nil {
+		t.Fatalf("InspectVolume = %v, want nil", err)
+	}
+	if v.ID != testVolumeID || v.Name != testVolumeID {
+		t.Fatalf("volume = %+v, want vol-1", v)
+	}
+	if err := r.RemoveVolume(testBackground, testVolumeID); err != nil {
+		t.Fatalf("RemoveVolume = %v, want nil", err)
+	}
+	if !fake.volumeRemoveOpts.Force {
+		t.Fatal("volume remove Force = false, want forced deletion")
+	}
+
+	fake.volumeInspectErr = errors.Join(errors.New("no such volume"), errdefs.ErrNotFound)
+	if _, err := r.InspectVolume(testBackground, testVolumeID); oci.KindOf(err) != oci.FailureKindInspectFailed || !oci.IsNotFound(err) {
+		t.Fatalf("absent inspect kind = %q IsNotFound=%v (%v), want INSPECT_FAILED + not-found", oci.KindOf(err), oci.IsNotFound(err), err)
+	}
+	fake.volumeRemoveErr = errors.New("volume is in use")
+	if err := r.RemoveVolume(testBackground, testVolumeID); oci.KindOf(err) != oci.FailureKindRemoveFailed {
+		t.Fatalf("remove kind = %q (%v), want REMOVE_FAILED", oci.KindOf(err), err)
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/containerd/errdefs"
 )
 
 // frozenKinds is the hand-maintained mirror of the FailureKind const block.
@@ -89,6 +91,22 @@ func TestErrorDefaultOp(t *testing.T) {
 	t.Parallel()
 	if got := (&Error{Kind: FailureKindDaemonUnavailable}).Error(); got != opBase {
 		t.Fatalf("Error() = %q, want %q", got, opBase)
+	}
+}
+
+// TestIsNotFoundDistinguishesAbsence: only a wrapped not-found cause counts;
+// other errors and nil do not — cleanup paths decide "gone" on this alone.
+func TestIsNotFoundDistinguishesAbsence(t *testing.T) {
+	t.Parallel()
+	wrapped := newError(FailureKindInspectFailed, opInspect, "no such container", errdefs.ErrNotFound)
+	if !IsNotFound(wrapped) {
+		t.Fatal("IsNotFound(wrapped ErrNotFound) = false, want true")
+	}
+	if IsNotFound(errors.New("daemon unreachable")) {
+		t.Fatal("IsNotFound(plain error) = true, want false")
+	}
+	if IsNotFound(nil) {
+		t.Fatal("IsNotFound(nil) = true, want false")
 	}
 }
 

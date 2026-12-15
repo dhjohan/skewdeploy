@@ -14,6 +14,8 @@ var testBackground = context.Background()
 
 const testImageRef = "example.invalid/test@sha256:x"
 
+const testVolumeID = "vol-1"
+
 const testOSLinux = "linux"
 
 const (
@@ -182,6 +184,33 @@ func TestFakeSetStateDrivesOOM(t *testing.T) {
 	}
 	if !state.OOMKilled || state.ExitCode != 137 || state.Ready() {
 		t.Fatalf("state = %+v, want OOM-killed exit 137 and not ready", state)
+	}
+}
+
+// TestFakeVolumeLifecycle: seeded volumes inspect and remove through the
+// fake; absence is INSPECT_FAILED carrying the not-found cause.
+func TestFakeVolumeLifecycle(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	f.SeedVolume(testVolumeID)
+
+	v, err := f.InspectVolume(testBackground, testVolumeID)
+	if err != nil {
+		t.Fatalf("InspectVolume = %v, want nil", err)
+	}
+	if v.ID != testVolumeID || v.Name != testVolumeID {
+		t.Fatalf("volume = %+v, want vol-1", v)
+	}
+	if err := f.RemoveVolume(testBackground, testVolumeID); err != nil {
+		t.Fatalf("RemoveVolume = %v, want nil", err)
+	}
+	if _, err := f.InspectVolume(testBackground, testVolumeID); oci.KindOf(err) != oci.FailureKindInspectFailed {
+		t.Fatalf("InspectVolume after remove kind = %q (%v), want INSPECT_FAILED", oci.KindOf(err), err)
+	} else if !oci.IsNotFound(err) {
+		t.Fatalf("InspectVolume after remove: IsNotFound = false (%v), want true (absence must be distinguishable)", err)
+	}
+	if err := f.RemoveVolume(testBackground, "ghost"); oci.KindOf(err) != oci.FailureKindRemoveFailed {
+		t.Fatalf("RemoveVolume(ghost) kind = %q (%v), want REMOVE_FAILED", oci.KindOf(err), err)
 	}
 }
 
