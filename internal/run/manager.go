@@ -123,6 +123,7 @@ const (
 	opRunFinish              = "run finish"
 	opRunHeartbeat           = "run heartbeat"
 	opRunReconcile           = "run reconcile"
+	opRunList                = "run list"
 	detailResourceSetChanged = "resource set changed during close"
 	detailContextRequired    = "context is required"
 )
@@ -961,6 +962,34 @@ func (m *Manager) Inspect(ctx context.Context, runID string) (Inspection, error)
 		Events:     events,
 		LeaseState: leaseStateOf(rec.Lease, m.now()),
 	}, nil
+}
+
+// List returns the public report of every run in the store, in the sorted
+// run-id order the store's listing provides. It fails closed: one unreadable
+// or corrupt record fails the whole listing with the classified error,
+// because a listing that silently dropped a run would misreport the durable
+// state. A nil context is refused like every other manager operation.
+func (m *Manager) List(ctx context.Context) (domain.RunListReport, error) {
+	if ctx == nil {
+		return domain.RunListReport{}, &domain.RunError{
+			Kind:   domain.ErrorKindInvalidRecord,
+			Op:     opRunList,
+			Detail: detailContextRequired,
+		}
+	}
+	ids, err := m.store.ListRuns(ctx)
+	if err != nil {
+		return domain.RunListReport{}, err
+	}
+	reports := make([]domain.RunReport, 0, len(ids))
+	for _, id := range ids {
+		rec, err := m.store.ReadRecord(ctx, id)
+		if err != nil {
+			return domain.RunListReport{}, err
+		}
+		reports = append(reports, domain.NewRunReport(rec))
+	}
+	return domain.NewRunListReport(reports), nil
 }
 
 // leaseStateOf derives the ownership view from the durable lease and the

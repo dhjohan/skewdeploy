@@ -15,6 +15,7 @@ const (
 	RunEventsSchemaVersion = "skewdeploy.run-events.v1"
 	LedgerSchemaVersion    = "skewdeploy.ledger.v1"
 	RunReportSchemaVersion = "skewdeploy.run-report.v1"
+	RunListSchemaVersion   = "skewdeploy.run-list.v1"
 )
 
 // Bounded field limits for durable run state. Every persisted string is
@@ -635,5 +636,22 @@ func NewRunErrorReport(runID string, kind ErrorKind, message string) RunReport {
 		RunID:         runID,
 		Status:        RunStatusError,
 		Error:         &ReportError{Kind: kind, Message: message},
+	}
+}
+
+// RunListReport is the public, path-free listing of the durable run set. Like
+// RunReport it never contains a host path, a credential, or a compatibility
+// verdict.
+type RunListReport struct {
+	SchemaVersion string      `json:"schemaVersion"`
+	Runs          []RunReport `json:"runs"`
+}
+
+// NewRunListReport projects durable records into the public list shape,
+// preserving the caller's (sorted) order.
+func NewRunListReport(reports []RunReport) RunListReport {
+	return RunListReport{
+		SchemaVersion: RunListSchemaVersion,
+		Runs:          reports,
 	}
 }
