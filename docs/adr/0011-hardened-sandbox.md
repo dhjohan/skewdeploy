@@ -1,0 +1,88 @@
+# ADR 0011 — Hardened sandbox compile and policy
+
+## Status
+
+Accepted (M3 Step B0). Defines how untrusted workloads become locked-down
+containers: the `sandbox.Spec` policy surface, `Compile` into
+`oci.ContainerSpec`, and the mutation-tested escape invariants that are
+M3's gate.
+
+## Context
+
+ADR-8 draws asymmetric trust boundaries: untrusted code (N-1 and HEAD,
+possibly LLM-authored) runs only in hardened sandboxes — no Docker
+socket, no host credentials, no egress beyond the DB peer, bounded
+resources — while trusted services run under a narrower policy. M2 built
+the runtime boundary; M3 builds the policy layer that compiles a
+workload description into a container spec that cannot be weaker than
+the minimum, whatever the caller asked for.
+
+## Decision
+
+### Two layers
+
+- `oci.ContainerSpec` (runtime contract) gained explicit hardening
+  fields: `UID`, `ReadonlyRootfs`, `CapDrop`, `NoNewPrivileges`,
+  `Binds`, `Network` (`none` | named bridge). Zero values are safe
+  readings, never daemon defaults: empty network means `none`. The
+  adapter maps them verbatim into `Config.User`, `HostConfig`
+  (`ReadonlyRootfs`, `CapDrop`, `SecurityOpt: no-new-privileges:true`,
+  `Binds`, `NetworkMode`). Spec validation rejects named users,
+  unknown network modes, bridges without names, malformed capabilities
+  and binds — all pre-contact, `INVALID_SPEC` from the frozen taxonomy.
+- `internal/sandbox` is the policy layer above it. It imports only
+  `internal/domain` and `internal/oci` (arch-registered).
+
+### Policy minimum (validator)
+
+`Spec.Validate` refuses, each as `INVALID_SPEC` and each mutation-tested:
+
+- unpinned image (digest pinning is mandatory);
+- missing, root (`0`, `0:0`), or named UID;
+- zero or negative memory/CPU/PIDs bounds (bounds are mandatory);
+- writable rootfs requested;
+- any host bind, `AllowHostBind`, socket-mount allowance, or
+  privileged request;
+- `network none` naming a bridge, `internal-bridge` without a name,
+  unknown network modes;
+- empty command arguments.
+
+### Compile
+
+`Compile` validates, then emits exactly the locked shape: pinned image,
+numeric UID, `CapDrop:["ALL"]`, `NoNewPrivileges:true`,
+`ReadonlyRootfs:true`, no binds, explicit bounds, network `none` by
+default or the named internal bridge. Compile never relaxes what the
+caller asked for; it only ever tightens to the locked set. The compiled
+spec is re-validated at the runtime layer before return.
+
+### Mutation-tested invariants (the gate)
+
+`TestPolicyMutationsAreRefused` derives each case from a valid baseline
+by weakening exactly one input (unpinned image, root UID, socket mount,
+host bind, privileged, writable rootfs, missing bounds, …). If a rule
+is deleted, its row fails. Probes in the PR history confirm each guard.
+
+## Rejected alternatives
+
+- **Defaults in the runtime instead of the policy layer.** The adapter
+  would have to guess intent. The split keeps `oci` daemon-neutral
+  (explicit fields, safe zero readings) and puts every *policy* decision
+  where the mutation table can see it.
+- **Tracer-style runtime flags (`--privileged=false` style booleans).**
+  Negative-ask fields (`AllowHostBind`, `Privileged`) exist precisely so
+  the validator can name and refuse them; a compile that silently
+  ignores a request hides caller bugs.
+- **A per-caller escape hatch.** Any field that lets a spec skip the
+  minimum reopens the boundary ADR-8 exists to draw. Relaxation, if ever
+  needed, is a new ADR against a named threat, not a flag.
+
+## Consequences
+
+- M4's controlled execution and M5's DB service build on `Compile`
+  output; the per-run internal bridge (Step B1) attaches through the
+  same `Network` field.
+- The ledger discipline (record-before-create) is Step B2; the
+  real-Docker escape suite is Step B3.
+- Adding a hardening field means extending both the spec validation
+  and its mutation row — the table fails until both exist.

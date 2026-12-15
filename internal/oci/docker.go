@@ -312,15 +312,30 @@ func (r *DockerRuntime) Create(ctx context.Context, spec ContainerSpec) (Contain
 		return Container{}, err
 	}
 	pidsLimit := spec.PidsLimit
-	res, err := r.api.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: spec.Image, Cmd: spec.Command},
+	options := client.ContainerCreateOptions{
+		Config: &container.Config{Image: spec.Image, Cmd: spec.Command, User: spec.UID},
 		HostConfig: &container.HostConfig{Resources: container.Resources{
 			Memory:    spec.MemoryLimitBytes,
 			NanoCPUs:  nanoCPUs(spec.CPULimit),
 			PidsLimit: &pidsLimit,
 		}},
 		Name: spec.Name,
-	})
+	}
+	options.HostConfig.ReadonlyRootfs = spec.ReadonlyRootfs
+	options.HostConfig.CapDrop = append(options.HostConfig.CapDrop, spec.CapDrop...)
+	if spec.NoNewPrivileges {
+		options.HostConfig.SecurityOpt = append(options.HostConfig.SecurityOpt, "no-new-privileges:true")
+	}
+	options.HostConfig.Binds = append(options.HostConfig.Binds, spec.Binds...)
+	switch spec.Network {
+	case NetworkBridge:
+		options.HostConfig.NetworkMode = container.NetworkMode(spec.NetworkAttachment)
+	case NetworkNone, "":
+		// Explicit none (validated): no network at all, never the daemon
+		// default bridge.
+		options.HostConfig.NetworkMode = container.NetworkMode("none")
+	}
+	res, err := r.api.ContainerCreate(ctx, options)
 	if err != nil {
 		return Container{}, mapDaemonError(opCreate, FailureKindCreateFailed, FailureKindCreateFailed, err)
 	}

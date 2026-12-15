@@ -72,14 +72,45 @@ func isSHA256Digest(d string) bool {
 	return err == nil
 }
 
+// NetworkMode is the daemon-neutral network attachment for a container.
+// The zero value is an explicit restriction, never a daemon default.
+type NetworkMode string
+
+const (
+	// NetworkNone attaches no network: the container cannot reach anything,
+	// including its DB peer. This is the sandbox default (ADR-8).
+	NetworkNone NetworkMode = "none"
+	// NetworkBridge attaches the container to the named per-run bridge.
+	NetworkBridge NetworkMode = "bridge"
+)
+
 // ContainerSpec is the minimal explicit input to container creation. Image
 // must be digest-pinned (a ResolvedImage.Reference); zero bounds mean
 // "daemon default". Command overrides the image's entrypoint arguments;
 // nil keeps the image default.
 type ContainerSpec struct {
-	Image            string
-	Name             string
-	Command          []string
+	// Image is the digest-pinned reference to create from.
+	Image string
+	// Name is the container name; empty lets the daemon assign one.
+	Name string
+	// Command overrides the image's entrypoint arguments; nil keeps the
+	// image default.
+	Command []string
+
+	// Hardening (M3 sandbox compile sets these): the runtime refuses to
+	// guess. UID must be a numeric unprivileged user ("1000", "1000:1000"),
+	// ReadonlyRootfs makes the root filesystem immutable, CapDrop governs
+	// Linux capabilities (nil = daemon default; the sandbox passes "ALL"),
+	// NoNewPrivileges sets no_new_privs, Binds are host/volume mounts
+	// (the sandbox validator requires empty), Network is the attachment.
+	UID               string
+	ReadonlyRootfs    bool
+	CapDrop           []string
+	NoNewPrivileges   bool
+	Binds             []string
+	Network           NetworkMode
+	NetworkAttachment string // bridge name when Network == NetworkBridge
+
 	MemoryLimitBytes int64
 	CPULimit         float64
 	PidsLimit        int64
@@ -90,8 +121,8 @@ type ContainerSpec struct {
 const maxCommandArgLen = 4 << 10
 
 // Validate reports whether the spec is admissible. An empty image, a
-// negative bound, or a malformed command is a caller bug classified
-// INVALID_SPEC, detected before any daemon contact.
+// negative bound, a malformed command, or a malformed hardening field is a
+// caller bug classified INVALID_SPEC, detected before any daemon contact.
 func (s ContainerSpec) Validate() error {
 	if strings.TrimSpace(s.Image) == "" {
 		return newError(FailureKindInvalidSpec, opCreate, "container spec has no image", nil)
@@ -103,6 +134,64 @@ func (s ContainerSpec) Validate() error {
 		if arg == "" || len(arg) > maxCommandArgLen {
 			return newError(FailureKindInvalidSpec, opCreate, "container spec has a malformed command argument", nil)
 		}
+	}
+	if s.UID != "" && !isNumericUser(s.UID) {
+		return newError(FailureKindInvalidSpec, opCreate, "container spec user must be numeric (uid[:gid])", nil)
+	}
+	for _, capDrop := range s.CapDrop {
+		if capDrop == "" || len(capDrop) > maxCapLen {
+			return newError(FailureKindInvalidSpec, opCreate, "container spec has a malformed capability", nil)
+		}
+	}
+	if err := s.validateNetwork(); err != nil {
+		return err
+	}
+	for _, bind := range s.Binds {
+		if bind == "" || len(bind) > maxBindLen {
+			return newError(FailureKindInvalidSpec, opCreate, "container spec has a malformed mount", nil)
+		}
+	}
+	return nil
+}
+
+const (
+	maxCapLen  = 64
+	maxBindLen = 8 << 10
+)
+
+// isNumericUser reports whether s is "uid" or "uid:gid" with numeric parts
+// (range-checked later by the daemon; named users are refused here because
+// the sandbox contract requires unprivileged numeric identity).
+func isNumericUser(s string) bool {
+	parts := strings.Split(s, ":")
+	if len(parts) > 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for _, ch := range p {
+			if ch < '0' || ch > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s ContainerSpec) validateNetwork() error {
+	switch s.Network {
+	case "", NetworkNone: // the zero value means none: never a daemon default
+		if s.NetworkAttachment != "" {
+			return newError(FailureKindInvalidSpec, opCreate, "network none cannot name an attachment", nil)
+		}
+	case NetworkBridge:
+		if strings.TrimSpace(s.NetworkAttachment) == "" {
+			return newError(FailureKindInvalidSpec, opCreate, "network bridge requires an attachment name", nil)
+		}
+	default:
+		return newError(FailureKindInvalidSpec, opCreate, "container spec network mode is not recognised", nil)
 	}
 	return nil
 }
