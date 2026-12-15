@@ -19,6 +19,7 @@ const (
 	pkgSource   = "internal/source"
 	pkgDomain   = "internal/domain"
 	pkgRunstore = "internal/runstore"
+	pkgRedact   = "internal/redact"
 )
 
 // hooksPattern is the attribute pattern the executed-files guard requires,
@@ -172,8 +173,12 @@ func TestLayeringDirection(t *testing.T) {
 		"internal/diffgate": {pkgDomain: true, pkgSource: true},
 		"internal/snapshot": {pkgDomain: true, pkgSource: true},
 		pkgSource:           {pkgDomain: true},
-		pkgRunstore:         {pkgDomain: true, "internal/redact": true},
-		"internal/run":      {pkgDomain: true, pkgRunstore: true, "internal/redact": true},
+		pkgRunstore:         {pkgDomain: true, pkgRedact: true},
+		"internal/run":      {pkgDomain: true, pkgRunstore: true, pkgRedact: true},
+		// The OCI runtime boundary (ADR 0010): it sanitizes daemon text
+		// through redact and nothing else internal. It may not reach domain
+		// or the store; the adapter speaks daemon API only.
+		"internal/oci": {pkgRedact: true},
 	}
 
 	files := loadSources(t)

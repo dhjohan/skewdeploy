@@ -1,0 +1,222 @@
+package oci
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// FakeRuntime is the in-memory Runtime test double: it records every call in
+// order, returns scripted errors verbatim when set, and otherwise behaves
+// like a tiny faithful runtime (create → start → inspect → stop → remove).
+// Production code never depends on it; it exists so every consumer boundary
+// has a deterministic fake, per the repo's boundary rule.
+type FakeRuntime struct {
+	mu sync.Mutex
+
+	// Calls records each operation as "op:arg" in call order, e.g.
+	// "resolve:alpine:latest", "create:<image>", "inspect:<id>".
+	Calls []string
+
+	// Resolved is returned by ResolveImage and Pull when no scripted error
+	// is set. An empty Digest makes resolution report IMAGE_NOT_FOUND.
+	Resolved ResolvedImage
+
+	// Scripted errors, returned verbatim (and left classified or not, as the
+	// test set them) when non-nil. Nil means "behave normally".
+	ResolveErr error
+	PullErr    error
+	CreateErr  error
+	StartErr   error
+	InspectErr error
+	StopErr    error
+	RemoveErr  error
+
+	containers map[string]*fakeContainer
+	nextID     int
+}
+
+type fakeContainer struct {
+	spec  ContainerSpec
+	state State
+}
+
+// NewFakeRuntime returns a fake whose default resolution is a valid
+// linux/amd64 digest-pinned image, so tests that do not care about
+// resolution get a well-formed one.
+func NewFakeRuntime() *FakeRuntime {
+	digest := sha256Algo + strings.Repeat("a", sha256Hex)
+	return &FakeRuntime{
+		Resolved: ResolvedImage{
+			Reference: "example.invalid/test@" + digest,
+			Digest:    digest,
+			Platform:  Platform{OS: "linux", Arch: "amd64"},
+		},
+		containers: map[string]*fakeContainer{},
+	}
+}
+
+// SetState replaces a container's scripted state (test scaffolding: drive a
+// container to exited/OOM without standing up a daemon). Unknown ids are
+// ignored.
+func (f *FakeRuntime) SetState(id string, state State) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.containers[id]; ok {
+		c.state = state
+	}
+}
+
+func (f *FakeRuntime) record(call string) {
+	f.Calls = append(f.Calls, call)
+}
+
+// Compile-time proof the fake satisfies the boundary it stands in for.
+var _ Runtime = (*FakeRuntime)(nil)
+
+// ResolveImage implements Runtime.
+func (f *FakeRuntime) ResolveImage(ctx context.Context, ref string, platform Platform) (ResolvedImage, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("resolve:" + ref)
+	if err := ctx.Err(); err != nil {
+		return ResolvedImage{}, classifyContext(opResolve, err)
+	}
+	if f.ResolveErr != nil {
+		return ResolvedImage{}, f.ResolveErr
+	}
+	return f.resolvedLocked(opResolve, platform)
+}
+
+// Pull implements Runtime.
+func (f *FakeRuntime) Pull(ctx context.Context, ref string, platform Platform) (ResolvedImage, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("pull:" + ref)
+	if err := ctx.Err(); err != nil {
+		return ResolvedImage{}, classifyContext(opPull, err)
+	}
+	if f.PullErr != nil {
+		return ResolvedImage{}, f.PullErr
+	}
+	return f.resolvedLocked(opPull, platform)
+}
+
+func (f *FakeRuntime) resolvedLocked(op string, platform Platform) (ResolvedImage, error) {
+	if f.Resolved.Digest == "" {
+		return ResolvedImage{}, newError(FailureKindImageNotFound, op, "image not found", nil)
+	}
+	if platform.OS != "" && platform.Arch != "" &&
+		(platform.OS != f.Resolved.Platform.OS || platform.Arch != f.Resolved.Platform.Arch ||
+			(platform.Variant != "" && platform.Variant != f.Resolved.Platform.Variant)) {
+		return ResolvedImage{}, newError(FailureKindPlatformMismatch, op, "no image for the requested platform", nil)
+	}
+	return f.Resolved, nil
+}
+
+// Create implements Runtime.
+func (f *FakeRuntime) Create(ctx context.Context, spec ContainerSpec) (Container, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("create:" + spec.Image)
+	if err := ctx.Err(); err != nil {
+		return Container{}, classifyContext(opCreate, err)
+	}
+	if err := spec.Validate(); err != nil {
+		return Container{}, err
+	}
+	if f.CreateErr != nil {
+		return Container{}, f.CreateErr
+	}
+	f.nextID++
+	id := fmt.Sprintf("fake-container-%d", f.nextID)
+	f.containers[id] = &fakeContainer{spec: spec}
+	name := spec.Name
+	if name == "" {
+		name = id
+	}
+	return Container{ID: id, Name: name, Image: spec.Image}, nil
+}
+
+// Start implements Runtime.
+func (f *FakeRuntime) Start(ctx context.Context, id string) error {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("start:" + id)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opStart, err)
+	}
+	if f.StartErr != nil {
+		return f.StartErr
+	}
+	c, ok := f.containers[id]
+	if !ok {
+		return newError(FailureKindStartFailed, opStart, "no such container", nil)
+	}
+	c.state = State{Running: true}
+	return nil
+}
+
+// Inspect implements Runtime.
+func (f *FakeRuntime) Inspect(ctx context.Context, id string) (State, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("inspect:" + id)
+	if err := ctx.Err(); err != nil {
+		return State{}, classifyContext(opInspect, err)
+	}
+	if f.InspectErr != nil {
+		return State{}, f.InspectErr
+	}
+	c, ok := f.containers[id]
+	if !ok {
+		return State{}, newError(FailureKindInspectFailed, opInspect, "no such container", nil)
+	}
+	return c.state, nil
+}
+
+// Stop implements Runtime.
+func (f *FakeRuntime) Stop(ctx context.Context, id string, _ time.Duration) error {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("stop:" + id)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opStop, err)
+	}
+	if f.StopErr != nil {
+		return f.StopErr
+	}
+	c, ok := f.containers[id]
+	if !ok {
+		return newError(FailureKindStopFailed, opStop, "no such container", nil)
+	}
+	c.state = State{Exited: true}
+	return nil
+}
+
+// Remove implements Runtime.
+func (f *FakeRuntime) Remove(ctx context.Context, id string) error {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("remove:" + id)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opRemove, err)
+	}
+	if f.RemoveErr != nil {
+		return f.RemoveErr
+	}
+	if _, ok := f.containers[id]; !ok {
+		return newError(FailureKindRemoveFailed, opRemove, "no such container", nil)
+	}
+	delete(f.containers, id)
+	return nil
+}
