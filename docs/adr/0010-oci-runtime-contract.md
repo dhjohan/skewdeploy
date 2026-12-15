@@ -183,6 +183,17 @@ live registry. Two design points:
   integration fixtures. On this Windows workstation (no daemon) the
   suite skips; on `ubuntu-latest` CI it runs for real, in the `verify`
   job (`OCI integration tests (real Docker)` step).
+- **Registry not-found quirk (found by the suite's first CI run).** The
+  daemon's distribution endpoint does not surface a missing manifest as
+  an errdefs not-found: it returns a daemon 500 carrying the registry's
+  `MANIFEST_UNKNOWN` error, so `errdefs.IsNotFound` misses it and the
+  adapter initially classified a missing image `PULL_FAILED`. The
+  adapter's `distribution()` therefore also matches the stable OCI
+  distribution codes (`MANIFEST_UNKNOWN`/`NAME_UNKNOWN`, case-insensitive)
+  as an absence signal — scoped to distribution reads only; container and
+  volume absence still goes through `errdefs.IsNotFound` on the cause.
+  Unit-tested both ways (registry-code error → `IMAGE_NOT_FOUND`;
+  generic registry failure → `PULL_FAILED`).
 - **Spec growth.** The OOM test needed a command, so `ContainerSpec`
   gained `Command []string` (nil = image default; validated pre-contact:
   no empty or >4 KiB arguments). Every created container is removed via

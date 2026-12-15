@@ -292,6 +292,27 @@ func TestDockerResolveIndexPullsChild(t *testing.T) {
 	}
 }
 
+// TestDockerResolveRegistryNotFoundText: the daemon surfaces a missing
+// manifest on the distribution endpoint as a 500 carrying the registry's
+// MANIFEST_UNKNOWN code, not as an errdefs not-found. The adapter must
+// still classify it IMAGE_NOT_FOUND — and must not over-match generic
+// failures that merely mention other words.
+func TestDockerResolveRegistryNotFoundText(t *testing.T) {
+	t.Parallel()
+	daemon500 := errors.New("Error response from daemon: manifest unknown: manifest unknown")
+	fake := &fakeDockerClient{distQueue: []distOutcome{{err: daemon500}}}
+	r := oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND for a registry manifest-unknown", oci.KindOf(err), err)
+	}
+
+	fake = &fakeDockerClient{distQueue: []distOutcome{{err: errors.New("registry timeout after 30s")}}}
+	r = oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindPullFailed {
+		t.Fatalf("kind = %q (%v), want PULL_FAILED for a generic distribution failure", oci.KindOf(err), err)
+	}
+}
+
 // TestDockerResolveIndexPlatformNotListed: requesting a platform the index
 // does not carry fails before any pull.
 func TestDockerResolveIndexPlatformNotListed(t *testing.T) {

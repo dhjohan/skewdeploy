@@ -64,6 +64,21 @@ func NewDockerRuntimeFromEnv(ctx context.Context) (*DockerRuntime, error) {
 	return r, nil
 }
 
+// isRegistryNotFound reports whether a distribution-inspect failure means
+// the reference does not exist in the registry. The daemon's distribution
+// endpoint does not reliably surface registry 404s as errdefs not-found (a
+// missing manifest comes back as a daemon 500 carrying the registry's
+// error), so the stable OCI distribution codes are matched as a fallback.
+// Scoped to distribution reads only — container/volume absence goes through
+// errdefs.IsNotFound via the not-found cause.
+func isRegistryNotFound(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "manifest_unknown") ||
+		strings.Contains(msg, "manifest unknown") ||
+		strings.Contains(msg, "name_unknown") ||
+		strings.Contains(msg, "name unknown")
+}
+
 // mapDaemonError is the single error-mapping funnel: context failures keep
 // their frozen kinds, unreachable daemon is DAEMON_UNAVAILABLE, not-found
 // takes the caller's kind, and everything else takes the operation's failed
@@ -146,6 +161,9 @@ type distribution struct {
 func (r *DockerRuntime) distribution(ctx context.Context, refStr string) (distribution, error) {
 	res, err := r.api.DistributionInspect(ctx, refStr, client.DistributionInspectOptions{})
 	if err != nil {
+		if isRegistryNotFound(err) {
+			return distribution{}, newError(FailureKindImageNotFound, opResolve, "image not found", err)
+		}
 		return distribution{}, mapDaemonError(opResolve, FailureKindPullFailed, FailureKindImageNotFound, err)
 	}
 	desc := res.Descriptor
