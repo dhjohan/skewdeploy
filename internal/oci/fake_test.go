@@ -18,6 +18,10 @@ const testVolumeID = "vol-1"
 
 const testSleepCmd = "sleep"
 
+const testBridgeName = "skewdeploy-run-bridge"
+
+const testNetworkID = "net-1"
+
 const testOSLinux = "linux"
 
 const (
@@ -215,6 +219,34 @@ func TestFakeVolumeLifecycle(t *testing.T) {
 	}
 	if err := f.RemoveVolume(testBackground, "ghost"); oci.KindOf(err) != oci.FailureKindRemoveFailed {
 		t.Fatalf("RemoveVolume(ghost) kind = %q (%v), want REMOVE_FAILED", oci.KindOf(err), err)
+	}
+}
+
+// TestFakeNetworkLifecycle: create/inspect/remove through the fake; absence
+// is INSPECT_FAILED carrying the not-found cause.
+func TestFakeNetworkLifecycle(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+
+	n, err := f.CreateNetwork(testBackground, testBridgeName, oci.NetworkOptions{Internal: true})
+	if err != nil {
+		t.Fatalf("CreateNetwork = %v, want nil", err)
+	}
+	if n.ID == "" || n.Name != testBridgeName || !n.Internal {
+		t.Fatalf("network = %+v, want id/name/internal", n)
+	}
+	got, err := f.InspectNetwork(testBackground, n.ID)
+	if err != nil || !got.Internal {
+		t.Fatalf("InspectNetwork = %+v, %v; want the internal network", got, err)
+	}
+	if err := f.RemoveNetwork(testBackground, n.ID); err != nil {
+		t.Fatalf("RemoveNetwork = %v, want nil", err)
+	}
+	if _, err := f.InspectNetwork(testBackground, n.ID); !oci.IsNotFound(err) {
+		t.Fatalf("InspectNetwork after remove IsNotFound = false (%v), want true", err)
+	}
+	if _, err := f.CreateNetwork(testBackground, "", oci.NetworkOptions{}); oci.KindOf(err) != oci.FailureKindInvalidSpec {
+		t.Fatalf("empty name kind = %q (%v), want INVALID_SPEC", oci.KindOf(err), err)
 	}
 }
 
