@@ -185,19 +185,22 @@ live registry. Two design points:
   job (`OCI integration tests (real Docker)` step).
 - **Registry not-found quirk (found by the suite's first CI runs).** The
   daemon's distribution endpoint does not surface a missing image as an
-  errdefs not-found. Observed against a real daemon: Docker Hub's auth
-  service answers `401 unauthorized: authentication required` for a
-  token scope naming a nonexistent repository, and the adapter initially
-  classified that `PULL_FAILED`. `distribution()` therefore treats two
-  further absence signals as `IMAGE_NOT_FOUND`, scoped to distribution
-  reads only: `errdefs.ErrUnauthenticated` (the 401 arm; for anonymous
-  public resolution a private image without credentials reads the same
-  way — "not resolvable" is the actionable classification) and the
-  stable OCI distribution codes (`MANIFEST_UNKNOWN`/`NAME_UNKNOWN`) for
-  daemons/registries that propagate them. Container and volume absence
-  still goes through `errdefs.IsNotFound` on the cause. Unit-tested both
-  ways (registry-code and unauthorized errors → `IMAGE_NOT_FOUND`;
-  generic registry failure → `PULL_FAILED`).
+  errdefs not-found. Observed against a real daemon (error chain from
+  CI): Docker Hub's auth service refuses a token scope for a nonexistent
+  repository, and the daemon propagates it as a **500** carrying
+  `unauthorized: authentication required` — neither `ErrNotFound` nor a
+  clean 401 the client could classify. `distribution()` therefore
+  treats three further absence signals as `IMAGE_NOT_FOUND`, scoped to
+  distribution reads only: `errdefs.ErrUnauthenticated` (daemons that do
+  return a clean 401), the stable OCI distribution codes
+  (`MANIFEST_UNKNOWN`/`NAME_UNKNOWN`), and the registry's
+  `unauthorized: authentication required` message. For anonymous public
+  resolution a private image without credentials reads the same way —
+  "not resolvable" is the actionable classification. Container and
+  volume absence still goes through `errdefs.IsNotFound` on the cause.
+  Unit-tested all ways (registry-code, clean-401, and daemon-500
+  unauthorized errors → `IMAGE_NOT_FOUND`; generic registry failure →
+  `PULL_FAILED`).
 - **Spec growth.** The OOM test needed a command, so `ContainerSpec`
   gained `Command []string` (nil = image default; validated pre-contact:
   no empty or >4 KiB arguments). Every created container is removed via

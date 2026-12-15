@@ -65,23 +65,25 @@ func NewDockerRuntimeFromEnv(ctx context.Context) (*DockerRuntime, error) {
 }
 
 // isRegistryNotFound reports whether a distribution-inspect failure means
-// the reference does not exist in the registry. Two daemon behaviours make
-// errdefs alone insufficient here (both observed against a real daemon):
-// a missing manifest can surface as a daemon 500 carrying the registry's
-// MANIFEST_UNKNOWN code, and Docker Hub's auth service answers 401
-// "unauthorized" for a token scope naming a nonexistent repository — the
-// caller checks ErrUnauthenticated alongside this match. Scoped to
-// distribution reads only — container/volume absence goes through
-// errdefs.IsNotFound via the not-found cause. The unauthenticated arm also
-// catches private images resolved without credentials; for anonymous
-// public resolution both read as "not resolvable", which is the actionable
-// classification.
+// the reference does not exist in the registry. Errdefs alone is
+// insufficient here (all three observed against a real daemon): a missing
+// manifest can surface as a daemon 500 carrying the registry's
+// MANIFEST_UNKNOWN code; Docker Hub's auth service refuses a token scope
+// for a nonexistent repository with "unauthorized: authentication
+// required", which the daemon propagates under a 500 — so the caller
+// checks ErrUnauthenticated (daemons that do return a clean 401) alongside
+// this text match. Scoped to distribution reads only — container/volume
+// absence goes through errdefs.IsNotFound via the not-found cause. The
+// unauthenticated arm also catches private images resolved without
+// credentials; for anonymous public resolution both read as "not
+// resolvable", which is the actionable classification.
 func isRegistryNotFound(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "manifest_unknown") ||
 		strings.Contains(msg, "manifest unknown") ||
 		strings.Contains(msg, "name_unknown") ||
-		strings.Contains(msg, "name unknown")
+		strings.Contains(msg, "name unknown") ||
+		strings.Contains(msg, "unauthorized: authentication required")
 }
 
 // mapDaemonError is the single error-mapping funnel: context failures keep

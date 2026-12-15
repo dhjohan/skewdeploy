@@ -313,6 +313,24 @@ func TestDockerResolveRegistryNotFoundText(t *testing.T) {
 	}
 }
 
+// TestDockerResolveDaemon500UnauthorizedIsNotFound: against a real daemon,
+// a missing repository surfaced as a daemon 500 whose body carries the
+// registry's "unauthorized: authentication required" — neither errdefs
+// not-found nor a clean 401. Anonymous resolution must still read that as
+// IMAGE_NOT_FOUND, not a pull failure.
+func TestDockerResolveDaemon500UnauthorizedIsNotFound(t *testing.T) {
+	t.Parallel()
+	daemon500 := errors.Join(
+		errors.New("Error response from daemon: errors:\n\tunauthorized: authentication required"),
+		errdefs.ErrInternal)
+	fake := &fakeDockerClient{distQueue: []distOutcome{{err: daemon500}}}
+	r := oci.NewDockerRuntime(fake)
+
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND for a daemon-500 registry unauthorized", oci.KindOf(err), err)
+	}
+}
+
 // TestDockerResolveUnauthorizedIsNotFound: against Docker Hub, a missing
 // repository surfaces as 401 "unauthorized: authentication required" (the
 // auth service refuses a token scope for a nonexistent repo), which the
