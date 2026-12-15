@@ -9,12 +9,14 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/sandbox"
 )
 
+const testUID = "1000:1000"
+
 // validSpec is the policy-passing baseline every mutation is derived from.
 func validSpec() sandbox.Spec {
 	return sandbox.Spec{
 		Image:            "docker.io/library/alpine@sha256:" + strings.Repeat("a", 64),
 		Name:             "cell-0",
-		UID:              "1000:1000",
+		UID:              testUID,
 		MemoryLimitBytes: 256 << 20,
 		CPULimit:         1.0,
 		PidsLimit:        128,
@@ -34,7 +36,7 @@ func TestCompileEmitsLockedSpec(t *testing.T) {
 	if out.Image != validSpec().Image || out.Name != "cell-0" {
 		t.Fatalf("compiled identity = %q/%q, want the spec's image and name", out.Image, out.Name)
 	}
-	if out.UID != "1000:1000" || !out.ReadonlyRootfs || !out.NoNewPrivileges {
+	if out.UID != testUID || !out.ReadonlyRootfs || !out.NoNewPrivileges {
 		t.Fatalf("hardening = uid=%q readonly=%v nonewpriv=%v, want 1000:1000/true/true", out.UID, out.ReadonlyRootfs, out.NoNewPrivileges)
 	}
 	if !slices.Equal(out.CapDrop, []string{"ALL"}) {
