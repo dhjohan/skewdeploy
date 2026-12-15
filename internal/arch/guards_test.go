@@ -263,6 +263,9 @@ func TestSkipsAreJustified(t *testing.T) {
 		"internal/oci/docker_integration_test.go": {
 			"a reachable Docker daemon is required for this integration fixture",
 		},
+		"internal/sandbox/integration_test.go": {
+			"a reachable Docker daemon is required for this integration fixture",
+		},
 	}
 
 	files := loadSources(t)
