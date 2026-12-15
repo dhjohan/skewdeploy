@@ -482,6 +482,85 @@ func TestDockerCreateMapsCommand(t *testing.T) {
 	}
 }
 
+// TestDockerCreateMapsHardening: UID, read-only rootfs, cap-drop,
+// no-new-privileges, binds, and network mode reach the daemon verbatim.
+func TestDockerCreateMapsHardening(t *testing.T) {
+	t.Parallel()
+	fake := &fakeDockerClient{createID: "hard-1"}
+	r := oci.NewDockerRuntime(fake)
+
+	spec := oci.ContainerSpec{
+		Image:             "docker.io/library/alpine@" + testDigestA,
+		UID:               "1000:1000",
+		ReadonlyRootfs:    true,
+		CapDrop:           []string{"ALL"},
+		NoNewPrivileges:   true,
+		Network:           oci.NetworkBridge,
+		NetworkAttachment: "skewdeploy-run-bridge",
+		Binds:             []string{"vol:/data:rw"},
+	}
+	if _, err := r.Create(testBackground, spec); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	opts := fake.createOpts
+	if opts.Config == nil || opts.Config.User != "1000:1000" {
+		t.Fatalf("config user = %+v, want 1000:1000", opts.Config)
+	}
+	hc := opts.HostConfig
+	if hc == nil || !hc.ReadonlyRootfs {
+		t.Fatalf("readonly rootfs = %+v, want true", hc)
+	}
+	if !slices.Equal(hc.CapDrop, []string{"ALL"}) {
+		t.Fatalf("capdrop = %v, want [ALL]", hc.CapDrop)
+	}
+	if !slices.Contains(hc.SecurityOpt, "no-new-privileges:true") {
+		t.Fatalf("security opt = %v, want no-new-privileges:true", hc.SecurityOpt)
+	}
+	if string(hc.NetworkMode) != "skewdeploy-run-bridge" {
+		t.Fatalf("network mode = %q, want the bridge name", hc.NetworkMode)
+	}
+	if !slices.Equal(hc.Binds, spec.Binds) {
+		t.Fatalf("binds = %v, want %v", hc.Binds, spec.Binds)
+	}
+
+	// Network none is explicit, never the daemon default.
+	fake2 := &fakeDockerClient{createID: "hard-2"}
+	r2 := oci.NewDockerRuntime(fake2)
+	if _, err := r2.Create(testBackground, oci.ContainerSpec{
+		Image:   "docker.io/library/alpine@" + testDigestA,
+		Network: oci.NetworkNone,
+	}); err != nil {
+		t.Fatalf("Create(none) = %v, want nil", err)
+	}
+	if string(fake2.createOpts.HostConfig.NetworkMode) != "none" {
+		t.Fatalf("network mode = %q, want none", fake2.createOpts.HostConfig.NetworkMode)
+	}
+}
+
+// TestDockerCreateRejectsMalformedHardening: named users, unknown network
+// modes, a bridge without a name, and empty capabilities are refused
+// INVALID_SPEC before any daemon contact.
+func TestDockerCreateRejectsMalformedHardening(t *testing.T) {
+	t.Parallel()
+	for name, spec := range map[string]oci.ContainerSpec{
+		"named user":          {Image: testImageRef, UID: "root", Network: oci.NetworkNone},
+		"unknown network":     {Image: testImageRef, Network: "host"},
+		"bridge without name": {Image: testImageRef, Network: oci.NetworkBridge},
+		"none with name":      {Image: testImageRef, Network: oci.NetworkNone, NetworkAttachment: "x"},
+		"empty capability":    {Image: testImageRef, CapDrop: []string{""}, Network: oci.NetworkNone},
+		"empty bind":          {Image: testImageRef, Binds: []string{""}, Network: oci.NetworkNone},
+	} {
+		fake := &fakeDockerClient{}
+		r := oci.NewDockerRuntime(fake)
+		if _, err := r.Create(testBackground, spec); oci.KindOf(err) != oci.FailureKindInvalidSpec {
+			t.Fatalf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
+		}
+		if len(fake.calls) != 0 {
+			t.Fatalf("%s: calls = %v, want none (validation precedes daemon contact)", name, fake.calls)
+		}
+	}
+}
+
 // TestDockerVolumeOps: volume inspect/remove map through the adapter with
 // forced removal, and absence stays INSPECT_FAILED wrapping not-found.
 func TestDockerVolumeOps(t *testing.T) {
