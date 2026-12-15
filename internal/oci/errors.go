@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/containerd/errdefs"
+
 	"github.com/dhjohan/skewdeploy/internal/redact"
 )
 
@@ -101,6 +103,12 @@ func (e *Error) Error() string {
 
 // Unwrap exposes the single underlying cause.
 func (e *Error) Unwrap() error { return e.Err }
+
+// IsNotFound reports whether err means "the object does not exist" — the
+// absence signal cleanup paths verify against. It is deliberately narrower
+// than KindOf == INSPECT_FAILED: a daemon-side inspect failure and a genuine
+// absence share a kind, and only this check tells them apart.
+func IsNotFound(err error) bool { return errdefs.IsNotFound(err) }
 
 // KindOf extracts the frozen kind from an oci failure. It returns the empty
 // kind when err carries no oci classification — callers must treat that as

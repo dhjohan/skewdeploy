@@ -20,6 +20,7 @@ const (
 	pkgDomain   = "internal/domain"
 	pkgRunstore = "internal/runstore"
 	pkgRedact   = "internal/redact"
+	pkgOCI      = "internal/oci"
 )
 
 // hooksPattern is the attribute pattern the executed-files guard requires,
@@ -169,16 +170,22 @@ func TestLayeringDirection(t *testing.T) {
 			// The M1 manager is the CLI's run-state dependency. runstore is
 			// deliberately absent: the CLI must not skip the manager.
 			"internal/run": true,
+			// The CLI composes the close verifier from the runtime boundary
+			// (ADR 0010) and injects it into the manager; it never speaks
+			// to the daemon itself.
+			pkgOCI: true,
 		},
 		"internal/diffgate": {pkgDomain: true, pkgSource: true},
 		"internal/snapshot": {pkgDomain: true, pkgSource: true},
 		pkgSource:           {pkgDomain: true},
 		pkgRunstore:         {pkgDomain: true, pkgRedact: true},
-		"internal/run":      {pkgDomain: true, pkgRunstore: true, pkgRedact: true},
+		// run also imports oci: the close verifier is the run→runtime
+		// boundary (ADR 0010). It may not skip oci to the store or daemon.
+		"internal/run": {pkgDomain: true, pkgRunstore: true, pkgRedact: true, pkgOCI: true},
 		// The OCI runtime boundary (ADR 0010): it sanitizes daemon text
 		// through redact and nothing else internal. It may not reach domain
 		// or the store; the adapter speaks daemon API only.
-		"internal/oci": {pkgRedact: true},
+		pkgOCI: {pkgRedact: true},
 	}
 
 	files := loadSources(t)

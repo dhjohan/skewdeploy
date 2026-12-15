@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/oci"
 	"github.com/dhjohan/skewdeploy/internal/run"
 )
 
@@ -42,6 +43,9 @@ const (
 	testRunID2    = "run-0002-efgh"
 )
 
+// outcomeCompleted is the --outcome value the close tests drive.
+const outcomeCompleted = "COMPLETED"
+
 // runTestDeps opens real managers on test state roots with a fixed clock, so
 // the CLI is exercised against the same durable behavior production uses.
 func runTestDeps(t *testing.T) RunDeps {
@@ -54,11 +58,12 @@ func runTestDeps(t *testing.T) RunDeps {
 func runTestDepsAt(t *testing.T, now func() time.Time) RunDeps {
 	t.Helper()
 	return RunDeps{
-		NewManager: func(stateRoot string) (*run.Manager, error) {
+		NewManager: func(stateRoot string, verify func(context.Context, domain.LedgerResource) error) (*run.Manager, error) {
 			return run.OpenManager(stateRoot, run.Options{
-				Now:      now,
-				HolderID: "holder-1",
-				LeaseTTL: time.Hour,
+				Now:           now,
+				HolderID:      "holder-1",
+				LeaseTTL:      time.Hour,
+				CloseVerifier: verify,
 			})
 		},
 	}
@@ -70,7 +75,7 @@ func runTestDepsAt(t *testing.T, now func() time.Time) RunDeps {
 // same durable state root.
 func startRunViaManager(t *testing.T, deps RunDeps, root string) {
 	t.Helper()
-	m, err := deps.NewManager(root)
+	m, err := deps.NewManager(root, nil)
 	if err != nil {
 		t.Fatalf("NewManager = %v, want nil", err)
 	}
@@ -210,7 +215,7 @@ func TestRunCloseCompletesARun(t *testing.T) {
 	startRunViaManager(t, deps, root)
 
 	var out, errOut bytes.Buffer
-	args := []string{flagStateRoot, root, flagOutcome, "COMPLETED", "--reason", "done <b>", testRunID}
+	args := []string{flagStateRoot, root, flagOutcome, outcomeCompleted, "--reason", "done <b>", testRunID}
 	code := RunRun(testBackground, subClose, args, deps, &out, &errOut)
 	if code != 0 {
 		t.Fatalf("run close exit = %d, want 0 (stderr=%s)", code, errOut.String())
@@ -302,7 +307,7 @@ func TestRunCloseOutcomeValidation(t *testing.T) {
 // writes nothing to stdout and exits non-zero.
 func TestRunCloseUnknownRunFails(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := RunRun(testBackground, subClose, []string{flagStateRoot, t.TempDir(), flagOutcome, "COMPLETED", "run-9999-zzzz"}, runTestDeps(t), &out, &errOut)
+	code := RunRun(testBackground, subClose, []string{flagStateRoot, t.TempDir(), flagOutcome, outcomeCompleted, "run-9999-zzzz"}, runTestDeps(t), &out, &errOut)
 	if code == 0 {
 		t.Fatal("close of an unknown run exit = 0, want a classified failure")
 	}
@@ -412,6 +417,46 @@ func TestRunList(t *testing.T) {
 	}
 	if len(emptyReport.Runs) != 0 {
 		t.Fatalf("runs = %+v, want empty", emptyReport.Runs)
+	}
+}
+
+// TestRunCloseVerifierFactoryFailureRefuses: when the verifier cannot be
+// built (daemon unreachable), `run close` refuses before the manager opens —
+// nothing is written, stdout stays empty, and the run is still live
+// afterwards. Cleanup is never claimed without proof capability.
+func TestRunCloseVerifierFactoryFailureRefuses(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	deps := runTestDeps(t)
+	startRunViaManager(t, deps, root)
+	deps.NewCloseVerifier = func(context.Context) (func(context.Context, domain.LedgerResource) error, error) {
+		return nil, &oci.Error{Kind: oci.FailureKindDaemonUnavailable, Op: "oci", Detail: "daemon unreachable"}
+	}
+
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subClose, []string{flagStateRoot, root, flagOutcome, outcomeCompleted, testRunID}, deps, &out, &errOut)
+	if code == 0 {
+		t.Fatal("close with an unbuildable verifier exit = 0, want a classified refusal")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty when nothing was written", out.String())
+	}
+	if !strings.Contains(errOut.String(), "daemon unreachable") {
+		t.Fatalf("stderr = %q, want the daemon-unreachable explanation", errOut.String())
+	}
+
+	// The run must still be live: the refusal happened before any write.
+	m, err := deps.NewManager(root, nil)
+	if err != nil {
+		t.Fatalf("NewManager = %v, want nil", err)
+	}
+	defer func() { _ = m.CloseStore(testBackground) }()
+	insp, err := m.Inspect(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("Inspect = %v, want nil", err)
+	}
+	if insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING (the refused close wrote nothing)", insp.Report.Status)
 	}
 }
 

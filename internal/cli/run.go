@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/oci"
 	"github.com/dhjohan/skewdeploy/internal/run"
 )
 
@@ -30,8 +31,16 @@ const (
 // RunDeps carries injectable collaborators for the run command surface. The
 // CLI owns parsing, exit codes, and rendering; the manager owns lifecycle.
 type RunDeps struct {
-	// NewManager opens a manager on the given state root.
-	NewManager func(stateRoot string) (*run.Manager, error)
+	// NewManager opens a manager on the given state root. verify is the
+	// close verifier for this invocation (nil outside `run close`, where
+	// the M1 seam applies) — see NewCloseVerifier.
+	NewManager func(stateRoot string, verify func(context.Context, domain.LedgerResource) error) (*run.Manager, error)
+	// NewCloseVerifier builds the resource verifier for `run close` only.
+	// It is consulted before the manager opens: a construction failure
+	// (e.g. the daemon is unreachable) refuses the command before anything
+	// is written, rather than terminalizing cleanup nobody can prove.
+	// Nil leaves the M1 seam in place (tests).
+	NewCloseVerifier func(ctx context.Context) (func(context.Context, domain.LedgerResource) error, error)
 }
 
 // DefaultRunDeps wires the production manager factory. The working directory
@@ -39,12 +48,19 @@ type RunDeps struct {
 // rejected rather than silently writing durable state into it.
 func DefaultRunDeps() RunDeps {
 	return RunDeps{
-		NewManager: func(stateRoot string) (*run.Manager, error) {
+		NewManager: func(stateRoot string, verify func(context.Context, domain.LedgerResource) error) (*run.Manager, error) {
 			wd, err := os.Getwd()
 			if err != nil {
 				return nil, err
 			}
-			return run.OpenManager(stateRoot, run.Options{RepoDir: wd})
+			return run.OpenManager(stateRoot, run.Options{RepoDir: wd, CloseVerifier: verify})
+		},
+		NewCloseVerifier: func(ctx context.Context) (func(context.Context, domain.LedgerResource) error, error) {
+			rt, err := oci.NewDockerRuntimeFromEnv(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return run.CloseVerifierForRuntime(rt), nil
 		},
 	}
 }
@@ -113,7 +129,20 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 		return 2
 	}
 
-	manager, err := deps.NewManager(*stateRoot)
+	// Only `run close` needs a verifier, and only close builds one: other
+	// subcommands never pay a daemon ping. A construction failure refuses
+	// the command before the manager opens — nothing is written.
+	var verifier func(context.Context, domain.LedgerResource) error
+	if sub == subClose && deps.NewCloseVerifier != nil {
+		v, err := deps.NewCloseVerifier(ctx)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "skewdeploy run %s: %v\n", sub, err)
+			return exitCodeForError(err)
+		}
+		verifier = v
+	}
+
+	manager, err := deps.NewManager(*stateRoot, verifier)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "skewdeploy run %s: %v\n", sub, err)
 		return exitCodeForError(err)

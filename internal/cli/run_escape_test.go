@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/dhjohan/skewdeploy/internal/domain"
 	"github.com/dhjohan/skewdeploy/internal/run"
 )
 
@@ -118,8 +120,8 @@ func TestRunStateRootContainmentFollowsSymlinks(t *testing.T) {
 	if err := os.Symlink(repo, link); err != nil {
 		t.Fatalf("Symlink = %v, want nil", err)
 	}
-	deps := RunDeps{NewManager: func(stateRoot string) (*run.Manager, error) {
-		return run.OpenManager(stateRoot, run.Options{RepoDir: repo})
+	deps := RunDeps{NewManager: func(stateRoot string, verify func(context.Context, domain.LedgerResource) error) (*run.Manager, error) {
+		return run.OpenManager(stateRoot, run.Options{RepoDir: repo, CloseVerifier: verify})
 	}}
 
 	// Beneath-repo after resolution: rejected, nothing created.

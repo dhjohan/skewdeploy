@@ -136,3 +136,34 @@ pings once, so an unreachable daemon fails construction as
 `DAEMON_UNAVAILABLE`. `Remove` is forced deletion; callers that want
 grace stop first. `./internal/oci` joined CI's repeated-core `-count=5`
 list in the same PR.
+
+## As-built: close verifiers (M2 Step 3)
+
+`run.CloseVerifierForRuntime(rt)` fills the M1 seam. For each ledger
+entry (`<kind>:<id>` keys; prefix must equal `Kind`) it proves absence:
+inspect → absent is verified; present is removed and re-inspected;
+still-present is a failure. Absence is decided by `oci.IsNotFound`
+(`errdefs.IsNotFound` through the wrapped cause), never by kind alone —
+an `INSPECT_FAILED` from a down daemon must not read as "gone". Kinds the
+runtime does not own (`container`, `volume`) and malformed keys are
+refused `INVALID_RECORD`; the entry stays unremoved with the failure
+recorded, per the M1 close contract.
+
+`Runtime` grew `InspectVolume`/`RemoveVolume` for this (volumes are
+created by their owners — M5 — never by the runtime contract).
+`oci.IsNotFound` is the exported absence check; the fake wraps
+`errdefs.ErrNotFound` on absent containers/volumes so fake and adapter
+agree.
+
+Ledger recording maps frozen kinds onto the domain vocabulary
+(`failureKindToDomain`): `TIMEOUT`→`TIMEOUT`, `CANCELLED`→`CANCELLED`,
+`DAEMON_UNAVAILABLE`→new `domain.ErrorKindDaemonUnavailable`, everything
+else → `COMMAND_FAILED` with the OCI text preserved in the message.
+
+CLI wiring: `RunDeps.NewManager` now takes the verifier;
+`NewCloseVerifier` builds it (production: `NewDockerRuntimeFromEnv` →
+`run.CloseVerifierForRuntime`) for `run close` only, before the manager
+opens. A construction failure (daemon down) refuses the command with
+nothing written — cleanup is never claimed without proof capability,
+and no other subcommand pays a daemon ping. Layering gained two edges
+with written justification: `run → oci`, `cli → oci`.

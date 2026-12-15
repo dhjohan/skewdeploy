@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/containerd/errdefs"
 )
 
 // FakeRuntime is the in-memory Runtime test double: it records every call in
@@ -34,7 +36,12 @@ type FakeRuntime struct {
 	StopErr    error
 	RemoveErr  error
 
+	// InspectVolumeErr and RemoveVolumeErr script volume-operation failures.
+	InspectVolumeErr error
+	RemoveVolumeErr  error
+
 	containers map[string]*fakeContainer
+	volumes    map[string]Volume
 	nextID     int
 }
 
@@ -55,7 +62,16 @@ func NewFakeRuntime() *FakeRuntime {
 			Platform:  Platform{OS: "linux", Arch: "amd64"},
 		},
 		containers: map[string]*fakeContainer{},
+		volumes:    map[string]Volume{},
 	}
+}
+
+// SeedVolume registers a volume as existing (test scaffolding: volumes are
+// created by their owners, never by this fake's contract).
+func (f *FakeRuntime) SeedVolume(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.volumes[id] = Volume{ID: id, Name: id}
 }
 
 // SetState replaces a container's scripted state (test scaffolding: drive a
@@ -157,7 +173,7 @@ func (f *FakeRuntime) Start(ctx context.Context, id string) error {
 	}
 	c, ok := f.containers[id]
 	if !ok {
-		return newError(FailureKindStartFailed, opStart, "no such container", nil)
+		return newError(FailureKindStartFailed, opStart, "no such container", errdefs.ErrNotFound)
 	}
 	c.state = State{Running: true}
 	return nil
@@ -177,7 +193,7 @@ func (f *FakeRuntime) Inspect(ctx context.Context, id string) (State, error) {
 	}
 	c, ok := f.containers[id]
 	if !ok {
-		return State{}, newError(FailureKindInspectFailed, opInspect, "no such container", nil)
+		return State{}, newError(FailureKindInspectFailed, opInspect, "no such container", errdefs.ErrNotFound)
 	}
 	return c.state, nil
 }
@@ -196,7 +212,7 @@ func (f *FakeRuntime) Stop(ctx context.Context, id string, _ time.Duration) erro
 	}
 	c, ok := f.containers[id]
 	if !ok {
-		return newError(FailureKindStopFailed, opStop, "no such container", nil)
+		return newError(FailureKindStopFailed, opStop, "no such container", errdefs.ErrNotFound)
 	}
 	c.state = State{Exited: true}
 	return nil
@@ -215,8 +231,46 @@ func (f *FakeRuntime) Remove(ctx context.Context, id string) error {
 		return f.RemoveErr
 	}
 	if _, ok := f.containers[id]; !ok {
-		return newError(FailureKindRemoveFailed, opRemove, "no such container", nil)
+		return newError(FailureKindRemoveFailed, opRemove, "no such container", errdefs.ErrNotFound)
 	}
 	delete(f.containers, id)
+	return nil
+}
+
+// InspectVolume implements Runtime.
+func (f *FakeRuntime) InspectVolume(ctx context.Context, id string) (Volume, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("inspect-volume:" + id)
+	if err := ctx.Err(); err != nil {
+		return Volume{}, classifyContext(opInspect, err)
+	}
+	if f.InspectVolumeErr != nil {
+		return Volume{}, f.InspectVolumeErr
+	}
+	v, ok := f.volumes[id]
+	if !ok {
+		return Volume{}, newError(FailureKindInspectFailed, opInspect, "no such volume", errdefs.ErrNotFound)
+	}
+	return v, nil
+}
+
+// RemoveVolume implements Runtime.
+func (f *FakeRuntime) RemoveVolume(ctx context.Context, id string) error {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("remove-volume:" + id)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opRemove, err)
+	}
+	if f.RemoveVolumeErr != nil {
+		return f.RemoveVolumeErr
+	}
+	if _, ok := f.volumes[id]; !ok {
+		return newError(FailureKindRemoveFailed, opRemove, "no such volume", errdefs.ErrNotFound)
+	}
+	delete(f.volumes, id)
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/oci"
 	"github.com/dhjohan/skewdeploy/internal/redact"
 	"github.com/dhjohan/skewdeploy/internal/runstore"
 )
@@ -894,7 +895,10 @@ func classifyContextFailure(op string, err error) error {
 }
 
 // classifyCloseFailure preserves a known classification from the verifier's
-// error and otherwise maps context failures and unknown causes.
+// error and otherwise maps context failures and unknown causes. An OCI
+// failure keeps its frozen kind where the domain vocabulary has an
+// equivalent (the ADR-7 attribute rule); the rest collapse to
+// COMMAND_FAILED with the OCI text preserved in the recorded message.
 func classifyCloseFailure(err error) domain.ErrorKind {
 	var storeErr *runstore.Error
 	if errors.As(err, &storeErr) {
@@ -904,6 +908,9 @@ func classifyCloseFailure(err error) domain.ErrorKind {
 	if errors.As(err, &runErr) {
 		return runErr.Kind
 	}
+	if kind := oci.KindOf(err); kind.IsValid() {
+		return failureKindToDomain(kind)
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		return domain.ErrorKindCancelled
@@ -912,6 +919,34 @@ func classifyCloseFailure(err error) domain.ErrorKind {
 	default:
 		return domain.ErrorKindCommandFailed
 	}
+}
+
+// failureKindToDomain maps the frozen OCI kinds onto the domain vocabulary
+// for the ledger's recorded close error. Every frozen kind is listed: the
+// ones without a domain equivalent collapse to COMMAND_FAILED (their OCI
+// text survives in the recorded message).
+func failureKindToDomain(kind oci.FailureKind) domain.ErrorKind {
+	switch kind {
+	case oci.FailureKindTimeout:
+		return domain.ErrorKindTimeout
+	case oci.FailureKindCancelled:
+		return domain.ErrorKindCancelled
+	case oci.FailureKindDaemonUnavailable:
+		return domain.ErrorKindDaemonUnavailable
+	case oci.FailureKindImageNotFound,
+		oci.FailureKindPullFailed,
+		oci.FailureKindDigestMismatch,
+		oci.FailureKindPlatformMismatch,
+		oci.FailureKindInvalidSpec,
+		oci.FailureKindCreateFailed,
+		oci.FailureKindStartFailed,
+		oci.FailureKindInspectFailed,
+		oci.FailureKindStopFailed,
+		oci.FailureKindRemoveFailed,
+		oci.FailureKindOOMKilled:
+		return domain.ErrorKindCommandFailed
+	}
+	return domain.ErrorKindCommandFailed
 }
 
 // Reclaim is the resume path after a crash: it installs a new lease
