@@ -181,8 +181,15 @@ live registry. Two design points:
   `NewDockerRuntimeFromEnv` and `t.Skip`s with a written reason when no
   daemon answers — the same environment-prerequisite pattern as the git
   integration fixtures. On this Windows workstation (no daemon) the
-  suite skips; on `ubuntu-latest` CI it runs for real, in the `verify`
-  job (`OCI integration tests (real Docker)` step).
+  suite skips; on `ubuntu-latest` CI it runs for real, in the dedicated
+  `OCI integration tests (real Docker)` step of the `verify` job. The
+  general unit-test step passes `-skip Integration` so the real-Docker
+  suite runs exactly once, under the dedicated step.
+- **OOM observability.** The kernel kills an over-limit container with
+  SIGKILL (exit 137), but the daemon's `OOMKilled` flag is not reliably
+  propagated (observed false on ubuntu-latest's daemon), so the
+  integration test asserts exit 137 and logs the flag rather than
+  asserting it. The adapter faithfully maps whatever the daemon reports.
 - **Registry not-found quirk (found by the suite's first CI runs).** The
   daemon's distribution endpoint does not surface a missing image as an
   errdefs not-found. Observed against a real daemon (error chain from
