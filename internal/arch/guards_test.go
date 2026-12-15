@@ -16,12 +16,19 @@ const modulePrefix = "github.com/dhjohan/skewdeploy/"
 
 // Package paths referenced by more than one guard.
 const (
-	pkgSource   = "internal/source"
-	pkgDomain   = "internal/domain"
-	pkgRunstore = "internal/runstore"
-	pkgRedact   = "internal/redact"
-	pkgOCI      = "internal/oci"
+	pkgSource    = "internal/source"
+	pkgDomain    = "internal/domain"
+	pkgRunstore  = "internal/runstore"
+	pkgRedact    = "internal/redact"
+	pkgOCI       = "internal/oci"
+	pkgRun       = "internal/run"
+	pkgSandbox   = "internal/sandbox"
+	pkgExecution = "internal/execution"
 )
+
+// skipDockerDaemon is the environment-prerequisite reason the real-Docker
+// fixtures state, shared here so the skip allowlist stays one literal.
+const skipDockerDaemon = "a reachable Docker daemon is required for this integration fixture"
 
 // hooksPattern is the attribute pattern the executed-files guard requires,
 // and the table labels the canonical tables by these names.
@@ -156,7 +163,10 @@ func TestNoProcessExecutionOutsideSource(t *testing.T) {
 // TestLayeringDirection enforces the M1 dependency direction as a closed
 // allowlist: cmd -> cli -> run -> {domain, runstore, redact}. A package that is
 // not listed may not import any other internal package at all, which keeps
-// domain, redact, and version pure by default.
+// domain, redact, and version pure by default. External tests may additionally
+// compose the real manager with the executor and the sandbox policy layer;
+// those edges live in a separate test-only table and never apply to production
+// files.
 func TestLayeringDirection(t *testing.T) {
 	t.Parallel()
 
@@ -169,7 +179,7 @@ func TestLayeringDirection(t *testing.T) {
 			pkgSource:           true,
 			// The M1 manager is the CLI's run-state dependency. runstore is
 			// deliberately absent: the CLI must not skip the manager.
-			"internal/run": true,
+			pkgRun: true,
 			// The CLI composes the close verifier from the runtime boundary
 			// (ADR 0010) and injects it into the manager; it never speaks
 			// to the daemon itself.
@@ -181,7 +191,7 @@ func TestLayeringDirection(t *testing.T) {
 		pkgRunstore:         {pkgDomain: true, pkgRedact: true},
 		// run also imports oci: the close verifier is the run→runtime
 		// boundary (ADR 0010). It may not skip oci to the store or daemon.
-		"internal/run": {pkgDomain: true, pkgRunstore: true, pkgRedact: true, pkgOCI: true},
+		pkgRun: {pkgDomain: true, pkgRunstore: true, pkgRedact: true, pkgOCI: true},
 		// The OCI runtime boundary (ADR 0010): it sanitizes daemon text
 		// through redact and nothing else internal. It may not reach domain
 		// or the store; the adapter speaks daemon API only.
@@ -190,12 +200,29 @@ func TestLayeringDirection(t *testing.T) {
 		// workload specs into oci.ContainerSpec. It may speak to the
 		// runtime contract and domain vocabulary only — never the store,
 		// the daemon SDK, or processes.
-		"internal/sandbox": {pkgDomain: true, pkgOCI: true},
+		pkgSandbox: {pkgDomain: true, pkgOCI: true},
 		// Controlled execution (ADR 0012): it supervises compiled sandbox
 		// workloads through the runtime contract and records them through
 		// the injected Recorder seam. It may not import run: heartbeat
 		// and lease composition belong to callers, not the executor.
-		"internal/execution": {pkgDomain: true, pkgOCI: true, pkgRedact: true, "internal/sandbox": true},
+		pkgExecution: {pkgDomain: true, pkgOCI: true, pkgRedact: true, pkgSandbox: true},
+	}
+
+	// testOnly holds composition edges that external tests need and
+	// production files must never have. They are applied only to
+	// *_test.go files, so production execution still cannot import run.
+	testOnly := map[string]map[string]bool{
+		// internal/run's external tests compose the real manager with the
+		// executor and the sandbox policy layer exactly as a future caller
+		// will; the manager itself must not import either.
+		pkgRun: {
+			pkgExecution: true,
+			pkgSandbox:   true,
+		},
+		// internal/execution's real-Docker integration test drives the
+		// public manager API as its caller. Production execution code
+		// stays forbidden from importing run.
+		pkgExecution: {pkgRun: true},
 	}
 
 	files := loadSources(t)
@@ -215,6 +242,9 @@ func TestLayeringDirection(t *testing.T) {
 			}
 			edges++
 			if allowed[f.pkg][target] {
+				continue
+			}
+			if strings.HasSuffix(f.path, "_test.go") && testOnly[f.pkg][target] {
 				continue
 			}
 			t.Fatalf("%s imports %s, which the layering forbids; record a new allowed edge in this test only with a written justification", f.path, p)
@@ -266,10 +296,13 @@ func TestSkipsAreJustified(t *testing.T) {
 			"git executable is required for this integration fixture",
 		},
 		"internal/oci/docker_integration_test.go": {
-			"a reachable Docker daemon is required for this integration fixture",
+			skipDockerDaemon,
 		},
 		"internal/sandbox/integration_test.go": {
-			"a reachable Docker daemon is required for this integration fixture",
+			skipDockerDaemon,
+		},
+		"internal/execution/integration_test.go": {
+			skipDockerDaemon,
 		},
 	}
 
