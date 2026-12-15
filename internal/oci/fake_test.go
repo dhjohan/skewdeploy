@@ -16,6 +16,8 @@ const testImageRef = "example.invalid/test@sha256:x"
 
 const testVolumeID = "vol-1"
 
+const testSleepCmd = "sleep"
+
 const testOSLinux = "linux"
 
 const (
@@ -109,6 +111,8 @@ func TestFakeCreateValidatesSpec(t *testing.T) {
 		"negative memory": {Image: testImageRef, MemoryLimitBytes: -1},
 		"negative cpu":    {Image: testImageRef, CPULimit: -0.5},
 		"negative pids":   {Image: testImageRef, PidsLimit: -1},
+		"empty arg":       {Image: testImageRef, Command: []string{testSleepCmd, ""}},
+		"oversized arg":   {Image: testImageRef, Command: []string{strings.Repeat("y", 5000)}},
 	} {
 		if _, err := f.Create(testBackground, spec); oci.KindOf(err) != oci.FailureKindInvalidSpec {
 			t.Fatalf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)

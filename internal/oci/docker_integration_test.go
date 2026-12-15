@@ -1,0 +1,179 @@
+package oci_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/dhjohan/skewdeploy/internal/oci"
+)
+
+// This file is M2's real-Docker gate: it runs only where a daemon is
+// reachable (Linux CI), and skips with a written reason elsewhere — the
+// same environment-prerequisite pattern as the git integration fixtures.
+// Every created container is removed via cleanup, even on failure.
+
+// requireDockerRuntime returns a daemon-backed runtime or skips the test.
+// The ping inside construction is the availability check: no daemon, no
+// integration test — never a silent pass.
+func requireDockerRuntime(t *testing.T) oci.Runtime {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rt, err := oci.NewDockerRuntimeFromEnv(ctx)
+	if err != nil {
+		t.Skipf("a reachable Docker daemon is required for this integration fixture: %v", err)
+	}
+	return rt
+}
+
+// removeOnCleanup force-removes a container when the test ends, on a
+// detached bounded context so a cancelled test still cleans up.
+func removeOnCleanup(t *testing.T, rt oci.Runtime, id string) {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+		defer cancel()
+		_ = rt.Remove(ctx, id)
+	})
+}
+
+// inspectUntil polls container state on a ticker until pred holds or the
+// bounded context expires. No sleeps: synchronization is channel-driven.
+func inspectUntil(t *testing.T, rt oci.Runtime, id string, pred func(oci.State) bool) oci.State {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for container %s state: %v", id, ctx.Err())
+		case <-ticker.C:
+		}
+		state, err := rt.Inspect(ctx, id)
+		if err != nil {
+			t.Fatalf("Inspect(%s) = %v, want nil while polling", id, err)
+		}
+		if pred(state) {
+			return state
+		}
+	}
+}
+
+var integrationPlatform = oci.Platform{OS: testOSLinux, Arch: testArchAMD64}
+
+// TestDockerLifecycleIntegration walks the full real lifecycle: resolve a
+// pinned digest, create, start, observe running, stop, observe exited,
+// remove, observe absence.
+func TestDockerLifecycleIntegration(t *testing.T) {
+	rt := requireDockerRuntime(t)
+	ctx := testBackground
+
+	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", integrationPlatform)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil", err)
+	}
+	if err := resolved.Validate(); err != nil {
+		t.Fatalf("Resolved.Validate = %v, want nil", err)
+	}
+
+	c, err := rt.Create(ctx, oci.ContainerSpec{
+		Image:   resolved.Reference,
+		Name:    "skewdeploy-itest-lifecycle",
+		Command: []string{testSleepCmd, "30"},
+	})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	removeOnCleanup(t, rt, c.ID)
+
+	if err := rt.Start(ctx, c.ID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+	state := inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Ready() })
+	if !state.Running {
+		t.Fatalf("state = %+v, want running", state)
+	}
+
+	if err := rt.Stop(ctx, c.ID, 5*time.Second); err != nil {
+		t.Fatalf("Stop = %v, want nil", err)
+	}
+	state = inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Exited })
+	if state.Running {
+		t.Fatalf("state = %+v, want exited after stop", state)
+	}
+
+	if err := rt.Remove(ctx, c.ID); err != nil {
+		t.Fatalf("Remove = %v, want nil", err)
+	}
+	if _, err := rt.Inspect(ctx, c.ID); !oci.IsNotFound(err) {
+		t.Fatalf("Inspect after remove = %v, want not-found", err)
+	}
+}
+
+// TestDockerOOMKilledIntegration: a container that allocates past its memory
+// limit is OOM-killed by the kernel and reported as such.
+func TestDockerOOMKilledIntegration(t *testing.T) {
+	rt := requireDockerRuntime(t)
+	ctx := testBackground
+
+	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", integrationPlatform)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil", err)
+	}
+
+	c, err := rt.Create(ctx, oci.ContainerSpec{
+		Image:            resolved.Reference,
+		Name:             "skewdeploy-itest-oom",
+		MemoryLimitBytes: 64 << 20,
+		Command: []string{"sh", "-c",
+			`awk 'BEGIN{s=""; while(length(s)<300000000) s=s s "x"; print length(s)}'`},
+	})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	removeOnCleanup(t, rt, c.ID)
+
+	if err := rt.Start(ctx, c.ID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+	state := inspectUntil(t, rt, c.ID, func(s oci.State) bool { return s.Exited })
+	if !state.OOMKilled {
+		t.Fatalf("state = %+v, want OOMKilled after allocating past the 64MiB limit", state)
+	}
+	if state.ExitCode != 137 {
+		t.Fatalf("exit code = %d, want 137 (SIGKILL from the OOM killer)", state.ExitCode)
+	}
+}
+
+// TestDockerImageNotFoundIntegration: resolving a reference that does not
+// exist is IMAGE_NOT_FOUND through the real client.
+func TestDockerImageNotFoundIntegration(t *testing.T) {
+	rt := requireDockerRuntime(t)
+
+	_, err := rt.ResolveImage(testBackground,
+		"docker.io/library/skewdeploy-definitely-missing-integration-fixture:doesnotexist",
+		integrationPlatform)
+	if oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND", oci.KindOf(err), err)
+	}
+}
+
+// TestDockerDoubleResolutionStableIntegration: two resolutions of the same
+// reference in one process agree on digest and pinned reference.
+func TestDockerDoubleResolutionStableIntegration(t *testing.T) {
+	rt := requireDockerRuntime(t)
+
+	first, err := rt.ResolveImage(testBackground, "alpine:3.23", integrationPlatform)
+	if err != nil {
+		t.Fatalf("first ResolveImage = %v, want nil", err)
+	}
+	second, err := rt.ResolveImage(testBackground, "alpine:3.23", integrationPlatform)
+	if err != nil {
+		t.Fatalf("second ResolveImage = %v, want nil", err)
+	}
+	if first.Digest != second.Digest || first.Reference != second.Reference {
+		t.Fatalf("resolutions disagree: %+v vs %+v", first, second)
+	}
+}

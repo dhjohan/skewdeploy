@@ -255,6 +255,9 @@ func TestSkipsAreJustified(t *testing.T) {
 		"internal/source/git_integration_test.go": {
 			"git executable is required for this integration fixture",
 		},
+		"internal/oci/docker_integration_test.go": {
+			"a reachable Docker daemon is required for this integration fixture",
+		},
 	}
 
 	files := loadSources(t)

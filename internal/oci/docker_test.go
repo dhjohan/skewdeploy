@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -402,6 +403,25 @@ func TestDockerLifecycleOptions(t *testing.T) {
 	}
 	if !fake.removeOpts.Force {
 		t.Fatal("remove options Force = false, want forced deletion")
+	}
+}
+
+// TestDockerCreateMapsCommand: the spec's command reaches the daemon
+// verbatim in Config.Cmd.
+func TestDockerCreateMapsCommand(t *testing.T) {
+	t.Parallel()
+	fake := &fakeDockerClient{createID: "cmd-1"}
+	r := oci.NewDockerRuntime(fake)
+
+	spec := oci.ContainerSpec{
+		Image:   "docker.io/library/alpine@" + testDigestA,
+		Command: []string{testSleepCmd, "30"},
+	}
+	if _, err := r.Create(testBackground, spec); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if !slices.Equal(fake.createOpts.Config.Cmd, spec.Command) {
+		t.Fatalf("config cmd = %v, want %v", fake.createOpts.Config.Cmd, spec.Command)
 	}
 }
 
