@@ -52,6 +52,9 @@ const (
 	ErrorKindInvalidRecord     ErrorKind = "INVALID_RECORD"
 	ErrorKindRunExists         ErrorKind = "RUN_EXISTS"
 	ErrorKindStoreIOFailed     ErrorKind = "STORE_IO_FAILED"
+	// ErrorKindDaemonUnavailable is returned when the container daemon
+	// could not be reached during verified cleanup (M2 close verifiers).
+	ErrorKindDaemonUnavailable ErrorKind = "DAEMON_UNAVAILABLE"
 
 	// ErrorKindStoreClosed is returned by every run-store operation once its
 	// Store has been closed, so a caller that holds a stale handle gets a
