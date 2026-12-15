@@ -288,7 +288,7 @@ func (r *DockerRuntime) Create(ctx context.Context, spec ContainerSpec) (Contain
 	}
 	pidsLimit := spec.PidsLimit
 	res, err := r.api.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: spec.Image},
+		Config: &container.Config{Image: spec.Image, Cmd: spec.Command},
 		HostConfig: &container.HostConfig{Resources: container.Resources{
 			Memory:    spec.MemoryLimitBytes,
 			NanoCPUs:  nanoCPUs(spec.CPULimit),
