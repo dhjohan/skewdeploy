@@ -2,6 +2,8 @@ package sandbox_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,12 +109,27 @@ func compiledSpec(t *testing.T, rt oci.Runtime, command []string, name string) o
 	return out
 }
 
+// errChain renders the wrapped cause chain (bounded) for failure messages:
+// the adapter deliberately hides daemon text from its own rendering, but an
+// integration failure must show what the daemon actually said.
+func errChain(err error) string {
+	var parts []string
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		msg := e.Error()
+		if len(msg) > 300 {
+			msg = msg[:300] + "…"
+		}
+		parts = append(parts, msg)
+	}
+	return strings.Join(parts, " <- ")
+}
+
 // expectExit runs a compiled spec to completion and returns its exit code.
 func expectExit(t *testing.T, rt oci.Runtime, spec oci.ContainerSpec) int {
 	t.Helper()
 	c, err := rt.Create(itestBackground, spec)
 	if err != nil {
-		t.Fatalf("Create = %v, want nil", err)
+		t.Fatalf("Create = %v, want nil; chain: %s", err, errChain(err))
 	}
 	removeOnCleanup(t, rt, c.ID)
 	if err := rt.Start(itestBackground, c.ID); err != nil {
@@ -187,13 +204,14 @@ func TestSandboxHardeningIntegration(t *testing.T) {
 	cases := map[string]struct {
 		command  []string
 		wantCode int
+		name     string
 	}{
-		"no daemon socket": {[]string{"sh", "-c", "test ! -e /var/run/docker.sock"}, 0},
-		"read-only rootfs": {[]string{"sh", "-c", "touch /should-fail"}, 1},
-		"unprivileged uid": {[]string{"sh", "-c", `test "$(id -u)" = "1000"`}, 0},
+		"no daemon socket": {[]string{"sh", "-c", "test ! -e /var/run/docker.sock"}, 0, "skewdeploy-itest-hardening-socket"},
+		"read-only rootfs": {[]string{"sh", "-c", "touch /should-fail"}, 1, "skewdeploy-itest-hardening-rootfs"},
+		"unprivileged uid": {[]string{"sh", "-c", `test "$(id -u)" = "1000"`}, 0, "skewdeploy-itest-hardening-uid"},
 	}
 	for name, tc := range cases {
-		code := expectExit(t, rt, compiledSpec(t, rt, tc.command, "skewdeploy-itest-hardening"))
+		code := expectExit(t, rt, compiledSpec(t, rt, tc.command, tc.name))
 		if code != tc.wantCode {
 			t.Fatalf("%s: exit = %d, want %d", name, code, tc.wantCode)
 		}
