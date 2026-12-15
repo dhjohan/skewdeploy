@@ -1,0 +1,204 @@
+package oci_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/dhjohan/skewdeploy/internal/oci"
+)
+
+var testBackground = context.Background()
+
+const testImageRef = "example.invalid/test@sha256:x"
+
+const testOSLinux = "linux"
+
+// testPlatformAMD64 is the platform most fake tests resolve against.
+var testPlatformAMD64 = oci.Platform{OS: testOSLinux, Arch: "amd64"}
+
+// TestFakeLifecycle walks the whole container life through the fake and pins
+// the recorded call order — the contract later tests build on.
+func TestFakeLifecycle(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	platform := testPlatformAMD64
+
+	resolved, err := f.ResolveImage(testBackground, "example.invalid/test:latest", platform)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil", err)
+	}
+	if err := resolved.Validate(); err != nil {
+		t.Fatalf("Resolved.Validate = %v, want nil", err)
+	}
+	pulled, err := f.Pull(testBackground, "example.invalid/test:latest", platform)
+	if err != nil {
+		t.Fatalf("Pull = %v, want nil", err)
+	}
+	if pulled.Digest != resolved.Digest {
+		t.Fatalf("pull digest %q != resolved digest %q", pulled.Digest, resolved.Digest)
+	}
+
+	c, err := f.Create(testBackground, oci.ContainerSpec{Image: resolved.Reference, Name: "cell-0"})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if c.ID == "" || c.Name != "cell-0" {
+		t.Fatalf("container = %+v, want an id and the spec name", c)
+	}
+	if err := f.Start(testBackground, c.ID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+	state, err := f.Inspect(testBackground, c.ID)
+	if err != nil {
+		t.Fatalf("Inspect = %v, want nil", err)
+	}
+	if !state.Running || !state.Ready() {
+		t.Fatalf("state = %+v, want running and ready", state)
+	}
+	if err := f.Stop(testBackground, c.ID, 0); err != nil {
+		t.Fatalf("Stop = %v, want nil", err)
+	}
+	state, err = f.Inspect(testBackground, c.ID)
+	if err != nil {
+		t.Fatalf("Inspect after stop = %v, want nil", err)
+	}
+	if state.Running || !state.Exited || state.Ready() {
+		t.Fatalf("state after stop = %+v, want exited and not ready", state)
+	}
+	if err := f.Remove(testBackground, c.ID); err != nil {
+		t.Fatalf("Remove = %v, want nil", err)
+	}
+	if _, err := f.Inspect(testBackground, c.ID); oci.KindOf(err) != oci.FailureKindInspectFailed {
+		t.Fatalf("Inspect after remove kind = %q (%v), want INSPECT_FAILED", oci.KindOf(err), err)
+	}
+
+	wantCalls := []string{
+		"resolve:example.invalid/test:latest",
+		"pull:example.invalid/test:latest",
+		"create:" + resolved.Reference,
+		"start:" + c.ID,
+		"inspect:" + c.ID,
+		"stop:" + c.ID,
+		"inspect:" + c.ID,
+		"remove:" + c.ID,
+		"inspect:" + c.ID,
+	}
+	if !slices.Equal(f.Calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", f.Calls, wantCalls)
+	}
+}
+
+// TestFakeCreateValidatesSpec: an empty image or a negative bound is rejected
+// INVALID_SPEC before any container exists.
+func TestFakeCreateValidatesSpec(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	for name, spec := range map[string]oci.ContainerSpec{
+		"empty image":     {},
+		"negative memory": {Image: testImageRef, MemoryLimitBytes: -1},
+		"negative cpu":    {Image: testImageRef, CPULimit: -0.5},
+		"negative pids":   {Image: testImageRef, PidsLimit: -1},
+	} {
+		if _, err := f.Create(testBackground, spec); oci.KindOf(err) != oci.FailureKindInvalidSpec {
+			t.Fatalf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
+		}
+	}
+}
+
+// TestFakeResolveOutcomes: empty digest is IMAGE_NOT_FOUND; a platform the
+// fake does not carry is PLATFORM_MISMATCH; an unspecified platform matches
+// anything.
+func TestFakeResolveOutcomes(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	f.Resolved.Digest = ""
+	if _, err := f.ResolveImage(testBackground, "example.invalid/missing:latest", oci.Platform{}); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND", oci.KindOf(err), err)
+	}
+
+	f = oci.NewFakeRuntime()
+	if _, err := f.ResolveImage(testBackground, "example.invalid/test:latest", oci.Platform{OS: testOSLinux, Arch: "arm64"}); oci.KindOf(err) != oci.FailureKindPlatformMismatch {
+		t.Fatalf("kind = %q (%v), want PLATFORM_MISMATCH", oci.KindOf(err), err)
+	}
+	if _, err := f.ResolveImage(testBackground, "example.invalid/test:latest", oci.Platform{}); err != nil {
+		t.Fatalf("unspecified platform = %v, want nil", err)
+	}
+}
+
+// TestFakeUnknownContainer: every lifecycle op on a missing container fails
+// with its own kind, never a bare error.
+func TestFakeUnknownContainer(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	if err := f.Start(testBackground, "ghost"); oci.KindOf(err) != oci.FailureKindStartFailed {
+		t.Fatalf("Start kind = %q (%v), want START_FAILED", oci.KindOf(err), err)
+	}
+	if err := f.Stop(testBackground, "ghost", 0); oci.KindOf(err) != oci.FailureKindStopFailed {
+		t.Fatalf("Stop kind = %q (%v), want STOP_FAILED", oci.KindOf(err), err)
+	}
+	if err := f.Remove(testBackground, "ghost"); oci.KindOf(err) != oci.FailureKindRemoveFailed {
+		t.Fatalf("Remove kind = %q (%v), want REMOVE_FAILED", oci.KindOf(err), err)
+	}
+}
+
+// TestFakeScriptedErrorIsReturnedVerbatim: a scripted error reaches the
+// caller untouched, so adapter-mapping tests can script daemon failures.
+func TestFakeScriptedErrorIsReturnedVerbatim(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	boom := errors.New("boom")
+	f.StartErr = boom
+	c, err := f.Create(testBackground, oci.ContainerSpec{Image: testImageRef})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if err := f.Start(testBackground, c.ID); !errors.Is(err, boom) {
+		t.Fatalf("Start = %v, want the scripted boom", err)
+	}
+}
+
+// TestFakeSetStateDrivesOOM: a scripted OOM state is what Inspect reports,
+// and Ready reports false.
+func TestFakeSetStateDrivesOOM(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+	c, err := f.Create(testBackground, oci.ContainerSpec{Image: testImageRef})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	f.SetState(c.ID, oci.State{Exited: true, OOMKilled: true, ExitCode: 137})
+	state, err := f.Inspect(testBackground, c.ID)
+	if err != nil {
+		t.Fatalf("Inspect = %v, want nil", err)
+	}
+	if !state.OOMKilled || state.ExitCode != 137 || state.Ready() {
+		t.Fatalf("state = %+v, want OOM-killed exit 137 and not ready", state)
+	}
+}
+
+// TestResolvedImageValidate pins the digest/platform shape checks.
+func TestResolvedImageValidate(t *testing.T) {
+	t.Parallel()
+	valid := oci.ResolvedImage{
+		Digest:   "sha256:" + strings.Repeat("ab", 32),
+		Platform: oci.Platform{OS: testOSLinux, Arch: "arm64"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("Validate(valid) = %v, want nil", err)
+	}
+	for name, bad := range map[string]oci.ResolvedImage{
+		"short digest":   {Digest: "sha256:abc", Platform: valid.Platform},
+		"non-hex digest": {Digest: "sha256:" + strings.Repeat("zz", 32), Platform: valid.Platform},
+		"wrong algo":     {Digest: "md5:" + strings.Repeat("ab", 32), Platform: valid.Platform},
+		"no digest":      {Platform: valid.Platform},
+		"no os":          {Digest: valid.Digest, Platform: oci.Platform{Arch: "amd64"}},
+		"no arch":        {Digest: valid.Digest, Platform: oci.Platform{OS: testOSLinux}},
+	} {
+		if err := bad.Validate(); oci.KindOf(err) != oci.FailureKindInvalidSpec {
+			t.Fatalf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
+		}
+	}
+}
