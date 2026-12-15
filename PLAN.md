@@ -134,10 +134,13 @@ exists, `RemoveResource` marking a removal only after verified cleanup and
 idempotently afterwards, and `LEDGER_RESOURCE_ADDED`/`REMOVED` audit events
 appended in the same fenced critical section as the write.
 
-Still open: the `run close`/`list`/`reconcile` commands. Those expose the
-resource-aware close, the heartbeat loop, and reconciliation; they build on
-the same ledger and do not change it. The ledger-tail repair and the lease
-work are fault findings on the store primitives, not new product behaviour.
+The `run close`/`reconcile`/`list` commands landed (Phase 4, ADR 0009):
+path-free JSON on stdout only after the durable transition committed, empty
+stdout on failure, `ERROR` reserved for reconcile at the CLI, and the state
+root confined outside the working-directory repository. Still open: the
+command-boundary path-escape tests that close M1's gate. The ledger-tail
+repair and the lease work are fault findings on the store primitives, not
+new product behaviour.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,
