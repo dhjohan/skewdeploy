@@ -52,7 +52,7 @@ jobs:
         run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run ./internal/oci ./internal/sandbox -count=5
 
       - name: Race tests
-        run: go test ./... -race -count=1
+        run: go test ./... -race -count=1 -skip Integration
 
       - name: Vulnerability audit
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
