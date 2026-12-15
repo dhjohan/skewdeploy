@@ -28,7 +28,14 @@ func TestPublicErrorsAreClassifiedAndLabelled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s.Close(externalBackground) })
+	// Match newTestStore's Windows cleanup: close first, then remove the run
+	// tree before t.TempDir's own RemoveAll walks it. A directory whose
+	// entries were just unlinked can still read as non-empty while the OS
+	// unwinds the asynchronous unlink. No sleeps are used.
+	t.Cleanup(func() {
+		_ = s.Close(externalBackground)
+		_ = os.RemoveAll(filepath.Join(root, "runs"))
+	})
 
 	const missingRun = "run-9999-zzzz"
 	cases := map[string]struct {
@@ -196,7 +203,14 @@ func TestLateStageFailuresKeepTheCallerOperationLabel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = s.Close(externalBackground) })
+	// Match newTestStore's Windows cleanup: close first, then remove the run
+	// tree before t.TempDir's own RemoveAll walks it. A directory whose
+	// entries were just unlinked can still read as non-empty while the OS
+	// unwinds the asynchronous unlink. No sleeps are used.
+	t.Cleanup(func() {
+		_ = s.Close(externalBackground)
+		_ = os.RemoveAll(filepath.Join(root, "runs"))
+	})
 
 	const lateRun = "run-0007-wxyz"
 	resourceTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)

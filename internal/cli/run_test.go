@@ -135,6 +135,7 @@ func TestRunCreateAndInspect(t *testing.T) {
 
 func TestRunCreateDuplicateFails(t *testing.T) {
 	root := t.TempDir()
+	guardRunStateCleanup(t, root)
 	deps := runTestDeps(t)
 
 	var out, errOut bytes.Buffer
