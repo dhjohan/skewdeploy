@@ -30,6 +30,9 @@ type dockerAPI interface {
 	ContainerRemove(ctx context.Context, containerID string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error)
 	VolumeInspect(ctx context.Context, volumeID string, options client.VolumeInspectOptions) (client.VolumeInspectResult, error)
 	VolumeRemove(ctx context.Context, volumeID string, options client.VolumeRemoveOptions) (client.VolumeRemoveResult, error)
+	NetworkCreate(ctx context.Context, name string, options client.NetworkCreateOptions) (client.NetworkCreateResult, error)
+	NetworkInspect(ctx context.Context, networkID string, options client.NetworkInspectOptions) (client.NetworkInspectResult, error)
+	NetworkRemove(ctx context.Context, networkID string, options client.NetworkRemoveOptions) (client.NetworkRemoveResult, error)
 }
 
 var _ dockerAPI = (*client.Client)(nil)
@@ -423,6 +426,47 @@ func (r *DockerRuntime) RemoveVolume(ctx context.Context, id string) error {
 	}
 	if _, err := r.api.VolumeRemove(ctx, id, client.VolumeRemoveOptions{Force: true}); err != nil {
 		return mapDaemonError(opRemove, FailureKindRemoveFailed, FailureKindRemoveFailed, err)
+	}
+	return nil
+}
+
+// CreateNetwork implements Runtime.
+func (r *DockerRuntime) CreateNetwork(ctx context.Context, name string, opts NetworkOptions) (Network, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return Network{}, classifyContext(opNetworkCreate, err)
+	}
+	if strings.TrimSpace(name) == "" {
+		return Network{}, newError(FailureKindInvalidSpec, opNetworkCreate, "network name is required", nil)
+	}
+	res, err := r.api.NetworkCreate(ctx, name, client.NetworkCreateOptions{Driver: "bridge", Internal: opts.Internal})
+	if err != nil {
+		return Network{}, mapDaemonError(opNetworkCreate, FailureKindCreateFailed, FailureKindCreateFailed, err)
+	}
+	return Network{ID: res.ID, Name: name, Internal: opts.Internal}, nil
+}
+
+// InspectNetwork implements Runtime.
+func (r *DockerRuntime) InspectNetwork(ctx context.Context, id string) (Network, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return Network{}, classifyContext(opInspect, err)
+	}
+	res, err := r.api.NetworkInspect(ctx, id, client.NetworkInspectOptions{})
+	if err != nil {
+		return Network{}, mapDaemonError(opInspect, FailureKindInspectFailed, FailureKindInspectFailed, err)
+	}
+	return Network{ID: res.Network.ID, Name: res.Network.Name, Internal: res.Network.Internal}, nil
+}
+
+// RemoveNetwork implements Runtime.
+func (r *DockerRuntime) RemoveNetwork(ctx context.Context, id string) error {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opNetworkRemove, err)
+	}
+	if _, err := r.api.NetworkRemove(ctx, id, client.NetworkRemoveOptions{}); err != nil {
+		return mapDaemonError(opNetworkRemove, FailureKindRemoveFailed, FailureKindRemoveFailed, err)
 	}
 	return nil
 }

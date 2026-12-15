@@ -40,8 +40,15 @@ type FakeRuntime struct {
 	InspectVolumeErr error
 	RemoveVolumeErr  error
 
+	// CreateNetworkErr, InspectNetworkErr, and RemoveNetworkErr script
+	// network-operation failures.
+	CreateNetworkErr  error
+	InspectNetworkErr error
+	RemoveNetworkErr  error
+
 	containers map[string]*fakeContainer
 	volumes    map[string]Volume
+	networks   map[string]Network
 	nextID     int
 }
 
@@ -63,7 +70,15 @@ func NewFakeRuntime() *FakeRuntime {
 		},
 		containers: map[string]*fakeContainer{},
 		volumes:    map[string]Volume{},
+		networks:   map[string]Network{},
 	}
+}
+
+// SeedNetwork registers a network as existing (test scaffolding).
+func (f *FakeRuntime) SeedNetwork(id string, internal bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.networks[id] = Network{ID: id, Name: id, Internal: internal}
 }
 
 // SeedVolume registers a volume as existing (test scaffolding: volumes are
@@ -254,6 +269,66 @@ func (f *FakeRuntime) InspectVolume(ctx context.Context, id string) (Volume, err
 		return Volume{}, newError(FailureKindInspectFailed, opInspect, "no such volume", errdefs.ErrNotFound)
 	}
 	return v, nil
+}
+
+// CreateNetwork implements Runtime.
+func (f *FakeRuntime) CreateNetwork(ctx context.Context, name string, opts NetworkOptions) (Network, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("create-network:" + name)
+	if err := ctx.Err(); err != nil {
+		return Network{}, classifyContext(opNetworkCreate, err)
+	}
+	if strings.TrimSpace(name) == "" {
+		return Network{}, newError(FailureKindInvalidSpec, opNetworkCreate, "network name is required", nil)
+	}
+	if f.CreateNetworkErr != nil {
+		return Network{}, f.CreateNetworkErr
+	}
+	f.nextID++
+	id := fmt.Sprintf("fake-network-%d", f.nextID)
+	n := Network{ID: id, Name: name, Internal: opts.Internal}
+	f.networks[id] = n
+	return n, nil
+}
+
+// InspectNetwork implements Runtime.
+func (f *FakeRuntime) InspectNetwork(ctx context.Context, id string) (Network, error) {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("inspect-network:" + id)
+	if err := ctx.Err(); err != nil {
+		return Network{}, classifyContext(opInspect, err)
+	}
+	if f.InspectNetworkErr != nil {
+		return Network{}, f.InspectNetworkErr
+	}
+	n, ok := f.networks[id]
+	if !ok {
+		return Network{}, newError(FailureKindInspectFailed, opInspect, "no such network", errdefs.ErrNotFound)
+	}
+	return n, nil
+}
+
+// RemoveNetwork implements Runtime.
+func (f *FakeRuntime) RemoveNetwork(ctx context.Context, id string) error {
+	ctx = contextOrBackground(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("remove-network:" + id)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opNetworkRemove, err)
+	}
+	if f.RemoveNetworkErr != nil {
+		return f.RemoveNetworkErr
+	}
+	if _, ok := f.networks[id]; !ok {
+		return newError(FailureKindRemoveFailed, opNetworkRemove, "no such network", errdefs.ErrNotFound)
+	}
+	delete(f.networks, id)
+	return nil
 }
 
 // RemoveVolume implements Runtime.
