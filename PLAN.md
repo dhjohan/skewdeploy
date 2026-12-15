@@ -62,7 +62,7 @@ Each milestone ends green on the full verification matrix (§9) before the next 
 | M0 | Baseline + contract freeze | CI skeleton, module pins, contracts written down, branch protection on day one, `AGENTS.md`-style operating doc | CI green on an empty-but-gating repo; contracts reviewed |
 | M1 | Durable run state | store, record + state machine, ledger, lease/heartbeat, `Run.Close`, artifacts | crash-reconcile, path-escape, transition, and `-race` heartbeat tests |
 | M2 | OCI runtime | `Runtime` + Docker adapter, readiness, frozen failure kinds, digest+platform verification | fake suite + real Docker lifecycle/OOM/not-found tests — **gate closed** (PRs #29–#33, ADR 0010) |
-| M3 | Hardened sandbox | `SandboxSpec` compile, policy validation, per-run internal network, ledger discipline | mutation-tested escape invariants |
+| M3 | Hardened sandbox | `SandboxSpec` compile, policy validation, per-run internal network, ledger discipline | mutation-tested escape invariants — **gate closed** (PRs #35–#38, ADR 0011) |
 | M4 | Controlled execution | supervised command, outcome precedence, bounded evidence, no-verdict records | fake-runtime outcome/cleanup matrix + real Docker hardened command |
 | M5 | DB service | per-run Postgres, roles, tmpfs PGDATA, digest pin, readiness, cleanup | real Docker: identity, hardening, no ports, credentials isolated |
 | M6a | Migration engine | SQL discovery/order/apply, lexer, tracking table, drift | splitter unit suite + real Docker apply/re-apply/drift/rollback |
@@ -158,6 +158,28 @@ repository as a daemon 500 carrying registry auth text, not a clean
 404/401 — absence classification on distribution reads handles all
 three shapes; and the OOMKilled flag is not reliably propagated, so the
 OOM test asserts the SIGKILL exit code (137) and logs the flag.
+
+The M3 hardened sandbox landed (`internal/sandbox`, ADR 0011; PRs
+#35–#38): `Spec.Validate` and `Compile` are the only path from an
+untrusted workload description to a runnable `oci.ContainerSpec` —
+digest-pinned image, non-root numeric UID, mandatory memory/CPU/PIDs
+bounds, read-only rootfs, cap-drop ALL, no-new-privileges, no binds, no
+daemon socket, never privileged, and network `none` unless the spec
+names the run's internal bridge (zero values are safe readings, never
+daemon defaults). The Docker adapter carries the hardening fields
+explicitly and refuses malformed ones before any daemon contact.
+Per-run internal bridges (`NetworkOptions{Internal}`) are created,
+inspected, and removed through the runtime, and the close verifier owns
+the `network:` ledger kind alongside `container:` and `volume:`;
+`Manager.RecordResource` is the record-before-create entry point —
+lease-fenced, terminal-refusing, dependency-enforcing — so every
+resource is in the ledger before it exists. M3's gate is closed: the
+compile-time escape invariants are mutation-tested (every policy rule
+has a refusal row that fails if the rule is deleted), and a real-Docker
+escape suite proves no egress by default, peer-only traffic on the
+internal bridge, no daemon socket inside the workload, read-only
+rootfs, and unprivileged UID — each by an in-container exit code, since
+the runtime has no log surface — on Linux CI.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,
