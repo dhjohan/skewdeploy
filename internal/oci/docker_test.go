@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -291,6 +292,63 @@ func TestDockerResolveIndexPullsChild(t *testing.T) {
 	}
 }
 
+// TestDockerResolveRegistryNotFoundText: the daemon surfaces a missing
+// manifest on the distribution endpoint as a 500 carrying the registry's
+// MANIFEST_UNKNOWN code, not as an errdefs not-found. The adapter must
+// still classify it IMAGE_NOT_FOUND — and must not over-match generic
+// failures that merely mention other words.
+func TestDockerResolveRegistryNotFoundText(t *testing.T) {
+	t.Parallel()
+	daemon500 := errors.New("Error response from daemon: manifest unknown: manifest unknown")
+	fake := &fakeDockerClient{distQueue: []distOutcome{{err: daemon500}}}
+	r := oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND for a registry manifest-unknown", oci.KindOf(err), err)
+	}
+
+	fake = &fakeDockerClient{distQueue: []distOutcome{{err: errors.New("registry timeout after 30s")}}}
+	r = oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindPullFailed {
+		t.Fatalf("kind = %q (%v), want PULL_FAILED for a generic distribution failure", oci.KindOf(err), err)
+	}
+}
+
+// TestDockerResolveDaemon500UnauthorizedIsNotFound: against a real daemon,
+// a missing repository surfaced as a daemon 500 whose body carries the
+// registry's "unauthorized: authentication required" — neither errdefs
+// not-found nor a clean 401. Anonymous resolution must still read that as
+// IMAGE_NOT_FOUND, not a pull failure.
+func TestDockerResolveDaemon500UnauthorizedIsNotFound(t *testing.T) {
+	t.Parallel()
+	daemon500 := errors.Join(
+		errors.New("Error response from daemon: errors:\n\tunauthorized: authentication required"),
+		errdefs.ErrInternal)
+	fake := &fakeDockerClient{distQueue: []distOutcome{{err: daemon500}}}
+	r := oci.NewDockerRuntime(fake)
+
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND for a daemon-500 registry unauthorized", oci.KindOf(err), err)
+	}
+}
+
+// TestDockerResolveUnauthorizedIsNotFound: against Docker Hub, a missing
+// repository surfaces as 401 "unauthorized: authentication required" (the
+// auth service refuses a token scope for a nonexistent repo), which the
+// client classifies ErrUnauthenticated. Anonymous resolution must read
+// that as IMAGE_NOT_FOUND, not a pull failure.
+func TestDockerResolveUnauthorizedIsNotFound(t *testing.T) {
+	t.Parallel()
+	unauthenticated := errors.Join(
+		errors.New("Error response from daemon: errors:\nunauthorized: authentication required"),
+		errdefs.ErrUnauthenticated)
+	fake := &fakeDockerClient{distQueue: []distOutcome{{err: unauthenticated}}}
+	r := oci.NewDockerRuntime(fake)
+
+	if _, err := r.ResolveImage(testBackground, "alpine:nope", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindImageNotFound {
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND for a registry unauthorized", oci.KindOf(err), err)
+	}
+}
+
 // TestDockerResolveIndexPlatformNotListed: requesting a platform the index
 // does not carry fails before any pull.
 func TestDockerResolveIndexPlatformNotListed(t *testing.T) {
@@ -402,6 +460,25 @@ func TestDockerLifecycleOptions(t *testing.T) {
 	}
 	if !fake.removeOpts.Force {
 		t.Fatal("remove options Force = false, want forced deletion")
+	}
+}
+
+// TestDockerCreateMapsCommand: the spec's command reaches the daemon
+// verbatim in Config.Cmd.
+func TestDockerCreateMapsCommand(t *testing.T) {
+	t.Parallel()
+	fake := &fakeDockerClient{createID: "cmd-1"}
+	r := oci.NewDockerRuntime(fake)
+
+	spec := oci.ContainerSpec{
+		Image:   "docker.io/library/alpine@" + testDigestA,
+		Command: []string{testSleepCmd, "30"},
+	}
+	if _, err := r.Create(testBackground, spec); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if !slices.Equal(fake.createOpts.Config.Cmd, spec.Command) {
+		t.Fatalf("config cmd = %v, want %v", fake.createOpts.Config.Cmd, spec.Command)
 	}
 }
 

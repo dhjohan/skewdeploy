@@ -74,24 +74,35 @@ func isSHA256Digest(d string) bool {
 
 // ContainerSpec is the minimal explicit input to container creation. Image
 // must be digest-pinned (a ResolvedImage.Reference); zero bounds mean
-// "daemon default".
+// "daemon default". Command overrides the image's entrypoint arguments;
+// nil keeps the image default.
 type ContainerSpec struct {
 	Image            string
 	Name             string
+	Command          []string
 	MemoryLimitBytes int64
 	CPULimit         float64
 	PidsLimit        int64
 }
 
-// Validate reports whether the spec is admissible. An empty image or a
-// negative bound is a caller bug classified INVALID_SPEC, detected before
-// any daemon contact.
+// maxCommandArgLen bounds one command argument; a spec is caller input, so
+// it is validated like every other unbounded string before daemon contact.
+const maxCommandArgLen = 4 << 10
+
+// Validate reports whether the spec is admissible. An empty image, a
+// negative bound, or a malformed command is a caller bug classified
+// INVALID_SPEC, detected before any daemon contact.
 func (s ContainerSpec) Validate() error {
 	if strings.TrimSpace(s.Image) == "" {
 		return newError(FailureKindInvalidSpec, opCreate, "container spec has no image", nil)
 	}
 	if s.MemoryLimitBytes < 0 || s.CPULimit < 0 || s.PidsLimit < 0 {
 		return newError(FailureKindInvalidSpec, opCreate, "container spec has a negative resource bound", nil)
+	}
+	for _, arg := range s.Command {
+		if arg == "" || len(arg) > maxCommandArgLen {
+			return newError(FailureKindInvalidSpec, opCreate, "container spec has a malformed command argument", nil)
+		}
 	}
 	return nil
 }

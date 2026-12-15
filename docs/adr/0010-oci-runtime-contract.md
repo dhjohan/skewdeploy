@@ -167,3 +167,45 @@ opens. A construction failure (daemon down) refuses the command with
 nothing written — cleanup is never claimed without proof capability,
 and no other subcommand pays a daemon ping. Layering gained two edges
 with written justification: `run → oci`, `cli → oci`.
+
+## As-built: real-Docker integration tests (M2 Step 4)
+
+`internal/oci/docker_integration_test.go` exercises the adapter against
+a real daemon: lifecycle (resolve pinned digest → create → start →
+running → stop → exited → remove → absent), OOM classification (a
+container allocating past its memory limit reports `OOMKilled` with
+exit 137), image-not-found, and double-resolution stability against a
+live registry. Two design points:
+
+- **Gate.** `requireDockerRuntime` pings once via
+  `NewDockerRuntimeFromEnv` and `t.Skip`s with a written reason when no
+  daemon answers — the same environment-prerequisite pattern as the git
+  integration fixtures. On this Windows workstation (no daemon) the
+  suite skips; on `ubuntu-latest` CI it runs for real, in the `verify`
+  job (`OCI integration tests (real Docker)` step).
+- **Registry not-found quirk (found by the suite's first CI runs).** The
+  daemon's distribution endpoint does not surface a missing image as an
+  errdefs not-found. Observed against a real daemon (error chain from
+  CI): Docker Hub's auth service refuses a token scope for a nonexistent
+  repository, and the daemon propagates it as a **500** carrying
+  `unauthorized: authentication required` — neither `ErrNotFound` nor a
+  clean 401 the client could classify. `distribution()` therefore
+  treats three further absence signals as `IMAGE_NOT_FOUND`, scoped to
+  distribution reads only: `errdefs.ErrUnauthenticated` (daemons that do
+  return a clean 401), the stable OCI distribution codes
+  (`MANIFEST_UNKNOWN`/`NAME_UNKNOWN`), and the registry's
+  `unauthorized: authentication required` message. For anonymous public
+  resolution a private image without credentials reads the same way —
+  "not resolvable" is the actionable classification. Container and
+  volume absence still goes through `errdefs.IsNotFound` on the cause.
+  Unit-tested all ways (registry-code, clean-401, and daemon-500
+  unauthorized errors → `IMAGE_NOT_FOUND`; generic registry failure →
+  `PULL_FAILED`).
+- **Spec growth.** The OOM test needed a command, so `ContainerSpec`
+  gained `Command []string` (nil = image default; validated pre-contact:
+  no empty or >4 KiB arguments). Every created container is removed via
+  `t.Cleanup` on a detached bounded context, registered immediately
+  after creation; state polling uses a ticker + `select` (the arch guard
+  forbids `time.Sleep` in tests). The test image (`alpine:3.23`) is
+  resolved at runtime and pinned by the adapter — no hardcoded digest
+  to go stale.

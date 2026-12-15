@@ -64,6 +64,28 @@ func NewDockerRuntimeFromEnv(ctx context.Context) (*DockerRuntime, error) {
 	return r, nil
 }
 
+// isRegistryNotFound reports whether a distribution-inspect failure means
+// the reference does not exist in the registry. Errdefs alone is
+// insufficient here (all three observed against a real daemon): a missing
+// manifest can surface as a daemon 500 carrying the registry's
+// MANIFEST_UNKNOWN code; Docker Hub's auth service refuses a token scope
+// for a nonexistent repository with "unauthorized: authentication
+// required", which the daemon propagates under a 500 — so the caller
+// checks ErrUnauthenticated (daemons that do return a clean 401) alongside
+// this text match. Scoped to distribution reads only — container/volume
+// absence goes through errdefs.IsNotFound via the not-found cause. The
+// unauthenticated arm also catches private images resolved without
+// credentials; for anonymous public resolution both read as "not
+// resolvable", which is the actionable classification.
+func isRegistryNotFound(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "manifest_unknown") ||
+		strings.Contains(msg, "manifest unknown") ||
+		strings.Contains(msg, "name_unknown") ||
+		strings.Contains(msg, "name unknown") ||
+		strings.Contains(msg, "unauthorized: authentication required")
+}
+
 // mapDaemonError is the single error-mapping funnel: context failures keep
 // their frozen kinds, unreachable daemon is DAEMON_UNAVAILABLE, not-found
 // takes the caller's kind, and everything else takes the operation's failed
@@ -146,6 +168,9 @@ type distribution struct {
 func (r *DockerRuntime) distribution(ctx context.Context, refStr string) (distribution, error) {
 	res, err := r.api.DistributionInspect(ctx, refStr, client.DistributionInspectOptions{})
 	if err != nil {
+		if isRegistryNotFound(err) || errors.Is(err, errdefs.ErrUnauthenticated) {
+			return distribution{}, newError(FailureKindImageNotFound, opResolve, "image not found", err)
+		}
 		return distribution{}, mapDaemonError(opResolve, FailureKindPullFailed, FailureKindImageNotFound, err)
 	}
 	desc := res.Descriptor
@@ -288,7 +313,7 @@ func (r *DockerRuntime) Create(ctx context.Context, spec ContainerSpec) (Contain
 	}
 	pidsLimit := spec.PidsLimit
 	res, err := r.api.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: spec.Image},
+		Config: &container.Config{Image: spec.Image, Cmd: spec.Command},
 		HostConfig: &container.HostConfig{Resources: container.Resources{
 			Memory:    spec.MemoryLimitBytes,
 			NanoCPUs:  nanoCPUs(spec.CPULimit),
