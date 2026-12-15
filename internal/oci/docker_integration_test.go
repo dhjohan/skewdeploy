@@ -2,6 +2,8 @@ package oci_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,6 +149,21 @@ func TestDockerOOMKilledIntegration(t *testing.T) {
 	}
 }
 
+// errChain renders the wrapped cause chain (bounded) for failure messages:
+// the adapter deliberately hides daemon text from its own rendering, but an
+// integration failure must show what the daemon actually said.
+func errChain(err error) string {
+	var parts []string
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		msg := e.Error()
+		if len(msg) > 300 {
+			msg = msg[:300] + "…"
+		}
+		parts = append(parts, msg)
+	}
+	return strings.Join(parts, " <- ")
+}
+
 // TestDockerImageNotFoundIntegration: resolving a reference that does not
 // exist is IMAGE_NOT_FOUND through the real client.
 func TestDockerImageNotFoundIntegration(t *testing.T) {
@@ -156,7 +173,7 @@ func TestDockerImageNotFoundIntegration(t *testing.T) {
 		"docker.io/library/skewdeploy-definitely-missing-integration-fixture:doesnotexist",
 		integrationPlatform)
 	if oci.KindOf(err) != oci.FailureKindImageNotFound {
-		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND", oci.KindOf(err), err)
+		t.Fatalf("kind = %q (%v), want IMAGE_NOT_FOUND; chain: %s", oci.KindOf(err), err, errChain(err))
 	}
 }
 
