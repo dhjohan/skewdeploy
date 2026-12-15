@@ -1,0 +1,141 @@
+// Package oci is the container-runtime boundary of the execution layer: a
+// minimal, daemon-neutral contract (image resolution, container lifecycle,
+// state inspection) with a frozen failure taxonomy (ADR 0007, ADR 0010).
+//
+// The package never executes processes — the daemon API is the only
+// transport — and it never returns a compatibility verdict. Callers pin
+// images by digest and verify them through ResolveImage; cleanup and
+// verification go through the same Runtime. The Docker adapter lives beside
+// this contract in the same package; tests drive FakeRuntime.
+package oci
+
+import (
+	"context"
+	"encoding/hex"
+	"strings"
+	"time"
+)
+
+// Stable operation names for classified failures.
+const (
+	opBase     = "oci"
+	opResolve  = "oci resolve-image"
+	opPull     = "oci pull-image"
+	opCreate   = "oci create-container"
+	opStart    = "oci start-container"
+	opInspect  = "oci inspect-container"
+	opStop     = "oci stop-container"
+	opRemove   = "oci remove-container"
+	sha256Algo = "sha256:"
+	sha256Hex  = 64 // hex characters in a sha256 digest
+)
+
+// Platform identifies one OS/architecture(/variant) image manifest.
+type Platform struct {
+	OS      string
+	Arch    string
+	Variant string
+}
+
+// ResolvedImage is one image reference resolved to a verified digest and
+// platform. Reference is the canonical digest-pinned form
+// ("repo@sha256:<digest>") once resolution has run; Digest is the selected
+// manifest's digest ("sha256:<64 hex>").
+type ResolvedImage struct {
+	Reference string
+	Digest    string
+	Platform  Platform
+}
+
+// Validate reports whether the resolution is well-formed: a sha256 digest of
+// the right shape and a non-empty platform identity. A malformed resolution
+// must never be handed to container creation.
+func (r ResolvedImage) Validate() error {
+	if !isSHA256Digest(r.Digest) {
+		return newError(FailureKindInvalidSpec, opResolve, "resolved image has no valid sha256 digest", nil)
+	}
+	if r.Platform.OS == "" || r.Platform.Arch == "" {
+		return newError(FailureKindInvalidSpec, opResolve, "resolved image has no platform identity", nil)
+	}
+	return nil
+}
+
+func isSHA256Digest(d string) bool {
+	if !strings.HasPrefix(d, sha256Algo) {
+		return false
+	}
+	hexPart := strings.TrimPrefix(d, sha256Algo)
+	if len(hexPart) != sha256Hex {
+		return false
+	}
+	_, err := hex.DecodeString(hexPart)
+	return err == nil
+}
+
+// ContainerSpec is the minimal explicit input to container creation. Image
+// must be digest-pinned (a ResolvedImage.Reference); zero bounds mean
+// "daemon default".
+type ContainerSpec struct {
+	Image            string
+	Name             string
+	MemoryLimitBytes int64
+	CPULimit         float64
+	PidsLimit        int64
+}
+
+// Validate reports whether the spec is admissible. An empty image or a
+// negative bound is a caller bug classified INVALID_SPEC, detected before
+// any daemon contact.
+func (s ContainerSpec) Validate() error {
+	if strings.TrimSpace(s.Image) == "" {
+		return newError(FailureKindInvalidSpec, opCreate, "container spec has no image", nil)
+	}
+	if s.MemoryLimitBytes < 0 || s.CPULimit < 0 || s.PidsLimit < 0 {
+		return newError(FailureKindInvalidSpec, opCreate, "container spec has a negative resource bound", nil)
+	}
+	return nil
+}
+
+// Container identifies one created (not yet necessarily started) container.
+type Container struct {
+	ID    string
+	Name  string
+	Image string
+}
+
+// State is the daemon-neutral container state. Readiness in M2 means
+// Running — container-state readiness only; an in-container probe seam may
+// refine it later without changing this type.
+type State struct {
+	Running   bool
+	Paused    bool
+	Exited    bool
+	OOMKilled bool
+	ExitCode  int
+}
+
+// Ready reports whether the container is up: running and not exited.
+func (s State) Ready() bool { return s.Running && !s.Exited }
+
+// Runtime is the container-runtime boundary. Every operation is bounded by
+// ctx and fails with a classified *Error (see FailureKind). Implementations
+// must never execute host processes to satisfy it.
+type Runtime interface {
+	// ResolveImage resolves ref to a digest and platform without pulling:
+	// index manifest, then the child manifest for platform. The digest
+	// procedure (ADR 0010) is: resolve twice and compare — a changed digest
+	// is DIGEST_MISMATCH, a missing platform is PLATFORM_MISMATCH.
+	ResolveImage(ctx context.Context, ref string, platform Platform) (ResolvedImage, error)
+	// Pull fetches ref's image and returns its verified resolution.
+	Pull(ctx context.Context, ref string, platform Platform) (ResolvedImage, error)
+	// Create makes a container from a validated, digest-pinned spec.
+	Create(ctx context.Context, spec ContainerSpec) (Container, error)
+	// Start starts the container.
+	Start(ctx context.Context, id string) error
+	// Inspect reports the container's current state.
+	Inspect(ctx context.Context, id string) (State, error)
+	// Stop asks the container to exit, bounding the grace period by timeout.
+	Stop(ctx context.Context, id string, timeout time.Duration) error
+	// Remove deletes the container.
+	Remove(ctx context.Context, id string) error
+}
