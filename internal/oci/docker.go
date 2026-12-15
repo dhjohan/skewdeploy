@@ -28,6 +28,8 @@ type dockerAPI interface {
 	ContainerInspect(ctx context.Context, containerID string, options client.ContainerInspectOptions) (client.ContainerInspectResult, error)
 	ContainerStop(ctx context.Context, containerID string, options client.ContainerStopOptions) (client.ContainerStopResult, error)
 	ContainerRemove(ctx context.Context, containerID string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error)
+	VolumeInspect(ctx context.Context, volumeID string, options client.VolumeInspectOptions) (client.VolumeInspectResult, error)
+	VolumeRemove(ctx context.Context, volumeID string, options client.VolumeRemoveOptions) (client.VolumeRemoveResult, error)
 }
 
 var _ dockerAPI = (*client.Client)(nil)
@@ -356,6 +358,31 @@ func (r *DockerRuntime) Stop(ctx context.Context, id string, timeout time.Durati
 	seconds := int(timeout / time.Second)
 	if _, err := r.api.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &seconds}); err != nil {
 		return mapDaemonError(opStop, FailureKindStopFailed, FailureKindStopFailed, err)
+	}
+	return nil
+}
+
+// InspectVolume implements Runtime.
+func (r *DockerRuntime) InspectVolume(ctx context.Context, id string) (Volume, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return Volume{}, classifyContext(opInspect, err)
+	}
+	res, err := r.api.VolumeInspect(ctx, id, client.VolumeInspectOptions{})
+	if err != nil {
+		return Volume{}, mapDaemonError(opInspect, FailureKindInspectFailed, FailureKindInspectFailed, err)
+	}
+	return Volume{ID: res.Volume.Name, Name: res.Volume.Name}, nil
+}
+
+// RemoveVolume implements Runtime.
+func (r *DockerRuntime) RemoveVolume(ctx context.Context, id string) error {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return classifyContext(opRemove, err)
+	}
+	if _, err := r.api.VolumeRemove(ctx, id, client.VolumeRemoveOptions{Force: true}); err != nil {
+		return mapDaemonError(opRemove, FailureKindRemoveFailed, FailureKindRemoveFailed, err)
 	}
 	return nil
 }

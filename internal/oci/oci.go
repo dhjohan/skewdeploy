@@ -103,6 +103,13 @@ type Container struct {
 	Image string
 }
 
+// Volume identifies one named volume. Daemon volumes have no second id —
+// the name is the identity.
+type Volume struct {
+	ID   string
+	Name string
+}
+
 // State is the daemon-neutral container state. Readiness in M2 means
 // Running — container-state readiness only; an in-container probe seam may
 // refine it later without changing this type.
@@ -138,4 +145,11 @@ type Runtime interface {
 	Stop(ctx context.Context, id string, timeout time.Duration) error
 	// Remove deletes the container.
 	Remove(ctx context.Context, id string) error
+	// InspectVolume reports whether the named volume exists. Absence is an
+	// INSPECT_FAILED error wrapping the not-found cause (see IsNotFound);
+	// creation is out of contract here — volumes are created by their
+	// owners (M5) and only verified/removed by cleanup paths.
+	InspectVolume(ctx context.Context, id string) (Volume, error)
+	// RemoveVolume deletes the named volume.
+	RemoveVolume(ctx context.Context, id string) error
 }
