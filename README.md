@@ -178,6 +178,19 @@ image-not-found, double-resolution stability) runs in its own CI step on
 Linux; elsewhere it skips with a written reason. Contracts are recorded
 in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md), [`docs/adr/0009-run-cli-surface.md`](./docs/adr/0009-run-cli-surface.md), and [`docs/adr/0010-oci-runtime-contract.md`](./docs/adr/0010-oci-runtime-contract.md).
 
+The M3 hardened sandbox is in [`internal/sandbox`](./internal/sandbox):
+`Compile` is the only path from a policy `Spec` to a runnable container
+— digest-pinned image, unprivileged numeric UID, mandatory resource
+bounds, read-only rootfs, dropped capabilities, and no network by
+default. Workloads that need a peer get a per-run internal bridge with
+no egress route, created and removed through the runtime and verified
+by the close sweep; `Manager.RecordResource` puts every resource in the
+ledger before it is created. A real-Docker escape suite proves no
+egress, peer-only traffic, no daemon socket, read-only rootfs, and
+unprivileged UID by in-container exit codes, and the compile-time
+invariants are mutation-tested. The contract is recorded in
+[`docs/adr/0011-hardened-sandbox.md`](./docs/adr/0011-hardened-sandbox.md).
+
 ## Roadmap summary
 
 | Milestone | Outcome |
