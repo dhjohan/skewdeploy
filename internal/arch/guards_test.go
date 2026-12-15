@@ -191,6 +191,11 @@ func TestLayeringDirection(t *testing.T) {
 		// runtime contract and domain vocabulary only — never the store,
 		// the daemon SDK, or processes.
 		"internal/sandbox": {pkgDomain: true, pkgOCI: true},
+		// Controlled execution (ADR 0012): it supervises compiled sandbox
+		// workloads through the runtime contract and records them through
+		// the injected Recorder seam. It may not import run: heartbeat
+		// and lease composition belong to callers, not the executor.
+		"internal/execution": {pkgDomain: true, pkgOCI: true, pkgRedact: true, "internal/sandbox": true},
 	}
 
 	files := loadSources(t)
