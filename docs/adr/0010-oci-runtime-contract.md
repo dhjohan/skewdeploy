@@ -101,3 +101,38 @@ script the client beneath it.
   prescribes.
 - Changing the kind set now costs an ADR, by design: CI's frozen-set test
   (`TestFailureKindSetIsFrozen`) fails until it is updated deliberately.
+
+## As-built: the Docker adapter (M2 Step 2)
+
+The adapter landed in `internal/oci/docker.go` against the modular Moby
+client, pinned exactly: `github.com/moby/moby/client v0.6.4` and
+`github.com/moby/moby/api v1.57.1` (Apache-2.0; subdir modules of
+`moby/moby`, never the `+incompatible` monorepo, per ADR-1). The adapter
+talks to a narrow `dockerAPI` seam (ping, distribution inspect, pull,
+image inspect, container create/start/inspect/stop/remove) that
+`*client.Client` satisfies directly; tests script the seam, so no daemon
+is needed for the unit suite.
+
+Two as-built details the contract did not pin down:
+
+- **Index resolution.** `DistributionInspect` cannot select a child
+  manifest of a multi-arch index, so when the descriptor is an index the
+  adapter pulls the requested platform and reads the child digest back
+  from image inspect (`RepoDigests`). The double-resolution compare runs
+  on the descriptor digest in both paths; requesting a platform the index
+  does not list fails `PLATFORM_MISMATCH` before any pull. Pinned
+  references are always the pure `name@digest` form (tag stripped).
+- **Error mapping.** One funnel (`mapDaemonError`): context failures keep
+  `TIMEOUT`/`CANCELLED`; `errdefs.IsUnavailable` → `DAEMON_UNAVAILABLE`;
+  `errdefs.IsNotFound` → the caller's not-found kind (`IMAGE_NOT_FOUND`
+  for resolution/pull, the op's `*_FAILED` for container lifecycle);
+  everything else → the op's `*_FAILED` kind (for resolve, the fetch
+  failure is `PULL_FAILED`). Details are static strings; the daemon cause
+  is wrapped, never rendered — a test pins that socket paths and
+  credential-shaped text cannot reach the message.
+
+`NewDockerRuntimeFromEnv` builds the client from the environment and
+pings once, so an unreachable daemon fails construction as
+`DAEMON_UNAVAILABLE`. `Remove` is forced deletion; callers that want
+grace stop first. `./internal/oci` joined CI's repeated-core `-count=5`
+list in the same PR.
