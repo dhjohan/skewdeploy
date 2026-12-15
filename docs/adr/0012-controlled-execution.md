@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (M4 Step B0). Defines how a hardened sandbox workload is
+Accepted (M4 Steps B0–B1). Defines how a hardened sandbox workload is
 supervised to completion — compile, record, run, classify, evidence —
 and the ADR-6 outcome precedence as an executable contract in
 `internal/domain`. This ADR also records the deferral of the blocking
@@ -152,3 +152,76 @@ future command will call.
 - Adding an outcome or signal means extending `ResolveOutcome`, its
   pairwise precedence rows, and `ExecutionEvidence.Validate` together
   — the tables fail until all three agree.
+
+## As-built: supervised wiring and real-Docker proof (Step B1)
+
+B1 proves the composition B0 deliberately left to callers, without
+widening production layering.
+
+### Lease-loss gate (`run.IsLeaseLoss`)
+
+`Manager.Run` exits with a classified error for every reason its loop
+stops: caller cancellation, deadline, store shutdown, terminalization,
+a lapsed lease, or a lease reclaimed by another holder. Only the last
+two are ownership loss. `run.IsLeaseLoss(err)` reads the durable
+classification — `LEASE_EXPIRED` or `STALE_LEASE` on either a
+`*domain.RunError` or a `*runstore.Error`, wrapped or direct — and
+returns false for everything else, including nil and unclassified
+errors. Message text is never inspected, so a message that merely
+mentions a lease cannot pass. `LEASE_NOT_OWNED` is excluded: it is the
+preflight refusal to start a loop against an unleased run, not proof
+of loss during execution.
+
+The gate is load-bearing: `HEARTBEAT_LOST` outranks `CANCELLED` in the
+ADR-6 precedence, so forwarding every loop exit would turn an ordinary
+caller cancellation into ownership loss.
+
+### Composition proofs (`internal/run` external tests)
+
+Three deterministic tests drive the real `Manager` and the real
+heartbeat handshake against a fake runtime whose container names
+resolve as daemon names do:
+
+- healthy execution: one renewal, `COMPLETED`/0 with no lease-loss
+  value forwarded, caller cancellation classified `CANCELLED`, then
+  `Close` with `CloseVerifierForRuntime` emits one verified removal and
+  the container is gone;
+- reclaimed lease: a second holder reclaims generation 2 while the
+  executor is parked in its poll gate; the loop exits `STALE_LEASE`,
+  `IsLeaseLoss` forwards it, and the executor stops the still-running
+  container and returns `HEARTBEAT_LOST` without removing it; the
+  secondary holder's `Close` then verifies the removal;
+- caller cancellation: the loop exits `CANCELLED`, nothing is
+  forwarded, and the executor still stops the workload on its detached
+  context and returns `CANCELLED`, never `HEARTBEAT_LOST`.
+
+All waits are handshake- or channel-driven; no test sleeps.
+
+### Real-Docker gate (`internal/execution` integration test)
+
+One run and one image resolution supervise three hardened commands
+sequentially: `sh -c "exit 0"` → `COMPLETED`/0, `sh -c "exit 17"` →
+`NONZERO_EXIT`/17, and `sleep 30` under a 2 s timeout → `TIMED_OUT`
+with the container observed exited after the executor's stop. The
+timeout row asserts the stable observables only; daemon signal
+propagation and `OOMKilled` are not stable enough to assert an exit
+code. A single `Manager.Close` with `CloseVerifierForRuntime`
+afterwards proves every container absent and records exactly three
+verified removals, zero close failures, and one close-finished event.
+The close outcome is supplied explicitly by the test; it is never
+inferred from execution evidence, so evidence and run outcome remain
+separate.
+
+### Layering and CI
+
+Production `execution` still imports only `{domain, oci, sandbox,
+redact}` and never `run`. The arch guard grew a separate test-only
+allowance table — `internal/run` tests may compose `execution` and
+`sandbox`; `internal/execution` tests may drive `run` — applied only
+to `*_test.go` files, so a production import of `run` from
+`execution` still fails `TestLayeringDirection`. CI's dedicated
+integration step now includes `./internal/execution`.
+
+B1 adds no CLI command, no durable `execution.json`, and no supervisor
+framework; the composition is caller-side code proven by tests, and
+the future command surface composes the same pieces.
