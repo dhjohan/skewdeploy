@@ -14,15 +14,6 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/sandbox"
 )
 
-var itestBackground = context.Background()
-
-const (
-	itestImage     = "alpine:3.23"
-	itestOSLinux   = "linux"
-	itestArchAMD64 = "amd64"
-	itestUID       = "1000:1000"
-)
-
 // This file is M4 B1's real-Docker escape gate: hardened sandbox workloads
 // are supervised through the executor against a real daemon, and the run's
 // close verifier is the only path that removes them. It runs only where a
@@ -30,56 +21,19 @@ const (
 // CI runs it in the dedicated integration step, while the unit and race steps
 // skip `Integration`.
 
-// requireDockerRuntime returns a daemon-backed runtime or skips, exactly like
-// the OCI and sandbox integration fixtures (bounded ping inside construction).
-func requireDockerRuntime(t *testing.T) oci.Runtime {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	rt, err := oci.NewDockerRuntimeFromEnv(ctx)
-	if err != nil {
-		t.Skipf("a reachable Docker daemon is required for this integration fixture: %v", err)
-	}
-	return rt
-}
-
 // removeContainerOnCleanup is the fallback for a container the executor may
 // have created but not cleaned up when an assertion fails midway. It is
 // registered before each execution and addresses the container by name —
 // the identity the ledger records — so it works even when no id was returned.
-func removeContainerOnCleanup(t *testing.T, rt oci.Runtime, name string) {
+func removeContainerOnCleanup(t *testing.T, ctx context.Context, rt oci.Runtime, name string) {
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if state, err := rt.Inspect(ctx, name); err == nil && !state.Exited {
-			_ = rt.Stop(ctx, name, time.Second)
+		if state, err := rt.Inspect(cleanupCtx, name); err == nil && !state.Exited {
+			_ = rt.Stop(cleanupCtx, name, time.Second)
 		}
-		_ = rt.Remove(ctx, name)
+		_ = rt.Remove(cleanupCtx, name)
 	})
-}
-
-// inspectUntil polls container state on a ticker until pred holds or the
-// bounded context expires. No sleeps: synchronization is channel-driven.
-func inspectUntil(t *testing.T, rt oci.Runtime, id string, pred func(oci.State) bool) oci.State {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for container %s state: %v", id, ctx.Err())
-		case <-ticker.C:
-		}
-		state, err := rt.Inspect(ctx, id)
-		if err != nil {
-			t.Fatalf("Inspect(%s) = %v, want nil while polling; chain: %s", id, err, errChain(err))
-		}
-		if pred(state) {
-			return state
-		}
-	}
 }
 
 // errChain renders the wrapped cause chain (bounded) for failure messages:
@@ -105,7 +59,7 @@ func hardenedSpec(ref, name string, command []string) sandbox.Spec {
 		Image:            ref,
 		Name:             name,
 		Command:          command,
-		UID:              itestUID,
+		UID:              "1000:1000",
 		MemoryLimitBytes: 256 << 20,
 		CPULimit:         1.0,
 		PidsLimit:        128,
@@ -116,10 +70,10 @@ func hardenedSpec(ref, name string, command []string) sandbox.Spec {
 // runHardenedCommand executes one command, validating its evidence. Evidence
 // and error are both checked: an attempted execution must always return
 // evidence with a nil error (ADR 0012).
-func runHardenedCommand(t *testing.T, rt oci.Runtime, ex *execution.Executor, req execution.Request) domain.ExecutionEvidence {
+func runHardenedCommand(t *testing.T, ctx context.Context, rt oci.Runtime, ex *execution.Executor, req execution.Request) domain.ExecutionEvidence {
 	t.Helper()
-	removeContainerOnCleanup(t, rt, req.Spec.Name)
-	ev, err := ex.Execute(itestBackground, req)
+	removeContainerOnCleanup(t, ctx, rt, req.Spec.Name)
+	ev, err := ex.Execute(ctx, req)
 	if err != nil {
 		t.Fatalf("Execute(%s) = %v, want evidence and nil error", req.Spec.Name, err)
 	}
@@ -157,12 +111,17 @@ func countRunEvents(events []domain.RunEvent, typ domain.RunEventType) int {
 // commands (zero exit, nonzero exit, timeout), then one verified close that
 // removes every recorded container.
 func TestExecutionHardenedCommandsIntegration(t *testing.T) {
-	rt := requireDockerRuntime(t)
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	rt, err := oci.NewDockerRuntimeFromEnv(setupCtx)
+	setupCancel()
+	if err != nil {
+		t.Skipf("a reachable Docker daemon is required for this integration fixture: %v", err)
+	}
 
-	ctx, cancel := context.WithTimeout(itestBackground, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	resolved, err := rt.ResolveImage(ctx, itestImage, oci.Platform{OS: itestOSLinux, Arch: itestArchAMD64})
+	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", oci.Platform{OS: "linux", Arch: "amd64"})
 	if err != nil {
 		t.Fatalf("ResolveImage = %v, want nil; chain: %s", err, errChain(err))
 	}
@@ -194,7 +153,7 @@ func TestExecutionHardenedCommandsIntegration(t *testing.T) {
 		t.Fatalf("NewExecutor = %v, want nil", err)
 	}
 
-	completed := runHardenedCommand(t, rt, ex, execution.Request{
+	completed := runHardenedCommand(t, ctx, rt, ex, execution.Request{
 		RunID: testRunID,
 		Spec: hardenedSpec(resolved.Reference, "skewdeploy-itest-exec-complete",
 			[]string{"sh", "-c", "exit 0"}),
@@ -202,7 +161,7 @@ func TestExecutionHardenedCommandsIntegration(t *testing.T) {
 	})
 	requireObservedExit(t, completed, domain.ExecutionOutcomeCompleted, 0)
 
-	nonzero := runHardenedCommand(t, rt, ex, execution.Request{
+	nonzero := runHardenedCommand(t, ctx, rt, ex, execution.Request{
 		RunID: testRunID,
 		Spec: hardenedSpec(resolved.Reference, "skewdeploy-itest-exec-nonzero",
 			[]string{"sh", "-c", "exit 17"}),
@@ -210,7 +169,7 @@ func TestExecutionHardenedCommandsIntegration(t *testing.T) {
 	})
 	requireObservedExit(t, nonzero, domain.ExecutionOutcomeNonzeroExit, 17)
 
-	timedOut := runHardenedCommand(t, rt, ex, execution.Request{
+	timedOut := runHardenedCommand(t, ctx, rt, ex, execution.Request{
 		RunID: testRunID,
 		Spec: hardenedSpec(resolved.Reference, "skewdeploy-itest-exec-timeout",
 			[]string{"sleep", "30"}),
@@ -224,13 +183,18 @@ func TestExecutionHardenedCommandsIntegration(t *testing.T) {
 	}
 	// Daemon signal propagation is not stable enough to assert an exit code
 	// or OOMKilled here. The stable claim is that the executor stopped the
-	// container and it was subsequently observed exited.
-	state := inspectUntil(t, rt, timedOut.ContainerName, func(s oci.State) bool { return s.Exited })
+	// container and it was subsequently observed exited. The executor's own
+	// stop path already performs a synchronous Stop and final Inspect, so one
+	// inspection here is enough; a retry loop would only mask a real failure.
+	state, err := rt.Inspect(ctx, timedOut.ContainerName)
+	if err != nil {
+		t.Fatalf("Inspect(%s) after timeout = %v, want nil; chain: %s", timedOut.ContainerName, err, errChain(err))
+	}
 	if !state.Exited {
 		t.Fatalf("%s: state = %+v, want exited after the executor's stop", timedOut.ContainerName, state)
 	}
 
-	closeCtx, closeCancel := context.WithTimeout(itestBackground, 2*time.Minute)
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer closeCancel()
 	closed, err := m.Close(closeCtx, testRunID, domain.RunOutcomeCompleted, "hardened commands completed")
 	if err != nil {

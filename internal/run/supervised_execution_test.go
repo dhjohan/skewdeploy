@@ -2,6 +2,8 @@ package run_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,12 +12,9 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/execution"
 	"github.com/dhjohan/skewdeploy/internal/oci"
 	"github.com/dhjohan/skewdeploy/internal/run"
+	"github.com/dhjohan/skewdeploy/internal/runstore"
 	"github.com/dhjohan/skewdeploy/internal/sandbox"
 )
-
-// fakeContainerID is the id oci.FakeRuntime assigns to the first container
-// created by a fresh fake.
-const fakeContainerID = "fake-container-1"
 
 // TestSupervisedExecutionCompletesWithHeartbeat is the future CLI's wiring
 // proven end to end: the real manager renews the run's lease while the
@@ -25,7 +24,7 @@ const fakeContainerID = "fake-container-1"
 func TestSupervisedExecutionCompletesWithHeartbeat(t *testing.T) {
 	now := testNow()
 	hs := newHandshake()
-	rt := newNamedFakeRuntime()
+	rt := oci.NewFakeRuntime()
 	m, root := newTestManagerWithOptions(t, &now, run.Options{
 		HeartbeatGate: hs.gate,
 		CloseVerifier: run.CloseVerifierForRuntime(rt),
@@ -34,17 +33,18 @@ func TestSupervisedExecutionCompletesWithHeartbeat(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(testBackground)
 	defer cancel()
-	loop := startSupervisedLoop(t, m, ctx)
+	result, leaseLost := startSupervisedLoop(t, m, ctx)
 	hs.awaitPark(t)
 	if got := countHeartbeats(t, m); got != 1 {
 		t.Fatalf("heartbeats after the first park = %d, want 1", got)
 	}
 
+	const name = "cell-0"
 	ex, err := execution.NewExecutor(rt, m.RecordResource, execution.Options{
 		Now:       func() time.Time { return now },
-		LeaseLost: loop.leaseLost,
+		LeaseLost: leaseLost,
 		Wait: func(context.Context) error {
-			rt.SetState(fakeContainerID, oci.State{Exited: true, ExitCode: 0})
+			rt.SetState(name, oci.State{Exited: true, ExitCode: 0})
 			return nil
 		},
 	})
@@ -52,7 +52,6 @@ func TestSupervisedExecutionCompletesWithHeartbeat(t *testing.T) {
 		t.Fatalf("NewExecutor = %v, want nil", err)
 	}
 
-	const name = "cell-0"
 	ev, err := ex.Execute(testBackground, supervisedRequest(name, time.Minute))
 	requireSupervisedEvidence(t, ev, err)
 	if ev.Outcome != domain.ExecutionOutcomeCompleted {
@@ -61,7 +60,7 @@ func TestSupervisedExecutionCompletesWithHeartbeat(t *testing.T) {
 	if ev.ExitCode == nil || *ev.ExitCode != 0 {
 		t.Fatalf("exit code = %v, want observed 0", ev.ExitCode)
 	}
-	if forwarded := len(loop.leaseLost); forwarded != 0 {
+	if forwarded := len(leaseLost); forwarded != 0 {
 		t.Fatalf("lease-loss values forwarded during healthy execution = %d, want 0", forwarded)
 	}
 	assertNoRuntimeRemove(t, rt)
@@ -83,14 +82,7 @@ func TestSupervisedExecutionCompletesWithHeartbeat(t *testing.T) {
 	}
 
 	cancel()
-	loopRes := waitForLoop(t, loop.result)
-	requireDomainKind(t, loopRes.err, domain.ErrorKindCancelled)
-	if run.IsLeaseLoss(loopRes.err) {
-		t.Fatalf("caller cancellation classified as lease loss: %v", loopRes.err)
-	}
-	if forwarded := len(loop.leaseLost); forwarded != 0 {
-		t.Fatalf("lease-loss values forwarded on caller cancellation = %d, want 0", forwarded)
-	}
+	waitForLoop(t, result)
 
 	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "supervised execution completed")
 	if err != nil {
@@ -117,12 +109,12 @@ func TestSupervisedExecutionCompletesWithHeartbeat(t *testing.T) {
 
 // TestSupervisedExecutionHeartbeatLost proves the real reclaim path reaches
 // the executor as HEARTBEAT_LOST: the heartbeat loop is fenced by a second
-// holder, run.IsLeaseLoss forwards exactly that classification, and the
+// holder, the test-local gate forwards exactly that classification, and the
 // executor stops the still-running workload without removing it.
 func TestSupervisedExecutionHeartbeatLost(t *testing.T) {
 	now := testNow()
 	hs := newHandshake()
-	rt := newNamedFakeRuntime()
+	rt := oci.NewFakeRuntime()
 	m, root := newTestManagerWithOptions(t, &now, run.Options{
 		HeartbeatGate: hs.gate,
 		CloseVerifier: run.CloseVerifierForRuntime(rt),
@@ -131,13 +123,13 @@ func TestSupervisedExecutionHeartbeatLost(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(testBackground)
 	defer cancel()
-	loop := startSupervisedLoop(t, m, ctx)
+	result, leaseLost := startSupervisedLoop(t, m, ctx)
 	hs.awaitPark(t)
 
-	poll := newPollHandshake()
+	poll := newHandshake()
 	ex, err := execution.NewExecutor(rt, m.RecordResource, execution.Options{
 		Now:       func() time.Time { return now },
-		LeaseLost: loop.leaseLost,
+		LeaseLost: leaseLost,
 		Wait:      poll.gate,
 	})
 	if err != nil {
@@ -163,16 +155,16 @@ func TestSupervisedExecutionHeartbeatLost(t *testing.T) {
 	}
 	hs.releaseRenewal(t)
 
-	loopRes := waitForLoop(t, loop.result)
+	loopRes := waitForLoop(t, result)
 	requireRunstoreKind(t, loopRes.err, domain.ErrorKindStaleLease)
-	if !run.IsLeaseLoss(loopRes.err) {
-		t.Fatalf("IsLeaseLoss(%v) = false, want true for a reclaimed lease", loopRes.err)
+	if !isLeaseLoss(loopRes.err) {
+		t.Fatalf("isLeaseLoss(%v) = false, want true for a reclaimed lease", loopRes.err)
 	}
-	if forwarded := len(loop.leaseLost); forwarded != 1 {
+	if forwarded := len(leaseLost); forwarded != 1 {
 		t.Fatalf("lease-loss values forwarded = %d, want 1", forwarded)
 	}
 
-	poll.releaseOnce(t)
+	poll.releaseRenewal(t)
 	res := waitForExecution(t, execOut)
 	requireSupervisedEvidence(t, res.evidence, res.err)
 	if res.evidence.Outcome != domain.ExecutionOutcomeHeartbeatLost {
@@ -181,7 +173,9 @@ func TestSupervisedExecutionHeartbeatLost(t *testing.T) {
 	if res.evidence.Failure != nil {
 		t.Fatalf("failure = %+v, want nil (the detached stop succeeded)", res.evidence.Failure)
 	}
-	requireRuntimeCall(t, rt, "stop:"+fakeContainerID)
+	if got := countRuntimeCalls(rt, "stop:"); got != 1 {
+		t.Fatalf("runtime stop calls = %d, want 1 for the still-running workload (calls %v)", got, rt.Calls)
+	}
 	assertNoRuntimeRemove(t, rt)
 
 	closed, err := secondary.Close(testBackground, testRunID, domain.RunOutcomeFailed,
@@ -215,19 +209,19 @@ func TestSupervisedExecutionHeartbeatLost(t *testing.T) {
 func TestSupervisedExecutionCallerCancelIsNotLeaseLoss(t *testing.T) {
 	now := testNow()
 	hs := newHandshake()
-	rt := newNamedFakeRuntime()
+	rt := oci.NewFakeRuntime()
 	m, _ := newTestManagerWithOptions(t, &now, run.Options{HeartbeatGate: hs.gate})
 	startTestRun(t, m)
 
 	ctx, cancel := context.WithCancel(testBackground)
 	defer cancel()
-	loop := startSupervisedLoop(t, m, ctx)
+	result, leaseLost := startSupervisedLoop(t, m, ctx)
 	hs.awaitPark(t)
 
-	poll := newPollHandshake()
+	poll := newHandshake()
 	ex, err := execution.NewExecutor(rt, m.RecordResource, execution.Options{
 		Now:       func() time.Time { return now },
-		LeaseLost: loop.leaseLost,
+		LeaseLost: leaseLost,
 		Wait:      poll.gate,
 	})
 	if err != nil {
@@ -240,12 +234,12 @@ func TestSupervisedExecutionCallerCancelIsNotLeaseLoss(t *testing.T) {
 
 	cancel()
 
-	loopRes := waitForLoop(t, loop.result)
+	loopRes := waitForLoop(t, result)
 	requireDomainKind(t, loopRes.err, domain.ErrorKindCancelled)
-	if run.IsLeaseLoss(loopRes.err) {
+	if isLeaseLoss(loopRes.err) {
 		t.Fatalf("caller cancellation classified as lease loss: %v", loopRes.err)
 	}
-	if forwarded := len(loop.leaseLost); forwarded != 0 {
+	if forwarded := len(leaseLost); forwarded != 0 {
 		t.Fatalf("lease-loss values forwarded on caller cancellation = %d, want 0", forwarded)
 	}
 
@@ -257,73 +251,27 @@ func TestSupervisedExecutionCallerCancelIsNotLeaseLoss(t *testing.T) {
 	if res.evidence.Failure != nil {
 		t.Fatalf("failure = %+v, want nil (the detached stop succeeded)", res.evidence.Failure)
 	}
-	requireRuntimeCall(t, rt, "stop:"+fakeContainerID)
+	if got := countRuntimeCalls(rt, "stop:"); got != 1 {
+		t.Fatalf("runtime stop calls = %d, want 1 for the still-running workload (calls %v)", got, rt.Calls)
+	}
 	assertNoRuntimeRemove(t, rt)
 }
 
-// supervisedLoop runs the real heartbeat loop and forwards only a classified
-// lease loss to the executor's channel, exactly as the production caller must.
-type supervisedLoop struct {
-	result    <-chan runResult
-	leaseLost chan error
-}
-
-func startSupervisedLoop(t *testing.T, m *run.Manager, ctx context.Context) *supervisedLoop {
+// startSupervisedLoop runs the real heartbeat loop and forwards only a
+// classified lease loss to the executor's channel, exactly as the production
+// caller must. The result channel carries the loop's classified exit.
+func startSupervisedLoop(t *testing.T, m *run.Manager, ctx context.Context) (<-chan runResult, chan error) {
 	t.Helper()
 	result := make(chan runResult, 1)
 	leaseLost := make(chan error, 1)
 	go func() {
 		summary, err := m.Run(ctx, testRunID)
-		if run.IsLeaseLoss(err) {
+		if isLeaseLoss(err) {
 			leaseLost <- err
 		}
 		result <- runResult{summary: summary, err: err}
 	}()
-	return &supervisedLoop{result: result, leaseLost: leaseLost}
-}
-
-// pollHandshake parks the executor inside its poll gate and releases exactly
-// one inspection on demand, so the test can install run state while the
-// executor is provably not inside the runtime.
-type pollHandshake struct {
-	parked  chan struct{}
-	release chan struct{}
-}
-
-func newPollHandshake() *pollHandshake {
-	return &pollHandshake{parked: make(chan struct{}), release: make(chan struct{})}
-}
-
-func (p *pollHandshake) gate(ctx context.Context) error {
-	select {
-	case p.parked <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case <-p.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (p *pollHandshake) awaitPark(t *testing.T) {
-	t.Helper()
-	select {
-	case <-p.parked:
-	case <-time.After(gateGrace):
-		t.Fatal("supervised executor never parked in its poll gate")
-	}
-}
-
-func (p *pollHandshake) releaseOnce(t *testing.T) {
-	t.Helper()
-	select {
-	case p.release <- struct{}{}:
-	case <-time.After(gateGrace):
-		t.Fatal("supervised executor never took the released poll")
-	}
+	return result, leaseLost
 }
 
 type supervisedResult struct {
@@ -381,51 +329,7 @@ func requireSupervisedEvidence(t *testing.T, ev domain.ExecutionEvidence, err er
 	}
 }
 
-// namedFakeRuntime resolves container names to the fake's generated ids. The
-// real daemon accepts a name wherever it accepts an id, and the executor's
-// ledger records containers by name (`container:<name>`) because the name is
-// known before creation. The fake keys only by generated id, so this adapter
-// makes the close verifier's name lookups behave exactly as the daemon's do.
-type namedFakeRuntime struct {
-	*oci.FakeRuntime
-	names map[string]string
-}
-
-var _ oci.Runtime = (*namedFakeRuntime)(nil)
-
-func newNamedFakeRuntime() *namedFakeRuntime {
-	return &namedFakeRuntime{FakeRuntime: oci.NewFakeRuntime(), names: make(map[string]string)}
-}
-
-func (r *namedFakeRuntime) Create(ctx context.Context, spec oci.ContainerSpec) (oci.Container, error) {
-	c, err := r.FakeRuntime.Create(ctx, spec)
-	if err != nil {
-		return c, err
-	}
-	r.names[spec.Name] = c.ID
-	return c, nil
-}
-
-func (r *namedFakeRuntime) Inspect(ctx context.Context, id string) (oci.State, error) {
-	return r.FakeRuntime.Inspect(ctx, r.resolve(id))
-}
-
-func (r *namedFakeRuntime) Stop(ctx context.Context, id string, timeout time.Duration) error {
-	return r.FakeRuntime.Stop(ctx, r.resolve(id), timeout)
-}
-
-func (r *namedFakeRuntime) Remove(ctx context.Context, id string) error {
-	return r.FakeRuntime.Remove(ctx, r.resolve(id))
-}
-
-func (r *namedFakeRuntime) resolve(id string) string {
-	if mapped, ok := r.names[id]; ok {
-		return mapped
-	}
-	return id
-}
-
-func countRuntimeCalls(rt *namedFakeRuntime, prefix string) int {
+func countRuntimeCalls(rt *oci.FakeRuntime, prefix string) int {
 	n := 0
 	for _, call := range rt.Calls {
 		if strings.HasPrefix(call, prefix) {
@@ -435,21 +339,136 @@ func countRuntimeCalls(rt *namedFakeRuntime, prefix string) int {
 	return n
 }
 
-func requireRuntimeCall(t *testing.T, rt *namedFakeRuntime, call string) {
-	t.Helper()
-	for _, got := range rt.Calls {
-		if got == call {
-			return
-		}
-	}
-	t.Fatalf("runtime calls %v do not contain %q", rt.Calls, call)
-}
-
-func assertNoRuntimeRemove(t *testing.T, rt *namedFakeRuntime) {
+func assertNoRuntimeRemove(t *testing.T, rt *oci.FakeRuntime) {
 	t.Helper()
 	for _, call := range rt.Calls {
 		if strings.HasPrefix(call, "remove:") {
 			t.Fatalf("executor called %q; verified removal belongs to run close, never the executor (calls %v)", call, rt.Calls)
 		}
+	}
+}
+
+// isLeaseLoss is the test-local gate between Manager.Run's classified exits
+// and the executor's lease-loss channel. It stays test-only until a production
+// caller exists; B1 proves the composition, it does not widen run's API. When
+// the first real caller arrives, promote this predicate with the same table.
+//
+// Only ownership loss may pass: a caller cancellation or deadline forwarded as
+// lease loss would be classified HEARTBEAT_LOST, which outranks CANCELLED and
+// TIMED_OUT in evidence. Message text is never inspected.
+func isLeaseLoss(err error) bool {
+	var storeErr *runstore.Error
+	if errors.As(err, &storeErr) {
+		return isLeaseLossKind(storeErr.Kind)
+	}
+	var runErr *domain.RunError
+	if errors.As(err, &runErr) {
+		return isLeaseLossKind(runErr.Kind)
+	}
+	return false
+}
+
+// isLeaseLossKind is the complete accepted set. LEASE_NOT_OWNED is
+// deliberately absent: it is a preflight refusal to start a heartbeat loop,
+// not proof that ownership was lost during supervised execution.
+func isLeaseLossKind(kind domain.ErrorKind) bool {
+	return kind == domain.ErrorKindLeaseExpired || kind == domain.ErrorKindStaleLease
+}
+
+// testHeartbeatOp is the operation name the heartbeat loop and store attach
+// to their classified exits; the table only distinguishes kinds.
+const testHeartbeatOp = "run heartbeat"
+
+// TestIsLeaseLoss pins the gate's classification table. Only ownership loss
+// may pass: every other classified or unclassified failure must stay false.
+func TestIsLeaseLoss(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil is not lease loss"},
+		{
+			name: "domain lease expired",
+			err:  &domain.RunError{Kind: domain.ErrorKindLeaseExpired, Op: testHeartbeatOp},
+			want: true,
+		},
+		{
+			name: "domain stale lease",
+			err:  &domain.RunError{Kind: domain.ErrorKindStaleLease, Op: testHeartbeatOp},
+			want: true,
+		},
+		{
+			name: "store lease expired",
+			err:  &runstore.Error{Kind: domain.ErrorKindLeaseExpired, Op: testHeartbeatOp},
+			want: true,
+		},
+		{
+			name: "store stale lease",
+			err:  &runstore.Error{Kind: domain.ErrorKindStaleLease, Op: testHeartbeatOp},
+			want: true,
+		},
+		{
+			name: "wrapped store stale lease",
+			err: fmt.Errorf("heartbeat loop: %w",
+				&runstore.Error{Kind: domain.ErrorKindStaleLease, Op: testHeartbeatOp}),
+			want: true,
+		},
+		{
+			name: "wrapped domain expiry",
+			err: fmt.Errorf("heartbeat loop: %w",
+				&domain.RunError{Kind: domain.ErrorKindLeaseExpired, Op: testHeartbeatOp}),
+			want: true,
+		},
+		{
+			name: "cancelled is not lease loss",
+			err:  &domain.RunError{Kind: domain.ErrorKindCancelled, Op: testHeartbeatOp},
+		},
+		{
+			name: "timeout is not lease loss",
+			err:  &domain.RunError{Kind: domain.ErrorKindTimeout, Op: testHeartbeatOp},
+		},
+		{
+			name: "store timeout is not lease loss",
+			err:  &runstore.Error{Kind: domain.ErrorKindTimeout, Op: testHeartbeatOp},
+		},
+		{
+			name: "store closed is not lease loss",
+			err:  &runstore.Error{Kind: domain.ErrorKindStoreClosed, Op: testHeartbeatOp},
+		},
+		{
+			name: "terminal run is not lease loss",
+			err:  &domain.RunError{Kind: domain.ErrorKindTerminalImmutable, Op: testHeartbeatOp},
+		},
+		{
+			name: "preflight lease-not-owned is not lease loss",
+			err:  &domain.RunError{Kind: domain.ErrorKindLeaseNotOwned, Op: testHeartbeatOp},
+		},
+		{
+			name: "context cancellation is not lease loss",
+			err:  context.Canceled,
+		},
+		{
+			name: "context deadline is not lease loss",
+			err:  context.DeadlineExceeded,
+		},
+		{
+			name: "unclassified error is not lease loss",
+			err:  errors.New("daemon dial failed"),
+		},
+		{
+			name: "message text is not a classification",
+			err:  errors.New("lease expired: reclaimed by another holder"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLeaseLoss(tc.err); got != tc.want {
+				t.Fatalf("isLeaseLoss(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
