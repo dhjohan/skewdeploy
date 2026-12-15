@@ -13,6 +13,7 @@ import (
 const (
 	resourceKindContainer = "container"
 	resourceKindVolume    = "volume"
+	resourceKindNetwork   = "network"
 )
 
 // CloseVerifierForRuntime returns the real `Options.CloseVerifier` backed by
@@ -37,6 +38,8 @@ func CloseVerifierForRuntime(rt oci.Runtime) func(context.Context, domain.Ledger
 			return verifyContainerGone(ctx, rt, id)
 		case resourceKindVolume:
 			return verifyVolumeGone(ctx, rt, id)
+		case resourceKindNetwork:
+			return verifyNetworkGone(ctx, rt, id)
 		default:
 			return &domain.RunError{
 				Kind:   domain.ErrorKindInvalidRecord,
@@ -83,6 +86,34 @@ func verifyContainerGone(ctx context.Context, rt oci.Runtime, id string) error {
 			Kind:   domain.ErrorKindCommandFailed,
 			Op:     opRunClose,
 			Detail: "container still present after removal",
+		}
+	} else if !oci.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func verifyNetworkGone(ctx context.Context, rt oci.Runtime, id string) error {
+	_, err := rt.InspectNetwork(ctx, id)
+	switch {
+	case err == nil:
+		// Present: remove, then prove absence below.
+	case oci.IsNotFound(err):
+		return nil
+	default:
+		return err
+	}
+	if err := rt.RemoveNetwork(ctx, id); err != nil {
+		if oci.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if _, err := rt.InspectNetwork(ctx, id); err == nil {
+		return &domain.RunError{
+			Kind:   domain.ErrorKindCommandFailed,
+			Op:     opRunClose,
+			Detail: "network still present after removal",
 		}
 	} else if !oci.IsNotFound(err) {
 		return err
