@@ -167,3 +167,27 @@ opens. A construction failure (daemon down) refuses the command with
 nothing written — cleanup is never claimed without proof capability,
 and no other subcommand pays a daemon ping. Layering gained two edges
 with written justification: `run → oci`, `cli → oci`.
+
+## As-built: real-Docker integration tests (M2 Step 4)
+
+`internal/oci/docker_integration_test.go` exercises the adapter against
+a real daemon: lifecycle (resolve pinned digest → create → start →
+running → stop → exited → remove → absent), OOM classification (a
+container allocating past its memory limit reports `OOMKilled` with
+exit 137), image-not-found, and double-resolution stability against a
+live registry. Two design points:
+
+- **Gate.** `requireDockerRuntime` pings once via
+  `NewDockerRuntimeFromEnv` and `t.Skip`s with a written reason when no
+  daemon answers — the same environment-prerequisite pattern as the git
+  integration fixtures. On this Windows workstation (no daemon) the
+  suite skips; on `ubuntu-latest` CI it runs for real, in the `verify`
+  job (`OCI integration tests (real Docker)` step).
+- **Spec growth.** The OOM test needed a command, so `ContainerSpec`
+  gained `Command []string` (nil = image default; validated pre-contact:
+  no empty or >4 KiB arguments). Every created container is removed via
+  `t.Cleanup` on a detached bounded context, registered immediately
+  after creation; state polling uses a ticker + `select` (the arch guard
+  forbids `time.Sleep` in tests). The test image (`alpine:3.23`) is
+  resolved at runtime and pinned by the adapter — no hardcoded digest
+  to go stale.
