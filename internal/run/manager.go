@@ -125,6 +125,7 @@ const (
 	opRunHeartbeat           = "run heartbeat"
 	opRunReconcile           = "run reconcile"
 	opRunList                = "run list"
+	opRunRecordResource      = "run record-resource"
 	detailResourceSetChanged = "resource set changed during close"
 	detailContextRequired    = "context is required"
 )
@@ -997,6 +998,35 @@ func (m *Manager) Inspect(ctx context.Context, runID string) (Inspection, error)
 		Events:     events,
 		LeaseState: leaseStateOf(rec.Lease, m.now()),
 	}, nil
+}
+
+// RecordResource records one ledger resource before it exists (the ADR-9
+// ordering): the durable entry is written under the run's current lease
+// first, and only then may the caller create the underlying object.
+// Terminal runs refuse (TERMINAL_IMMUTABLE); the store enforces the same
+// fence, the duplicate-key rule, and that dependencies already exist, so
+// reverse-dependency close order is well-defined from the first write.
+// A nil context is refused like every other manager operation.
+func (m *Manager) RecordResource(ctx context.Context, runID string, res domain.LedgerResource) error {
+	if ctx == nil {
+		return &domain.RunError{
+			Kind:   domain.ErrorKindInvalidRecord,
+			Op:     opRunRecordResource,
+			Detail: detailContextRequired,
+		}
+	}
+	rec, err := m.store.ReadRecord(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if rec.Status.IsTerminal() {
+		return &domain.RunError{
+			Kind:   domain.ErrorKindTerminalImmutable,
+			Op:     opRunRecordResource,
+			Detail: "cannot record a resource on a terminal run",
+		}
+	}
+	return m.store.AddResource(ctx, runID, rec.Lease, res)
 }
 
 // List returns the public report of every run in the store, in the sorted
