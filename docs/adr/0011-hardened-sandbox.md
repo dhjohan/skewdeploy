@@ -89,6 +89,18 @@ with the same inspect/remove/re-inspect proof as containers and
 volumes, so networks are removed in reverse-dependency order by
 `Manager.Close`.
 
+## As-built: ledger discipline (Step B2)
+
+`Manager.RecordResource(ctx, runID, res)` is the public
+record-before-create entry point: it reads the run's current lease,
+refuses terminal runs (`TERMINAL_IMMUTABLE`) and nil contexts, and
+delegates to `store.AddResource`, which enforces the fence, the
+duplicate-key rule, and that dependencies already exist. Sandbox
+resources are recorded network-first, then containers
+(`DependsOn: [network key]`), then volumes; `Manager.Close` removes
+them in reverse-dependency order with verifier proof — a probe that
+returns success without recording fails all three record tests.
+
 ## Consequences
 
 - M4's controlled execution and M5's DB service build on `Compile`
