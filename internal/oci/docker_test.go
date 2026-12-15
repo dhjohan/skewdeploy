@@ -71,6 +71,13 @@ type fakeDockerClient struct {
 	volumeInspectErr error
 	volumeRemoveErr  error
 	volumeRemoveOpts client.VolumeRemoveOptions
+
+	networkCreateErr error
+	networkCreateID  string
+	networkCreateOpt client.NetworkCreateOptions
+	networkOut       client.NetworkInspectResult
+	networkInspectEr error
+	networkRemoveErr error
 }
 
 func (f *fakeDockerClient) record(name string) { f.calls = append(f.calls, name) }
@@ -161,6 +168,31 @@ func (f *fakeDockerClient) ContainerRemove(_ context.Context, _ string, options 
 	f.record("remove")
 	f.removeOpts = options
 	return client.ContainerRemoveResult{}, f.removeErr
+}
+
+func (f *fakeDockerClient) NetworkCreate(_ context.Context, _ string, options client.NetworkCreateOptions) (client.NetworkCreateResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("network-create")
+	f.networkCreateOpt = options
+	if f.networkCreateErr != nil {
+		return client.NetworkCreateResult{}, f.networkCreateErr
+	}
+	return client.NetworkCreateResult{ID: f.networkCreateID}, nil
+}
+
+func (f *fakeDockerClient) NetworkInspect(_ context.Context, _ string, _ client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("network-inspect")
+	return f.networkOut, f.networkInspectEr
+}
+
+func (f *fakeDockerClient) NetworkRemove(_ context.Context, _ string, _ client.NetworkRemoveOptions) (client.NetworkRemoveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("network-remove")
+	return client.NetworkRemoveResult{}, f.networkRemoveErr
 }
 
 func (f *fakeDockerClient) VolumeInspect(_ context.Context, _ string, _ client.VolumeInspectOptions) (client.VolumeInspectResult, error) {
@@ -496,7 +528,7 @@ func TestDockerCreateMapsHardening(t *testing.T) {
 		CapDrop:           []string{"ALL"},
 		NoNewPrivileges:   true,
 		Network:           oci.NetworkBridge,
-		NetworkAttachment: "skewdeploy-run-bridge",
+		NetworkAttachment: testBridgeName,
 		Binds:             []string{"vol:/data:rw"},
 	}
 	if _, err := r.Create(testBackground, spec); err != nil {
@@ -516,7 +548,7 @@ func TestDockerCreateMapsHardening(t *testing.T) {
 	if !slices.Contains(hc.SecurityOpt, "no-new-privileges:true") {
 		t.Fatalf("security opt = %v, want no-new-privileges:true", hc.SecurityOpt)
 	}
-	if string(hc.NetworkMode) != "skewdeploy-run-bridge" {
+	if string(hc.NetworkMode) != testBridgeName {
 		t.Fatalf("network mode = %q, want the bridge name", hc.NetworkMode)
 	}
 	if !slices.Equal(hc.Binds, spec.Binds) {
@@ -590,6 +622,48 @@ func TestDockerVolumeOps(t *testing.T) {
 	fake.volumeRemoveErr = errors.New("volume is in use")
 	if err := r.RemoveVolume(testBackground, testVolumeID); oci.KindOf(err) != oci.FailureKindRemoveFailed {
 		t.Fatalf("remove kind = %q (%v), want REMOVE_FAILED", oci.KindOf(err), err)
+	}
+}
+
+// TestDockerNetworkOps: create/inspect/remove map through the adapter; the
+// Internal flag reaches the daemon verbatim and inspect reports it back.
+func TestDockerNetworkOps(t *testing.T) {
+	t.Parallel()
+	fake := &fakeDockerClient{networkCreateID: testNetworkID}
+	fake.networkOut.Network.ID = testNetworkID
+	fake.networkOut.Network.Name = testBridgeName
+	fake.networkOut.Network.Internal = true
+	r := oci.NewDockerRuntime(fake)
+
+	n, err := r.CreateNetwork(testBackground, testBridgeName, oci.NetworkOptions{Internal: true})
+	if err != nil {
+		t.Fatalf("CreateNetwork = %v, want nil", err)
+	}
+	if n.ID != testNetworkID || n.Name != testBridgeName || !n.Internal {
+		t.Fatalf("network = %+v, want net-1/skewdeploy-run-bridge/internal", n)
+	}
+	if !fake.networkCreateOpt.Internal {
+		t.Fatal("create options Internal = false, want true (the bridge must have no egress)")
+	}
+	if fake.networkCreateOpt.Driver != "bridge" {
+		t.Fatalf("driver = %q, want bridge", fake.networkCreateOpt.Driver)
+	}
+
+	got, err := r.InspectNetwork(testBackground, testNetworkID)
+	if err != nil {
+		t.Fatalf("InspectNetwork = %v, want nil", err)
+	}
+	if !got.Internal || got.Name != testBridgeName {
+		t.Fatalf("inspected = %+v, want the internal bridge", got)
+	}
+
+	if err := r.RemoveNetwork(testBackground, testNetworkID); err != nil {
+		t.Fatalf("RemoveNetwork = %v, want nil", err)
+	}
+
+	fake.networkInspectEr = errors.Join(errors.New("network not found"), errdefs.ErrNotFound)
+	if _, err := r.InspectNetwork(testBackground, testNetworkID); !oci.IsNotFound(err) {
+		t.Fatalf("absent inspect IsNotFound = false (%v), want true", err)
 	}
 }
 

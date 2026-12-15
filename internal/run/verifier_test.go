@@ -174,6 +174,33 @@ func TestVerifierStillPresentAfterRemove(t *testing.T) {
 	}
 }
 
+// TestVerifierNetworkFlow: networks verify and remove through the same
+// proof shape as containers/volumes.
+func TestVerifierNetworkFlow(t *testing.T) {
+	now := testNow()
+	rt := oci.NewFakeRuntime()
+	rt.SeedNetwork("net-1", true)
+	m, root := newTestManagerWithOptions(t, &now, run.Options{CloseVerifier: run.CloseVerifierForRuntime(rt)})
+	lease := startTestRun(t, m)
+	peer := openPeer(t, root, &now)
+	seedKindedResource(t, peer, lease, "network", "network:net-1")
+
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+	set, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	res := resourceByKey(t, set, "network:net-1")
+	if res.RemovedAt == nil || !res.VerifiedRemoved {
+		t.Fatalf("resource = %+v, want verified removal", res)
+	}
+	if _, err := rt.InspectNetwork(testBackground, "net-1"); !oci.IsNotFound(err) {
+		t.Fatalf("InspectNetwork after close = %v, want not-found", err)
+	}
+}
+
 // TestVerifierVolumeFlow: volumes verify and remove through the same proof
 // shape as containers.
 func TestVerifierVolumeFlow(t *testing.T) {
@@ -211,7 +238,7 @@ func TestVerifierUnknownKindAndMalformedKey(t *testing.T) {
 	})
 	lease := startTestRun(t, m)
 	peer := openPeer(t, root, &now)
-	seedKindedResource(t, peer, lease, "network", "network:n1")
+	seedKindedResource(t, peer, lease, "overlay", "overlay:n1")
 	seedKindedResource(t, peer, lease, "container", "volume:vol-9")
 
 	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
@@ -221,7 +248,7 @@ func TestVerifierUnknownKindAndMalformedKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResources = %v, want nil", err)
 	}
-	for _, key := range []string{"network:n1", "volume:vol-9"} {
+	for _, key := range []string{"overlay:n1", "volume:vol-9"} {
 		res := resourceByKey(t, set, key)
 		if res.RemovedAt != nil {
 			t.Fatalf("%s removed = %+v, want unremoved (unverifiable entries never verify)", key, res)

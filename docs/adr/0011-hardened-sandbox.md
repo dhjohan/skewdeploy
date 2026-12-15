@@ -77,6 +77,18 @@ is deleted, its row fails. Probes in the PR history confirm each guard.
   minimum reopens the boundary ADR-8 exists to draw. Relaxation, if ever
   needed, is a new ADR against a named threat, not a flag.
 
+## As-built: per-run internal networks (Step B1)
+
+`oci.Runtime` gained `CreateNetwork`/`InspectNetwork`/`RemoveNetwork`
+with `NetworkOptions{Internal}`; the adapter creates bridge networks
+with the Internal flag verbatim (a probe dropping it fails the mapping
+test). The sandbox bridge name is `skewdeploy-run-<runID>`; workloads
+default to `network none`, and only peers that must reach the DB join
+the bridge (M5). The close verifier owns the `network:` ledger kind
+with the same inspect/remove/re-inspect proof as containers and
+volumes, so networks are removed in reverse-dependency order by
+`Manager.Close`.
+
 ## Consequences
 
 - M4's controlled execution and M5's DB service build on `Compile`

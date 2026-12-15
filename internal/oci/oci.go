@@ -18,16 +18,18 @@ import (
 
 // Stable operation names for classified failures.
 const (
-	opBase     = "oci"
-	opResolve  = "oci resolve-image"
-	opPull     = "oci pull-image"
-	opCreate   = "oci create-container"
-	opStart    = "oci start-container"
-	opInspect  = "oci inspect-container"
-	opStop     = "oci stop-container"
-	opRemove   = "oci remove-container"
-	sha256Algo = "sha256:"
-	sha256Hex  = 64 // hex characters in a sha256 digest
+	opBase          = "oci"
+	opResolve       = "oci resolve-image"
+	opPull          = "oci pull-image"
+	opCreate        = "oci create-container"
+	opStart         = "oci start-container"
+	opInspect       = "oci inspect-container"
+	opStop          = "oci stop-container"
+	opRemove        = "oci remove-container"
+	opNetworkCreate = "oci create-network"
+	opNetworkRemove = "oci remove-network"
+	sha256Algo      = "sha256:"
+	sha256Hex       = 64 // hex characters in a sha256 digest
 )
 
 // Platform identifies one OS/architecture(/variant) image manifest.
@@ -210,6 +212,23 @@ type Volume struct {
 	Name string
 }
 
+// Network identifies one daemon network. Internal networks have no route
+// outbound: workloads on them can reach only attached peers (ADR-8).
+type Network struct {
+	ID       string
+	Name     string
+	Internal bool
+}
+
+// NetworkOptions carries network creation intent. The sandbox compile
+// path uses Internal bridges exclusively.
+type NetworkOptions struct {
+	Internal bool
+}
+
+// Validate reports whether the options are admissible.
+func (o NetworkOptions) Validate() error { return nil }
+
 // State is the daemon-neutral container state. Readiness in M2 means
 // Running — container-state readiness only; an in-container probe seam may
 // refine it later without changing this type.
@@ -252,4 +271,12 @@ type Runtime interface {
 	InspectVolume(ctx context.Context, id string) (Volume, error)
 	// RemoveVolume deletes the named volume.
 	RemoveVolume(ctx context.Context, id string) error
+	// CreateNetwork creates a bridge network with the given name and
+	// options. Sandbox bridges are Internal (no egress).
+	CreateNetwork(ctx context.Context, name string, opts NetworkOptions) (Network, error)
+	// InspectNetwork reports whether the network exists. Absence is an
+	// INSPECT_FAILED error wrapping the not-found cause (see IsNotFound).
+	InspectNetwork(ctx context.Context, id string) (Network, error)
+	// RemoveNetwork deletes the network.
+	RemoveNetwork(ctx context.Context, id string) error
 }
