@@ -186,6 +186,11 @@ func TestLayeringDirection(t *testing.T) {
 		// through redact and nothing else internal. It may not reach domain
 		// or the store; the adapter speaks daemon API only.
 		pkgOCI: {pkgRedact: true},
+		// The sandbox policy layer (ADR 0011): it compiles untrusted
+		// workload specs into oci.ContainerSpec. It may speak to the
+		// runtime contract and domain vocabulary only — never the store,
+		// the daemon SDK, or processes.
+		"internal/sandbox": {pkgDomain: true, pkgOCI: true},
 	}
 
 	files := loadSources(t)
