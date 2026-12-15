@@ -537,6 +537,9 @@ func TestEveryPublicStoreMethodHasCanonicalTableCoverage(t *testing.T) {
 		"WithLock": {
 			fencingTable: "the lock primitive the fence composes with, not a run-state mutation",
 		},
+		"ListRuns": {
+			fencingTable: "read-only enumeration: it takes no lease and mutates nothing, so there is no stale holder to fence; the closed-store and classification tables still cover it",
+		},
 	}
 	known := make(map[string]bool, len(methods))
 	for _, m := range methods {

@@ -23,4 +23,5 @@ const (
 	opRemoveResource = "runstore remove-resource"
 	opReadResources  = "runstore read-resources"
 	opWriteResources = "runstore write-resources"
+	opListRuns       = "runstore list-runs"
 )

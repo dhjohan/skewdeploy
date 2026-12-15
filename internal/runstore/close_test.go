@@ -95,6 +95,10 @@ func TestClosedStoreRejectsEveryOperation(t *testing.T) {
 			}
 			return lock.Unlock()
 		},
+		"list-runs": func() error {
+			_, err := s.ListRuns(testBackground)
+			return err
+		},
 	}
 	for name, op := range ops {
 		requireKind(t, op(), domain.ErrorKindStoreClosed)
