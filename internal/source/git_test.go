@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +35,8 @@ func (f *fakeRunner) run(ctx context.Context, _ string, args ...string) (command
 	return result, nil
 }
 
-func newTestClient(runner commandRunner, maxOutput, maxPaths int) *GitClient {
-	return &GitClient{runner: runner, maxOutput: maxOutput, maxPaths: maxPaths}
+func newTestClient(runner commandRunner, maxOutput int) *GitClient {
+	return &GitClient{runner: runner, maxOutput: maxOutput}
 }
 
 func revParseResult() commandResult {
@@ -59,7 +60,7 @@ func TestGitClientStatusParsesChangesAndRenames(t *testing.T) {
 			"? README.md",
 		),
 	}}
-	client := newTestClient(runner, DefaultMaxOutput, DefaultMaxPaths)
+	client := newTestClient(runner, DefaultMaxOutput)
 
 	result, err := client.Status(context.Background(), ".")
 	if err != nil {
@@ -73,9 +74,6 @@ func TestGitClientStatusParsesChangesAndRenames(t *testing.T) {
 	}
 	if strings.Join(result.Paths, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("Paths = %q, want %q", result.Paths, want)
-	}
-	if result.Truncated {
-		t.Fatalf("Truncated = true, want false")
 	}
 }
 
@@ -115,7 +113,7 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			client := newTestClient(tc.runner, DefaultMaxOutput, DefaultMaxPaths)
+			client := newTestClient(tc.runner, DefaultMaxOutput)
 			_, err := client.Status(context.Background(), ".")
 			var sourceErr *Error
 			if !errors.As(err, &sourceErr) {
@@ -135,7 +133,7 @@ func TestGitClientClassifiesUnresolvedConflictMalformedAndLimit(t *testing.T) {
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus:   statusResult("u UU N... 100644 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 conflict.sql"),
-	}}, DefaultMaxOutput, DefaultMaxPaths)
+	}}, DefaultMaxOutput)
 	_, err := conflict.Status(context.Background(), ".")
 	var conflictErr *Error
 	if !errors.As(err, &conflictErr) || conflictErr.Kind != domain.ErrorKindUnresolvedConflict {
@@ -146,7 +144,7 @@ func TestGitClientClassifiesUnresolvedConflictMalformedAndLimit(t *testing.T) {
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus:   statusResult("1 A."),
-	}}, DefaultMaxOutput, DefaultMaxPaths)
+	}}, DefaultMaxOutput)
 	_, err = malformed.Status(context.Background(), ".")
 	var malformedErr *Error
 	if !errors.As(err, &malformedErr) || malformedErr.Kind != domain.ErrorKindMalformedOutput {
@@ -157,7 +155,7 @@ func TestGitClientClassifiesUnresolvedConflictMalformedAndLimit(t *testing.T) {
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus:   {stdout: []byte(strings.Repeat("x", 2048))},
-	}}, 1024, DefaultMaxPaths)
+	}}, 1024)
 	_, err = limited.Status(context.Background(), ".")
 	var limitedErr *Error
 	if !errors.As(err, &limitedErr) || limitedErr.Kind != domain.ErrorKindOutputLimit {
@@ -165,29 +163,42 @@ func TestGitClientClassifiesUnresolvedConflictMalformedAndLimit(t *testing.T) {
 	}
 }
 
-func TestGitClientTruncatesPathsAndHonorsExpiredContext(t *testing.T) {
+// TestGitClientStatusDoesNotTruncatePathsBeforeTheGate proves the source
+// boundary returns the complete parsed path list. The report bound belongs to
+// diffgate after schema filtering; truncating here could hide a migration
+// behind more than 1024 unrelated paths.
+func TestGitClientStatusDoesNotTruncatePaths(t *testing.T) {
 	t.Parallel()
 
-	many := newTestClient(&fakeRunner{results: map[string]commandResult{
+	records := make([]string, 0, 1026)
+	for i := 0; i < 1025; i++ {
+		records = append(records, fmt.Sprintf("? src/file-%04d.go", i))
+	}
+	records = append(records, "? "+unitMigrationPath)
+	client := newTestClient(&fakeRunner{results: map[string]commandResult{
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
-		cmdStatus: statusResult(
-			"? a.sql",
-			"? b.sql",
-			"? c.sql",
-		),
-	}}, DefaultMaxOutput, 2)
-	result, err := many.Status(context.Background(), ".")
+		cmdStatus:   statusResult(records...),
+	}}, DefaultMaxOutput)
+
+	result, err := client.Status(context.Background(), ".")
 	if err != nil {
 		t.Fatalf("Status returned error: %v", err)
 	}
-	if !result.Truncated || len(result.Paths) != 2 {
-		t.Fatalf("result = %+v, want 2 truncated paths", result)
+	if len(result.Paths) != len(records) {
+		t.Fatalf("Paths = %d paths, want all %d paths", len(result.Paths), len(records))
 	}
+	if got := result.Paths[len(result.Paths)-1]; got != unitMigrationPath {
+		t.Fatalf("last path = %q, want %q", got, unitMigrationPath)
+	}
+}
+
+func TestGitClientHonorsExpiredContext(t *testing.T) {
+	t.Parallel()
 
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	_, err = NewGitClient().Status(expired, ".")
+	_, err := NewGitClient().Status(expired, ".")
 	var ctxErr *Error
 	if !errors.As(err, &ctxErr) || ctxErr.Kind != domain.ErrorKindTimeout {
 		t.Fatalf("expired context Kind = %v, want %q", err, domain.ErrorKindTimeout)

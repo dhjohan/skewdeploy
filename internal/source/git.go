@@ -21,9 +21,6 @@ import (
 // DefaultMaxOutput bounds combined Git stdout captured for one command.
 const DefaultMaxOutput = 8 << 20 // 8 MiB
 
-// DefaultMaxPaths bounds the number of changed paths carried into a report.
-const DefaultMaxPaths = 1024
-
 var (
 	errOutputLimited      = errors.New("output limit exceeded")
 	errUnresolvedConflict = errors.New("unresolved merge conflict")
@@ -55,10 +52,10 @@ func (e *Error) Unwrap() error {
 }
 
 // StatusResult contains repository-relative paths discovered by a read-only
-// status read. Truncated reports that the path list was bounded.
+// status read. The gate applies its report bound after schema filtering, so
+// this boundary does not truncate the complete path list.
 type StatusResult struct {
-	Paths     []string
-	Truncated bool
+	Paths []string
 }
 
 // StatusReader is the boundary used by the diff gate. Implementations must be
@@ -72,7 +69,6 @@ type StatusReader interface {
 type GitClient struct {
 	runner    commandRunner
 	maxOutput int
-	maxPaths  int
 }
 
 // NewGitClient returns a Git-backed status reader with default bounds.
@@ -80,7 +76,6 @@ func NewGitClient() *GitClient {
 	return &GitClient{
 		runner:    execRunner{maxOutput: DefaultMaxOutput},
 		maxOutput: DefaultMaxOutput,
-		maxPaths:  DefaultMaxPaths,
 	}
 }
 
@@ -147,10 +142,7 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 			Err:    err,
 		}
 	}
-	if len(paths) > c.maxPaths {
-		return StatusResult{Paths: paths[:c.maxPaths], Truncated: true}, nil
-	}
-	return StatusResult{Paths: paths, Truncated: false}, nil
+	return StatusResult{Paths: paths}, nil
 }
 
 func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (commandResult, error) {

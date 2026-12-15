@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -111,8 +112,7 @@ func TestEvaluateTruncatesAndClassifiesErrors(t *testing.T) {
 	t.Parallel()
 
 	truncating := NewEvaluator(fakeStatusReader{result: source.StatusResult{
-		Paths:     []string{"migrations/a.sql", "migrations/b.sql", "migrations/c.sql"},
-		Truncated: true,
+		Paths: []string{"migrations/a.sql", "migrations/b.sql", "migrations/c.sql"},
 	}})
 	truncating.maxPaths = 2
 	report, err := truncating.Evaluate(context.Background(), ".")
@@ -144,5 +144,30 @@ func TestEvaluateTruncatesAndClassifiesErrors(t *testing.T) {
 	report, err = NewEvaluator(fakeStatusReader{}).Evaluate(expired, ".")
 	if !errors.Is(err, context.DeadlineExceeded) || report.Status != domain.GateStatusError || report.Error == nil || report.Error.Kind != domain.ErrorKindTimeout {
 		t.Fatalf("expired report = %+v err=%v, want ERROR/TIMEOUT", report, err)
+	}
+}
+
+func TestEvaluateFindsSchemaPathAfterManyNonSchemaPaths(t *testing.T) {
+	t.Parallel()
+
+	paths := make([]string, 0, 1026)
+	for i := 0; i < 1025; i++ {
+		paths = append(paths, fmt.Sprintf("src/file-%04d.go", i))
+	}
+	paths = append(paths, fixtureMigrationB)
+
+	report, err := NewEvaluator(fakeStatusReader{result: source.StatusResult{Paths: paths}}).
+		Evaluate(context.Background(), ".")
+	if err != nil {
+		t.Fatalf("Evaluate returned error: %v", err)
+	}
+	if report.Status != domain.GateStatusRunRequired {
+		t.Fatalf("Status = %q, want %q; a truncated source list must not hide the migration", report.Status, domain.GateStatusRunRequired)
+	}
+	if len(report.ChangedSchemaPaths) != 1 || report.ChangedSchemaPaths[0] != fixtureMigrationB {
+		t.Fatalf("ChangedSchemaPaths = %v, want [%s]", report.ChangedSchemaPaths, fixtureMigrationB)
+	}
+	if report.Truncated {
+		t.Fatalf("Truncated = true, want false for one retained schema path")
 	}
 }
