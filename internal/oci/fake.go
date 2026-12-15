@@ -57,6 +57,21 @@ type fakeContainer struct {
 	state State
 }
 
+// containerLocked resolves a container reference the way the daemon does: by
+// id or by the name supplied at create time. It returns the canonical map key
+// so Remove deletes the entry rather than leaving a stale name alias.
+func (f *FakeRuntime) containerLocked(ref string) (string, *fakeContainer, bool) {
+	if c, ok := f.containers[ref]; ok {
+		return ref, c, true
+	}
+	for id, c := range f.containers {
+		if c.spec.Name != "" && c.spec.Name == ref {
+			return id, c, true
+		}
+	}
+	return "", nil, false
+}
+
 // NewFakeRuntime returns a fake whose default resolution is a valid
 // linux/amd64 digest-pinned image, so tests that do not care about
 // resolution get a well-formed one.
@@ -90,12 +105,12 @@ func (f *FakeRuntime) SeedVolume(id string) {
 }
 
 // SetState replaces a container's scripted state (test scaffolding: drive a
-// container to exited/OOM without standing up a daemon). Unknown ids are
-// ignored.
-func (f *FakeRuntime) SetState(id string, state State) {
+// container to exited/OOM without standing up a daemon). It accepts an id or
+// a create-time name; unknown references are ignored.
+func (f *FakeRuntime) SetState(ref string, state State) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if c, ok := f.containers[id]; ok {
+	if _, c, ok := f.containerLocked(ref); ok {
 		c.state = state
 	}
 }
@@ -186,7 +201,7 @@ func (f *FakeRuntime) Start(ctx context.Context, id string) error {
 	if f.StartErr != nil {
 		return f.StartErr
 	}
-	c, ok := f.containers[id]
+	_, c, ok := f.containerLocked(id)
 	if !ok {
 		return newError(FailureKindStartFailed, opStart, "no such container", errdefs.ErrNotFound)
 	}
@@ -206,7 +221,7 @@ func (f *FakeRuntime) Inspect(ctx context.Context, id string) (State, error) {
 	if f.InspectErr != nil {
 		return State{}, f.InspectErr
 	}
-	c, ok := f.containers[id]
+	_, c, ok := f.containerLocked(id)
 	if !ok {
 		return State{}, newError(FailureKindInspectFailed, opInspect, "no such container", errdefs.ErrNotFound)
 	}
@@ -225,7 +240,7 @@ func (f *FakeRuntime) Stop(ctx context.Context, id string, _ time.Duration) erro
 	if f.StopErr != nil {
 		return f.StopErr
 	}
-	c, ok := f.containers[id]
+	_, c, ok := f.containerLocked(id)
 	if !ok {
 		return newError(FailureKindStopFailed, opStop, "no such container", errdefs.ErrNotFound)
 	}
@@ -245,10 +260,11 @@ func (f *FakeRuntime) Remove(ctx context.Context, id string) error {
 	if f.RemoveErr != nil {
 		return f.RemoveErr
 	}
-	if _, ok := f.containers[id]; !ok {
+	key, _, ok := f.containerLocked(id)
+	if !ok {
 		return newError(FailureKindRemoveFailed, opRemove, "no such container", errdefs.ErrNotFound)
 	}
-	delete(f.containers, id)
+	delete(f.containers, key)
 	return nil
 }
 

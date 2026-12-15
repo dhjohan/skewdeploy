@@ -29,13 +29,14 @@ const (
 	opExecutionExecute = "execution execute"
 )
 
-// DefaultPollInterval is the default rhythm at which a running
-// container is inspected.
-const DefaultPollInterval = 100 * time.Millisecond
+// pollInterval is the fixed rhythm at which a running container is
+// inspected. It is not a public knob: no caller has needed a different
+// rhythm, and the poll gate already provides the test seam.
+const pollInterval = 100 * time.Millisecond
 
-// DefaultStopGrace is the default grace period handed to the runtime
-// when a supervised container must be stopped.
-const DefaultStopGrace = 5 * time.Second
+// stopGrace is the fixed grace period handed to the runtime when a
+// supervised container must be stopped.
+const stopGrace = 5 * time.Second
 
 // cleanupSlack bounds the detached contexts used to stop a container
 // and take a final look at its state after the caller's context has
@@ -56,9 +57,9 @@ type Recorder func(ctx context.Context, runID string, res domain.LedgerResource)
 
 // PollGate waits between container inspections. It blocks until the
 // next inspection is due and returns the context's error when the
-// caller ends the wait. Nil installs the real ticker at PollInterval.
-// Tests inject a gate that drives state transitions or signals
-// deterministically — no test sleeps.
+// caller ends the wait. Nil installs the real ticker at the fixed poll
+// interval. Tests inject a gate that drives state transitions or
+// signals deterministically — no test sleeps.
 type PollGate func(ctx context.Context) error
 
 // Options configures an Executor.
@@ -67,32 +68,23 @@ type Options struct {
 	// the evidence span. Nil means time.Now; tests inject a manually
 	// advanced clock, which also drives deadline classification.
 	Now func() time.Time
-	// PollInterval is the inspection rhythm. Zero means
-	// DefaultPollInterval; negative is refused.
-	PollInterval time.Duration
-	// StopGrace is the grace period passed to the runtime Stop call
-	// when a supervised container must be stopped. Zero means
-	// DefaultStopGrace; negative is refused.
-	StopGrace time.Duration
 	// LeaseLost, when non-nil, is watched for a single error value
 	// meaning "the run's lease was lost". The first non-nil value
 	// consumed wins for the rest of that Execute call. The channel is
 	// per-executor: supervise one run per Executor, or accept that a
 	// consumed loss is not replayed to a later call.
 	LeaseLost <-chan error
-	// Wait is the poll gate. Nil means a real timer at PollInterval.
+	// Wait is the poll gate. Nil means a real timer at pollInterval.
 	Wait PollGate
 }
 
 // Executor supervises hardened workload commands against a runtime.
 type Executor struct {
-	rt           oci.Runtime
-	record       Recorder
-	now          func() time.Time
-	pollInterval time.Duration
-	stopGrace    time.Duration
-	leaseLost    <-chan error
-	wait         PollGate
+	rt        oci.Runtime
+	record    Recorder
+	now       func() time.Time
+	leaseLost <-chan error
+	wait      PollGate
 }
 
 // NewExecutor returns an Executor over rt and record. Both are
@@ -113,28 +105,6 @@ func NewExecutor(rt oci.Runtime, record Recorder, opts Options) (*Executor, erro
 			Detail: "a ledger recorder is required",
 		}
 	}
-	pollInterval := opts.PollInterval
-	if pollInterval < 0 {
-		return nil, &domain.RunError{
-			Kind:   domain.ErrorKindInvalidRecord,
-			Op:     opExecutionNew,
-			Detail: "poll interval cannot be negative",
-		}
-	}
-	if pollInterval == 0 {
-		pollInterval = DefaultPollInterval
-	}
-	stopGrace := opts.StopGrace
-	if stopGrace < 0 {
-		return nil, &domain.RunError{
-			Kind:   domain.ErrorKindInvalidRecord,
-			Op:     opExecutionNew,
-			Detail: "stop grace cannot be negative",
-		}
-	}
-	if stopGrace == 0 {
-		stopGrace = DefaultStopGrace
-	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -153,13 +123,11 @@ func NewExecutor(rt oci.Runtime, record Recorder, opts Options) (*Executor, erro
 		}
 	}
 	return &Executor{
-		rt:           rt,
-		record:       record,
-		now:          now,
-		pollInterval: pollInterval,
-		stopGrace:    stopGrace,
-		leaseLost:    opts.LeaseLost,
-		wait:         wait,
+		rt:        rt,
+		record:    record,
+		now:       now,
+		leaseLost: opts.LeaseLost,
+		wait:      wait,
 	}, nil
 }
 
@@ -418,8 +386,8 @@ func (e *Executor) drainLeaseLost() bool {
 // the evidence; the outcome classification is unaffected.
 func (e *Executor) stopAndCapture(ctx context.Context, id string, exitCode *int) (*int, *domain.ReportError) {
 	var failure *domain.ReportError
-	stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.stopGrace+cleanupSlack)
-	if err := e.rt.Stop(stopCtx, id, e.stopGrace); err != nil {
+	stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), stopGrace+cleanupSlack)
+	if err := e.rt.Stop(stopCtx, id, stopGrace); err != nil {
 		failure = failureFrom(err)
 	}
 	stopCancel()

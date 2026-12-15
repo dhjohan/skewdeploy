@@ -88,14 +88,15 @@ latched for the rest of the call.
   time deterministically instead of sleeping; against the real clock
   it coincides with the context deadline the runtime calls carry.
 - Polling inspects immediately after start, then waits on the
-  injected poll gate (`PollInterval`, default 100 ms) between
-  inspections. On timeout, cancellation, or lease loss the executor
-  stops the container with a **detached** bounded context
-  (`context.WithoutCancel` plus `StopGrace + 5s`; grace default 5 s):
-  stopping on the already-ended caller context would be a no-op that
-  leaves the workload running. One final bounded inspect captures an
-  exit code when the runtime reports one. A stop failure is recorded
-  in the evidence and never rewrites the outcome that triggered it.
+  injected poll gate (default 100 ms, fixed rather than a public
+  option) between inspections. On timeout, cancellation, or lease loss
+  the executor stops the container with a **detached** bounded context
+  (`context.WithoutCancel` plus a fixed 5 s stop grace + 5 s cleanup
+  slack): stopping on the already-ended caller context would be a
+  no-op that leaves the workload running. One final bounded inspect
+  captures an exit code when the runtime reports one. A stop failure
+  is recorded in the evidence and never rewrites the outcome that
+  triggered it.
 - **The executor never removes.** Verified removal stays solely with
   `Manager.Close` and its runtime verifier — the one path with the
   record→verify→sweep discipline. The fake-runtime matrix asserts no
@@ -155,42 +156,43 @@ future command will call.
 
 ## As-built: supervised wiring and real-Docker proof (Step B1)
 
-B1 proves the composition B0 deliberately left to callers, without
-widening production layering.
+B1 proves the caller-side composition B0 deliberately left to callers,
+without widening production layering or freezing a library API before a
+real consumer exists.
 
-### Lease-loss gate (`run.IsLeaseLoss`)
+### Lease-loss gate (test-local)
 
-`Manager.Run` exits with a classified error for every reason its loop
-stops: caller cancellation, deadline, store shutdown, terminalization,
-a lapsed lease, or a lease reclaimed by another holder. Only the last
-two are ownership loss. `run.IsLeaseLoss(err)` reads the durable
-classification — `LEASE_EXPIRED` or `STALE_LEASE` on either a
-`*domain.RunError` or a `*runstore.Error`, wrapped or direct — and
-returns false for everything else, including nil and unclassified
-errors. Message text is never inspected, so a message that merely
-mentions a lease cannot pass. `LEASE_NOT_OWNED` is excluded: it is the
-preflight refusal to start a loop against an unleased run, not proof
-of loss during execution.
+`Manager.Run` stops for many classified reasons: caller cancellation,
+deadline, store shutdown, terminalization, a lapsed lease, or a lease
+reclaimed by another holder. Only the last two are ownership loss.
 
-The gate is load-bearing: `HEARTBEAT_LOST` outranks `CANCELLED` in the
-ADR-6 precedence, so forwarding every loop exit would turn an ordinary
-caller cancellation into ownership loss.
+B1 keeps the gate in its composition fixture as a test-local predicate:
+`LEASE_EXPIRED` or `STALE_LEASE` on either a `*domain.RunError` or a
+`*runstore.Error`, wrapped or direct, is lease loss; everything else,
+including nil, `LEASE_NOT_OWNED`, `CANCELLED`, and unclassified errors,
+is not. Message text is never inspected. The predicate is not exported
+until the first production caller (M6b) needs it; that caller promotes
+it with the same classification table.
+
+The distinction is load-bearing: `HEARTBEAT_LOST` outranks `CANCELLED`
+in the ADR-6 precedence, so forwarding every loop exit would turn an
+ordinary caller cancellation into ownership loss.
 
 ### Composition proofs (`internal/run` external tests)
 
-Three deterministic tests drive the real `Manager` and the real
-heartbeat handshake against a fake runtime whose container names
-resolve as daemon names do:
+Three deterministic tests drive the real `Manager`, the existing
+heartbeat handshake, and the ordinary `oci.FakeRuntime`, which now
+resolves container names as the daemon does:
 
 - healthy execution: one renewal, `COMPLETED`/0 with no lease-loss
-  value forwarded, caller cancellation classified `CANCELLED`, then
-  `Close` with `CloseVerifierForRuntime` emits one verified removal and
-  the container is gone;
+  value forwarded, loop cancellation and join, then `Close` with
+  `CloseVerifierForRuntime` emits one verified removal and the
+  container is gone;
 - reclaimed lease: a second holder reclaims generation 2 while the
   executor is parked in its poll gate; the loop exits `STALE_LEASE`,
-  `IsLeaseLoss` forwards it, and the executor stops the still-running
+  the gate forwards it, and the executor stops the still-running
   container and returns `HEARTBEAT_LOST` without removing it; the
-  secondary holder's `Close` then verifies the removal;
+  secondary holder's `Close` then verifies removal;
 - caller cancellation: the loop exits `CANCELLED`, nothing is
   forwarded, and the executor still stops the workload on its detached
   context and returns `CANCELLED`, never `HEARTBEAT_LOST`.
@@ -202,26 +204,25 @@ All waits are handshake- or channel-driven; no test sleeps.
 One run and one image resolution supervise three hardened commands
 sequentially: `sh -c "exit 0"` → `COMPLETED`/0, `sh -c "exit 17"` →
 `NONZERO_EXIT`/17, and `sleep 30` under a 2 s timeout → `TIMED_OUT`
-with the container observed exited after the executor's stop. The
-timeout row asserts the stable observables only; daemon signal
-propagation and `OOMKilled` are not stable enough to assert an exit
-code. A single `Manager.Close` with `CloseVerifierForRuntime`
-afterwards proves every container absent and records exactly three
-verified removals, zero close failures, and one close-finished event.
-The close outcome is supplied explicitly by the test; it is never
-inferred from execution evidence, so evidence and run outcome remain
-separate.
+with one post-stop inspection confirming the container exited. The
+timeout row asserts only stable observables; daemon signal propagation
+and `OOMKilled` are not asserted. A single `Manager.Close` with
+`CloseVerifierForRuntime` then proves every container absent and
+records exactly three verified removals, zero close failures, and one
+close-finished event. The close outcome is supplied explicitly by the
+test; it is never inferred from execution evidence.
 
 ### Layering and CI
 
 Production `execution` still imports only `{domain, oci, sandbox,
-redact}` and never `run`. The arch guard grew a separate test-only
+redact}` and never `run`. The arch guard has a separate test-only
 allowance table — `internal/run` tests may compose `execution` and
 `sandbox`; `internal/execution` tests may drive `run` — applied only
-to `*_test.go` files, so a production import of `run` from
-`execution` still fails `TestLayeringDirection`. CI's dedicated
-integration step now includes `./internal/execution`.
+to `*_test.go` files, so a production import of `run` from `execution`
+still fails `TestLayeringDirection`. CI's dedicated integration step
+includes `./internal/execution`.
 
-B1 adds no CLI command, no durable `execution.json`, and no supervisor
-framework; the composition is caller-side code proven by tests, and
-the future command surface composes the same pieces.
+B1 adds no CLI command, no durable `execution.json`, no exported
+composition API, and no supervisor framework; the composition is
+caller-side code proven by tests, and the future caller composes the
+same pieces.

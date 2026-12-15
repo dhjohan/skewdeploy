@@ -551,12 +551,6 @@ func TestNewExecutorRequiresRuntimeAndRecorder(t *testing.T) {
 	cases := map[string]func() (*execution.Executor, error){
 		"nil runtime":  func() (*execution.Executor, error) { return execution.NewExecutor(nil, rec, execution.Options{}) },
 		"nil recorder": func() (*execution.Executor, error) { return execution.NewExecutor(rt, nil, execution.Options{}) },
-		"negative poll": func() (*execution.Executor, error) {
-			return execution.NewExecutor(rt, rec, execution.Options{PollInterval: -time.Second})
-		},
-		"negative grace": func() (*execution.Executor, error) {
-			return execution.NewExecutor(rt, rec, execution.Options{StopGrace: -time.Second})
-		},
 	}
 	for name, build := range cases {
 		ex, err := build()

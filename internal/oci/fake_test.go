@@ -105,6 +105,45 @@ func TestFakeLifecycle(t *testing.T) {
 	}
 }
 
+// TestFakeResolvesContainerByName pins the daemon-compatible identity rule:
+// Inspect, Start, Stop, SetState, and Remove accept the create-time name as
+// well as the generated id, and removing by name removes the canonical entry.
+func TestFakeResolvesContainerByName(t *testing.T) {
+	t.Parallel()
+	f := oci.NewFakeRuntime()
+
+	c, err := f.Create(testBackground, oci.ContainerSpec{Image: testImageRef, Name: testCellName})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if err := f.Start(testBackground, testCellName); err != nil {
+		t.Fatalf("Start by name = %v, want nil", err)
+	}
+	if state, err := f.Inspect(testBackground, testCellName); err != nil || !state.Running {
+		t.Fatalf("Inspect by name = (%+v, %v), want running", state, err)
+	}
+
+	f.SetState(testCellName, oci.State{Exited: true, ExitCode: 7})
+	state, err := f.Inspect(testBackground, c.ID)
+	if err != nil {
+		t.Fatalf("Inspect by id = %v, want nil", err)
+	}
+	if !state.Exited || state.ExitCode != 7 {
+		t.Fatalf("state = %+v, want the name-addressed transition visible by id", state)
+	}
+	if err := f.Stop(testBackground, testCellName, 0); err != nil {
+		t.Fatalf("Stop by name = %v, want nil", err)
+	}
+	if err := f.Remove(testBackground, testCellName); err != nil {
+		t.Fatalf("Remove by name = %v, want nil", err)
+	}
+	for _, ref := range []string{testCellName, c.ID} {
+		if _, err := f.Inspect(testBackground, ref); !oci.IsNotFound(err) {
+			t.Fatalf("Inspect(%q) after remove = %v, want not-found", ref, err)
+		}
+	}
+}
+
 // TestFakeCreateValidatesSpec: an empty image or a negative bound is rejected
 // INVALID_SPEC before any container exists.
 func TestFakeCreateValidatesSpec(t *testing.T) {
