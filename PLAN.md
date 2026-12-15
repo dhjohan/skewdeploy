@@ -61,7 +61,7 @@ Each milestone ends green on the full verification matrix (§9) before the next 
 |---|---|---|---|
 | M0 | Baseline + contract freeze | CI skeleton, module pins, contracts written down, branch protection on day one, `AGENTS.md`-style operating doc | CI green on an empty-but-gating repo; contracts reviewed |
 | M1 | Durable run state | store, record + state machine, ledger, lease/heartbeat, `Run.Close`, artifacts | crash-reconcile, path-escape, transition, and `-race` heartbeat tests |
-| M2 | OCI runtime | `Runtime` + Docker adapter, readiness, frozen failure kinds, digest+platform verification | fake suite + real Docker lifecycle/OOM/not-found tests |
+| M2 | OCI runtime | `Runtime` + Docker adapter, readiness, frozen failure kinds, digest+platform verification | fake suite + real Docker lifecycle/OOM/not-found tests — **gate closed** (PRs #29–#33, ADR 0010) |
 | M3 | Hardened sandbox | `SandboxSpec` compile, policy validation, per-run internal network, ledger discipline | mutation-tested escape invariants |
 | M4 | Controlled execution | supervised command, outcome precedence, bounded evidence, no-verdict records | fake-runtime outcome/cleanup matrix + real Docker hardened command |
 | M5 | DB service | per-run Postgres, roles, tmpfs PGDATA, digest pin, readiness, cleanup | real Docker: identity, hardening, no ports, credentials isolated |
@@ -142,6 +142,22 @@ command-boundary path-escape tests landed with them (PR #27), closing M1's
 gate: crash-reconcile, path-escape, transition, and `-race` heartbeat tests
 are all in. The ledger-tail repair and the lease work are fault findings
 on the store primitives, not new product behaviour.
+
+The M2 OCI runtime landed (`internal/oci`, ADR 0010; PRs #29–#33): the
+`Runtime` contract with a frozen 14-kind taxonomy and fake, the Docker
+adapter over the modular Moby client (`client v0.6.4` / `api v1.57.1`,
+Apache-2.0) with the double-resolution digest procedure, error funnel,
+container lifecycle, status mapping, and volumes; real close verifiers
+`run.CloseVerifierForRuntime` wired into `run close`; and a real-Docker
+integration suite gated on daemon availability (lifecycle, OOM kill,
+image-not-found, double-resolution stability) running in its own CI step
+while the general unit step skips it. M2's gate is closed: the fake suite
+plus real-Docker lifecycle/OOM/not-found tests all pass on Linux CI.
+Two daemon behaviours worth remembering: Docker Hub surfaces a missing
+repository as a daemon 500 carrying registry auth text, not a clean
+404/401 — absence classification on distribution reads handles all
+three shapes; and the OOMKilled flag is not reliably propagated, so the
+OOM test asserts the SIGKILL exit code (137) and logs the flag.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,

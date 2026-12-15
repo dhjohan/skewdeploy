@@ -165,7 +165,18 @@ accepts `COMPLETED`, `FAILED`, or `CANCELLED` — `ERROR` is reserved for
 `reconcile`. No run performs migration work or emits a compatibility
 verdict yet.
 
-The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md), and [`docs/adr/0009-run-cli-surface.md`](./docs/adr/0009-run-cli-surface.md).
+The M2 runtime is in [`internal/oci`](./internal/oci): the `Runtime`
+contract with a frozen 14-kind failure taxonomy, the Docker adapter over
+the modular Moby client (`client v0.6.4` / `api v1.57.1`, Apache-2.0), the
+double-resolution digest procedure (a moved tag is `DIGEST_MISMATCH`, a
+missing platform `PLATFORM_MISMATCH`), container lifecycle with optional
+image inspect, and named volumes. `run close` verifies ledger cleanup
+through the runtime via `run.CloseVerifierForRuntime` — inspect, remove,
+re-inspect — so a removal is only marked once the daemon proves the
+object gone. A real-Docker integration suite (lifecycle, OOM kill,
+image-not-found, double-resolution stability) runs in its own CI step on
+Linux; elsewhere it skips with a written reason. Contracts are recorded
+in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md), [`docs/adr/0009-run-cli-surface.md`](./docs/adr/0009-run-cli-surface.md), and [`docs/adr/0010-oci-runtime-contract.md`](./docs/adr/0010-oci-runtime-contract.md).
 
 ## Roadmap summary
 
@@ -182,6 +193,16 @@ The contracts are recorded in [`docs/adr/0003-durable-run-state.md`](./docs/adr/
 | M8 | Stack adapters and dependency caching |
 | M9 | CLI/hooks/MCP/GitHub harness |
 | M10 | Deterministic golden corpus and fault-injection release gate |
+
+## Universal verification
+
+The Tier 0 diff gate is live, but every milestone's gate is verified the
+same way: the full canonical matrix from [`AGENTS.md`](./AGENTS.md) (format,
+vet, full tests, repeated-count suites, shuffle, strict lint, Linux
+cross-builds, govulncheck, gitleaks) green on the checked-in state, race
+tests and real-Docker integration on Linux CI, plus one falsification
+case for every new invariant. Milestones close only when their gate
+passes; PR bodies paste the exact observed output.
 
 See [`PLAN.md`](./PLAN.md) for the complete milestone gates and implementation details.
 
