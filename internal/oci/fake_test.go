@@ -16,8 +16,14 @@ const testImageRef = "example.invalid/test@sha256:x"
 
 const testOSLinux = "linux"
 
+const (
+	testArchAMD64 = "amd64"
+	testArchARM64 = "arm64"
+	testCellName  = "cell-0"
+)
+
 // testPlatformAMD64 is the platform most fake tests resolve against.
-var testPlatformAMD64 = oci.Platform{OS: testOSLinux, Arch: "amd64"}
+var testPlatformAMD64 = oci.Platform{OS: testOSLinux, Arch: testArchAMD64}
 
 // TestFakeLifecycle walks the whole container life through the fake and pins
 // the recorded call order — the contract later tests build on.
@@ -41,11 +47,11 @@ func TestFakeLifecycle(t *testing.T) {
 		t.Fatalf("pull digest %q != resolved digest %q", pulled.Digest, resolved.Digest)
 	}
 
-	c, err := f.Create(testBackground, oci.ContainerSpec{Image: resolved.Reference, Name: "cell-0"})
+	c, err := f.Create(testBackground, oci.ContainerSpec{Image: resolved.Reference, Name: testCellName})
 	if err != nil {
 		t.Fatalf("Create = %v, want nil", err)
 	}
-	if c.ID == "" || c.Name != "cell-0" {
+	if c.ID == "" || c.Name != testCellName {
 		t.Fatalf("container = %+v, want an id and the spec name", c)
 	}
 	if err := f.Start(testBackground, c.ID); err != nil {
@@ -120,7 +126,7 @@ func TestFakeResolveOutcomes(t *testing.T) {
 	}
 
 	f = oci.NewFakeRuntime()
-	if _, err := f.ResolveImage(testBackground, "example.invalid/test:latest", oci.Platform{OS: testOSLinux, Arch: "arm64"}); oci.KindOf(err) != oci.FailureKindPlatformMismatch {
+	if _, err := f.ResolveImage(testBackground, "example.invalid/test:latest", oci.Platform{OS: testOSLinux, Arch: testArchARM64}); oci.KindOf(err) != oci.FailureKindPlatformMismatch {
 		t.Fatalf("kind = %q (%v), want PLATFORM_MISMATCH", oci.KindOf(err), err)
 	}
 	if _, err := f.ResolveImage(testBackground, "example.invalid/test:latest", oci.Platform{}); err != nil {
@@ -184,7 +190,7 @@ func TestResolvedImageValidate(t *testing.T) {
 	t.Parallel()
 	valid := oci.ResolvedImage{
 		Digest:   "sha256:" + strings.Repeat("ab", 32),
-		Platform: oci.Platform{OS: testOSLinux, Arch: "arm64"},
+		Platform: oci.Platform{OS: testOSLinux, Arch: testArchARM64},
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("Validate(valid) = %v, want nil", err)
@@ -194,7 +200,7 @@ func TestResolvedImageValidate(t *testing.T) {
 		"non-hex digest": {Digest: "sha256:" + strings.Repeat("zz", 32), Platform: valid.Platform},
 		"wrong algo":     {Digest: "md5:" + strings.Repeat("ab", 32), Platform: valid.Platform},
 		"no digest":      {Platform: valid.Platform},
-		"no os":          {Digest: valid.Digest, Platform: oci.Platform{Arch: "amd64"}},
+		"no os":          {Digest: valid.Digest, Platform: oci.Platform{Arch: testArchAMD64}},
 		"no arch":        {Digest: valid.Digest, Platform: oci.Platform{OS: testOSLinux}},
 	} {
 		if err := bad.Validate(); oci.KindOf(err) != oci.FailureKindInvalidSpec {
