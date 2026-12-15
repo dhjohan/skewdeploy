@@ -101,6 +101,21 @@ resources are recorded network-first, then containers
 them in reverse-dependency order with verifier proof — a probe that
 returns success without recording fails all three record tests.
 
+## As-built: real-Docker escape suite (Step B3)
+
+`internal/sandbox/integration_test.go` exercises compiled workloads
+against a real daemon, gated exactly like the oci suite (bounded ping
+or skip with the allowlisted reason; arch guard entry added): no
+egress on `network none`, peer-reachable-but-egress-blocked on the
+internal bridge, no daemon socket in the workload, read-only rootfs
+rejection, and unprivileged UID — each proven by an in-container exit
+code, since the runtime has no log surface. CI's dedicated
+`OCI integration tests (real Docker)` step now includes
+`./internal/sandbox`; the general unit step still skips `Integration`.
+Every created container/network is removed via immediately-registered
+`t.Cleanup` on detached bounded contexts (network registered first so
+containers are removed before it, LIFO).
+
 ## Consequences
 
 - M4's controlled execution and M5's DB service build on `Compile`
