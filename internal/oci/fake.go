@@ -26,6 +26,11 @@ type FakeRuntime struct {
 	// is set. An empty Digest makes resolution report IMAGE_NOT_FOUND.
 	Resolved ResolvedImage
 
+	// NetworkAddress is reported by Inspect for a running container whose
+	// state does not carry an explicit address. Tests script it to model
+	// the single per-run attachment.
+	NetworkAddress string
+
 	// Scripted errors, returned verbatim (and left classified or not, as the
 	// test set them) when non-nil. Nil means "behave normally".
 	ResolveErr error
@@ -113,6 +118,18 @@ func (f *FakeRuntime) SetState(ref string, state State) {
 	if _, c, ok := f.containerLocked(ref); ok {
 		c.state = state
 	}
+}
+
+// CreatedSpec returns the spec a container was created from (test scaffolding:
+// assert the exact environment, tmpfs, labels, and hardening a consumer passed
+// without a daemon). An unknown reference reports false.
+func (f *FakeRuntime) CreatedSpec(ref string) (ContainerSpec, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, c, ok := f.containerLocked(ref); ok {
+		return c.spec, true
+	}
+	return ContainerSpec{}, false
 }
 
 func (f *FakeRuntime) record(call string) {
@@ -225,7 +242,11 @@ func (f *FakeRuntime) Inspect(ctx context.Context, id string) (State, error) {
 	if !ok {
 		return State{}, newError(FailureKindInspectFailed, opInspect, "no such container", errdefs.ErrNotFound)
 	}
-	return c.state, nil
+	state := c.state
+	if state.Running && state.NetworkAddress == "" {
+		state.NetworkAddress = f.NetworkAddress
+	}
+	return state, nil
 }
 
 // Stop implements Runtime.
@@ -298,6 +319,9 @@ func (f *FakeRuntime) CreateNetwork(ctx context.Context, name string, opts Netwo
 	}
 	if strings.TrimSpace(name) == "" {
 		return Network{}, newError(FailureKindInvalidSpec, opNetworkCreate, "network name is required", nil)
+	}
+	if err := opts.Validate(); err != nil {
+		return Network{}, err
 	}
 	if f.CreateNetworkErr != nil {
 		return Network{}, f.CreateNetworkErr

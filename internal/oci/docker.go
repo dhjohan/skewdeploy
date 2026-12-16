@@ -3,6 +3,8 @@ package oci
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -316,7 +318,13 @@ func (r *DockerRuntime) Create(ctx context.Context, spec ContainerSpec) (Contain
 	}
 	pidsLimit := spec.PidsLimit
 	options := client.ContainerCreateOptions{
-		Config: &container.Config{Image: spec.Image, Cmd: spec.Command, User: spec.UID},
+		Config: &container.Config{
+			Image:  spec.Image,
+			Cmd:    spec.Command,
+			User:   spec.UID,
+			Env:    append([]string(nil), spec.Env...),
+			Labels: maps.Clone(spec.Labels),
+		},
 		HostConfig: &container.HostConfig{Resources: container.Resources{
 			Memory:    spec.MemoryLimitBytes,
 			NanoCPUs:  nanoCPUs(spec.CPULimit),
@@ -330,6 +338,7 @@ func (r *DockerRuntime) Create(ctx context.Context, spec ContainerSpec) (Contain
 		options.HostConfig.SecurityOpt = append(options.HostConfig.SecurityOpt, "no-new-privileges:true")
 	}
 	options.HostConfig.Binds = append(options.HostConfig.Binds, spec.Binds...)
+	options.HostConfig.Tmpfs = tmpfsOptions(spec.Tmpfs)
 	switch spec.Network {
 	case NetworkBridge:
 		options.HostConfig.NetworkMode = container.NetworkMode(spec.NetworkAttachment)
@@ -354,6 +363,23 @@ func nanoCPUs(cpus float64) int64 {
 		return 0
 	}
 	return int64(math.Round(cpus * 1e9))
+}
+
+// tmpfsOptions renders the bounded tmpfs mounts as the daemon's option map.
+// The mount is read-write (the service must write its data directory) but
+// never executable, and its owner is explicit so an unprivileged image user
+// can write to it.
+func tmpfsOptions(mounts []TmpfsMount) map[string]string {
+	if len(mounts) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(mounts))
+	for _, mount := range mounts {
+		out[mount.Path] = fmt.Sprintf(
+			"rw,nosuid,nodev,noexec,size=%d,mode=%s,uid=%d,gid=%d",
+			mount.SizeBytes, mount.Mode, mount.UID, mount.GID)
+	}
+	return out
 }
 
 // Start implements Runtime.
@@ -383,13 +409,24 @@ func (r *DockerRuntime) Inspect(ctx context.Context, id string) (State, error) {
 	if st == nil {
 		return State{}, newError(FailureKindInspectFailed, opInspect, "container has no state", nil)
 	}
-	return State{
+	out := State{
 		Running:   st.Running,
 		Paused:    st.Paused,
 		Exited:    st.Status == "exited" || st.Status == "dead",
 		OOMKilled: st.OOMKilled,
 		ExitCode:  st.ExitCode,
-	}, nil
+	}
+	// An address is reported only when the container has exactly one
+	// attachment: with zero or several, the caller cannot attribute it to
+	// the per-run bridge, and guessing would be worse than an empty value.
+	if settings := res.Container.NetworkSettings; settings != nil && len(settings.Networks) == 1 {
+		for _, endpoint := range settings.Networks {
+			if endpoint != nil && endpoint.IPAddress.IsValid() {
+				out.NetworkAddress = endpoint.IPAddress.String()
+			}
+		}
+	}
+	return out, nil
 }
 
 // Stop implements Runtime with the caller's grace period in seconds.
@@ -439,7 +476,14 @@ func (r *DockerRuntime) CreateNetwork(ctx context.Context, name string, opts Net
 	if strings.TrimSpace(name) == "" {
 		return Network{}, newError(FailureKindInvalidSpec, opNetworkCreate, "network name is required", nil)
 	}
-	res, err := r.api.NetworkCreate(ctx, name, client.NetworkCreateOptions{Driver: "bridge", Internal: opts.Internal})
+	if err := opts.Validate(); err != nil {
+		return Network{}, err
+	}
+	res, err := r.api.NetworkCreate(ctx, name, client.NetworkCreateOptions{
+		Driver:   "bridge",
+		Internal: opts.Internal,
+		Labels:   maps.Clone(opts.Labels),
+	})
 	if err != nil {
 		return Network{}, mapDaemonError(opNetworkCreate, FailureKindCreateFailed, FailureKindCreateFailed, err)
 	}

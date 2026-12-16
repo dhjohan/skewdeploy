@@ -12,6 +12,7 @@ package oci
 import (
 	"context"
 	"encoding/hex"
+	"path"
 	"strings"
 	"time"
 )
@@ -116,6 +117,27 @@ type ContainerSpec struct {
 	MemoryLimitBytes int64
 	CPULimit         float64
 	PidsLimit        int64
+
+	// Env is the ordered environment for the trusted service path
+	// ("NAME=value"). Values can be credentials, so nothing in this package
+	// ever renders them: errors name the defect, never the entry.
+	Env []string
+	// Tmpfs are bounded memory-backed mounts. The sandbox path uses none;
+	// the trusted database service keeps PGDATA here.
+	Tmpfs []TmpfsMount
+	// Labels are deterministic resource labels for identification only.
+	Labels map[string]string
+}
+
+// TmpfsMount is one memory-backed mount. Path must be a clean absolute POSIX
+// path; SizeBytes must be positive; Mode is an octal permission string. UID
+// and GID are the mount owner, so an unprivileged image user can write to it.
+type TmpfsMount struct {
+	Path      string
+	SizeBytes int64
+	Mode      string
+	UID       uint32
+	GID       uint32
 }
 
 // maxCommandArgLen bounds one command argument; a spec is caller input, so
@@ -153,13 +175,143 @@ func (s ContainerSpec) Validate() error {
 			return newError(FailureKindInvalidSpec, opCreate, "container spec has a malformed mount", nil)
 		}
 	}
-	return nil
+	if err := validateEnv(s.Env, opCreate); err != nil {
+		return err
+	}
+	if err := validateTmpfs(s.Tmpfs, opCreate); err != nil {
+		return err
+	}
+	return validateLabels(s.Labels, opCreate)
 }
 
 const (
 	maxCapLen  = 64
 	maxBindLen = 8 << 10
+
+	// Service-path bounds. Every one is fixed: an unbounded environment,
+	// mount, or label set reaches the daemon and the container config.
+	maxEnvEntries    = 32
+	maxEnvNameLen    = 128
+	maxEnvValueLen   = 4 << 10
+	maxEnvTotalBytes = 16 << 10
+	maxTmpfsMounts   = 8
+	maxTmpfsPathLen  = 4096
+	maxTmpfsSize     = 1 << 40
+	maxLabelEntries  = 16
+	maxLabelKeyLen   = 128
+	maxLabelValueLen = 512
 )
+
+// validateEnv classifies environment entries. Names are POSIX-shaped,
+// duplicates are refused (the daemon would silently keep the last one), values
+// are printable and bounded, and the whole set has a byte bound. Error details
+// never include a name or a value: values can be credentials.
+func validateEnv(env []string, op string) error {
+	if len(env) > maxEnvEntries {
+		return newError(FailureKindInvalidSpec, op, "container spec has too many environment entries", nil)
+	}
+	seen := make(map[string]struct{}, len(env))
+	total := 0
+	for _, entry := range env {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok || name == "" || len(name) > maxEnvNameLen {
+			return newError(FailureKindInvalidSpec, op, "container spec has a malformed environment entry", nil)
+		}
+		for i, ch := range name {
+			switch {
+			case ch == '_', ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z':
+			case ch >= '0' && ch <= '9' && i > 0:
+			default:
+				return newError(FailureKindInvalidSpec, op, "container spec environment name is malformed", nil)
+			}
+		}
+		if len(value) > maxEnvValueLen || containsControl(value) {
+			return newError(FailureKindInvalidSpec, op, "container spec environment value is malformed", nil)
+		}
+		if _, dup := seen[name]; dup {
+			return newError(FailureKindInvalidSpec, op, "container spec has a duplicate environment name", nil)
+		}
+		seen[name] = struct{}{}
+		total += len(entry)
+		if total > maxEnvTotalBytes {
+			return newError(FailureKindInvalidSpec, op, "container spec environment is out of bounds", nil)
+		}
+	}
+	return nil
+}
+
+// validateTmpfs classifies tmpfs mounts: clean absolute paths, no duplicates or
+// overlaps (an overlap makes the daemon's mount order significant), positive
+// bounded sizes, and an explicit octal mode.
+func validateTmpfs(mounts []TmpfsMount, op string) error {
+	if len(mounts) > maxTmpfsMounts {
+		return newError(FailureKindInvalidSpec, op, "container spec has too many tmpfs mounts", nil)
+	}
+	seen := make([]string, 0, len(mounts))
+	for _, mount := range mounts {
+		if mount.Path == "" || len(mount.Path) > maxTmpfsPathLen ||
+			!strings.HasPrefix(mount.Path, "/") || path.Clean(mount.Path) != mount.Path || mount.Path == "/" {
+			return newError(FailureKindInvalidSpec, op, "container spec tmpfs path is not clean and absolute", nil)
+		}
+		if mount.SizeBytes <= 0 || mount.SizeBytes > maxTmpfsSize {
+			return newError(FailureKindInvalidSpec, op, "container spec tmpfs size is out of bounds", nil)
+		}
+		if !isOctalMode(mount.Mode) {
+			return newError(FailureKindInvalidSpec, op, "container spec tmpfs mode is not octal", nil)
+		}
+		for _, existing := range seen {
+			if mount.Path == existing ||
+				strings.HasPrefix(mount.Path, existing+"/") ||
+				strings.HasPrefix(existing, mount.Path+"/") {
+				return newError(FailureKindInvalidSpec, op, "container spec tmpfs paths overlap", nil)
+			}
+		}
+		seen = append(seen, mount.Path)
+	}
+	return nil
+}
+
+func isOctalMode(mode string) bool {
+	if len(mode) < 3 || len(mode) > 4 {
+		return false
+	}
+	for _, ch := range mode {
+		if ch < '0' || ch > '7' {
+			return false
+		}
+	}
+	return true
+}
+
+// validateLabels classifies identification labels. Keys are lowercase resource
+// names; values are printable and bounded.
+func validateLabels(labels map[string]string, op string) error {
+	if len(labels) > maxLabelEntries {
+		return newError(FailureKindInvalidSpec, op, "resource has too many labels", nil)
+	}
+	for key, value := range labels {
+		if key == "" || len(key) > maxLabelKeyLen || len(value) > maxLabelValueLen || containsControl(value) {
+			return newError(FailureKindInvalidSpec, op, "resource label is out of bounds", nil)
+		}
+		for _, ch := range key {
+			switch {
+			case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9', ch == '.', ch == '_', ch == '-':
+			default:
+				return newError(FailureKindInvalidSpec, op, "resource label key is malformed", nil)
+			}
+		}
+	}
+	return nil
+}
+
+func containsControl(s string) bool {
+	for _, ch := range s {
+		if ch < 0x20 || ch == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 // isNumericUser reports whether s is "uid" or "uid:gid" with numeric parts
 // (range-checked later by the daemon; named users are refused here because
@@ -221,9 +373,15 @@ type Network struct {
 }
 
 // NetworkOptions carries network creation intent. The sandbox compile
-// path uses Internal bridges exclusively.
+// path uses Internal bridges exclusively; Labels are identification only.
 type NetworkOptions struct {
 	Internal bool
+	Labels   map[string]string
+}
+
+// Validate classifies malformed network options before daemon contact.
+func (o NetworkOptions) Validate() error {
+	return validateLabels(o.Labels, opNetworkCreate)
 }
 
 // State is the daemon-neutral container state. Readiness in M2 means
@@ -235,6 +393,11 @@ type State struct {
 	Exited    bool
 	OOMKilled bool
 	ExitCode  int
+	// NetworkAddress is the container's address on its single attached
+	// network. It is empty when the container has no attachment or more
+	// than one: the service expects exactly one and refuses an address it
+	// cannot attribute.
+	NetworkAddress string
 }
 
 // Ready reports whether the container is up: running and not exited.

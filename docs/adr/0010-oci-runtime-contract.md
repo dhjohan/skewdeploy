@@ -222,3 +222,50 @@ live registry. Two design points:
   forbids `time.Sleep` in tests). The test image (`alpine:3.23`) is
   resolved at runtime and pinned by the adapter — no hardcoded digest
   to go stale.
+
+## As-built: trusted-service path extensions (M5 B1)
+
+The per-run PostgreSQL service (ADR 0013) needs three things the sandbox
+path never did: ordered environment variables, bounded tmpfs mounts, and
+identification labels; plus a way to learn the container's address on the
+per-run bridge. All are **additive** — the frozen OCI taxonomy and every
+existing field keep their meaning, and the sandbox consumer sets none of
+them.
+
+- **`ContainerSpec.Env`** — ordered `NAME=value` entries. Names are
+  POSIX-shaped, duplicates are refused (the daemon silently keeps the
+  last), values are printable and ≤4 KiB, and the whole set is capped at
+  32 entries / 16 KiB. A value can be a credential, so no error or call
+  log ever renders an entry: the constraint is enforced by test with a
+  canary value in the environment.
+- **`ContainerSpec.Tmpfs`** — `TmpfsMount{Path, SizeBytes, Mode, UID,
+  GID}`. Paths must be clean, absolute, non-root, non-overlapping (an
+  overlap makes mount order significant); sizes are positive and ≤1 TiB;
+  mode is an explicit octal string; owner is explicit so an unprivileged
+  image user can write. The adapter renders
+  `rw,nosuid,nodev,noexec,size=…,mode=…,uid=…,gid=…`, so a tmpfs can
+  never be executable.
+- **`ContainerSpec.Labels` / `NetworkOptions.Labels`** — identification
+  only: lowercase key alphabet, ≤16 entries, bounded keys and values. The
+  adapter clones them into the daemon request; nothing consumes them for
+  control flow.
+- **`State.NetworkAddress`** — the container's IP on its **single**
+  attached network. Zero or multiple attachments report the empty string:
+  an address that cannot be attributed to the per-run bridge must not be
+  guessed. The Docker adapter reads
+  `NetworkSettings.Networks`, and the fake scripts the same value for
+  consumer tests.
+- **`FakeRuntime` scaffolding** — `CreatedSpec(ref)` returns the exact
+  spec a fake container was created from (assert environment/tmpfs/labels
+  without a daemon), and `NetworkAddress` + `SetState` model the single
+  attachment and later state transitions. Neither is imported by
+  production code.
+- **Connectivity probe.** `TestInternalBridgeHostConnectivityIntegration`
+  is the real-Docker gate for ADR 0013's provisional transport: create an
+  internal bridge, start a listener container on it, read the address
+  from `Inspect`, dial that address from the host process, and assert the
+  container's greeting arrives. No port is published. It is registered in
+  the existing `OCI integration tests (real Docker)` step by the
+  `Integration` name filter; locally (no daemon) it skips with the
+  written prerequisite, and CI's result decides whether ADR 0013 stands
+  or must be amended before the service is written.
