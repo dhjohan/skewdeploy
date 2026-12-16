@@ -51,6 +51,7 @@ git diff --check
 - `internal/source` is the only package allowed to execute Git, and only through fixed argument arrays via `source.RunGit`.
 - `internal/snapshot` consumes `source.RunGit` for M0B capture; it must not execute processes directly and must not mutate the target repository.
 - M1 layering is `cmd -> cli -> run -> {domain, runstore, redact}`; `domain` and `redact` are pure packages with a closed import allowlist enforced by test.
+- M5 layering is `database -> {domain, oci, redact}`; `internal/database` is a trusted service that records through an injected Recorder, never imports `run` or `runstore`, and never removes resources or terminalizes a run.
 - `internal/runstore` is the only package permitted to create, atomically replace, or remove durable run state files.
 - No target-repository mutation: never run `git checkout`, `reset`, `stash`, `update-ref`, or disable user worktrees to collect a diff.
 - Evidence and verdicts are separate types. Infrastructure failure can never be serialized as compatibility success.
