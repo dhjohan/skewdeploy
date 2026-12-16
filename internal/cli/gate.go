@@ -19,8 +19,8 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
-// DefaultGateTimeout bounds one Tier 0 gate evaluation.
-const DefaultGateTimeout = 5 * time.Second
+// defaultGateTimeout bounds one Tier 0 gate evaluation.
+const defaultGateTimeout = 5 * time.Second
 
 // GateEvaluator is the test seam for the CLI. The production implementation is
 // a diffgate.Evaluator backed by a read-only Git client.
@@ -30,17 +30,15 @@ type GateEvaluator interface {
 
 // GateDeps carries injectable collaborators for tests.
 type GateDeps struct {
-	NewEvaluator func(repoDir string) GateEvaluator
-	Timeout      time.Duration
+	NewEvaluator func() GateEvaluator
 }
 
 // DefaultGateDeps wires the production read-only Git evaluator.
 func DefaultGateDeps() GateDeps {
 	return GateDeps{
-		NewEvaluator: func(string) GateEvaluator {
+		NewEvaluator: func() GateEvaluator {
 			return diffgate.NewEvaluator(source.NewGitClient())
 		},
-		Timeout: DefaultGateTimeout,
 	}
 }
 
@@ -93,16 +91,12 @@ func RunGate(ctx context.Context, args []string, deps GateDeps, stdout, stderr i
 		return 2
 	}
 
-	timeout := deps.Timeout
-	if timeout <= 0 {
-		timeout = DefaultGateTimeout
-	}
-	evalCtx, cancel := context.WithTimeout(ctx, timeout)
+	evalCtx, cancel := context.WithTimeout(ctx, defaultGateTimeout)
 	defer cancel()
 
-	evaluator := deps.NewEvaluator(*repo)
+	evaluator := deps.NewEvaluator()
 	report, err := evaluator.Evaluate(evalCtx, *repo)
-	if encodeErr := encodeReport(stdout, report); encodeErr != nil {
+	if encodeErr := encodeJSON(stdout, report); encodeErr != nil {
 		_, _ = fmt.Fprintf(stderr, "skewdeploy gate: encode report: %v\n", encodeErr)
 		return 2
 	}
@@ -113,10 +107,10 @@ func RunGate(ctx context.Context, args []string, deps GateDeps, stdout, stderr i
 	return 0
 }
 
-func encodeReport(w io.Writer, report domain.GateReport) error {
+func encodeJSON(w io.Writer, v any) error {
 	encoder := json.NewEncoder(w)
 	encoder.SetEscapeHTML(true)
-	return encoder.Encode(report)
+	return encoder.Encode(v)
 }
 
 func exitCodeForError(err error) int {

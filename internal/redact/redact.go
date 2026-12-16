@@ -18,8 +18,8 @@ import (
 
 // Bounded-output and sanitization limits.
 const (
-	// DefaultMaxStringLen bounds any single sanitized string.
-	DefaultMaxStringLen = 512
+	// defaultMaxStringLen bounds any single sanitized string.
+	defaultMaxStringLen = 512
 	// MaxDepth bounds nested containers before sanitization gives up.
 	MaxDepth = 8
 	// MaxMapKeys bounds a sanitized mapping.
@@ -98,9 +98,9 @@ var secretValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b`),
 }
 
-// IsSecretKey reports whether a mapping or struct field name is
+// isSecretKey reports whether a mapping or struct field name is
 // credential-like.
-func IsSecretKey(key string) bool {
+func isSecretKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	if lower == "" {
 		return false
@@ -113,10 +113,10 @@ func IsSecretKey(key string) bool {
 	return false
 }
 
-// StripControls removes control characters, including NUL, newline, and
+// stripControls removes control characters, including NUL, newline, and
 // carriage return, so untrusted text cannot forge a ledger line or a log
 // record.
-func StripControls(s string) string {
+func stripControls(s string) string {
 	if !strings.ContainsFunc(s, isControl) {
 		return s
 	}
@@ -135,11 +135,11 @@ func isControl(r rune) bool {
 	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f)
 }
 
-// Bound truncates one string to maxLen runes, appending a fixed suffix when
+// bound truncates one string to maxLen runes, appending a fixed suffix when
 // truncation happens. The result never exceeds maxLen runes.
-func Bound(s string, maxLen int) string {
+func bound(s string, maxLen int) string {
 	if maxLen <= 0 {
-		maxLen = DefaultMaxStringLen
+		maxLen = defaultMaxStringLen
 	}
 	if utf8.RuneCountInString(s) <= maxLen {
 		return s
@@ -176,38 +176,15 @@ func scanSecrets(s string) string {
 
 // RedactBound sanitizes one untrusted string to at most maxLen runes.
 func RedactBound(s string, maxLen int) string {
-	s = StripControls(s)
-	s = Bound(s, maxLen)
+	s = stripControls(s)
+	s = bound(s, maxLen)
 	s = scanSecrets(s)
-	return Bound(s, maxLen)
+	return bound(s, maxLen)
 }
 
 // RedactString sanitizes one untrusted string to the default bound.
 func RedactString(s string) string {
-	return RedactBound(s, DefaultMaxStringLen)
-}
-
-// RedactKV sanitizes a value that arrived under a known key. Secret-like keys
-// are replaced outright; everything else is scanned as free text.
-func RedactKV(key, value string) string {
-	if IsSecretKey(key) {
-		return Bound(placeholderRedacted, DefaultMaxStringLen)
-	}
-	return RedactString(value)
-}
-
-// RedactMap sanitizes a string mapping, including its keys.
-func RedactMap(m map[string]string) map[string]string {
-	out := make(map[string]string, len(m))
-	for key, value := range m {
-		safeKey := RedactString(key)
-		if IsSecretKey(key) {
-			out[safeKey] = placeholderRedacted
-			continue
-		}
-		out[safeKey] = RedactString(value)
-	}
-	return out
+	return RedactBound(s, defaultMaxStringLen)
 }
 
 // RedactValue sanitizes an arbitrary nested value. Mappings, sequences,
@@ -251,9 +228,9 @@ func redactValue(v any, depth int) any {
 			keys++
 			key, ok := iter.Key().Interface().(string)
 			if !ok {
-				key = Bound(StripControls(anyToString(iter.Key().Interface())), DefaultMaxStringLen)
+				key = bound(stripControls(anyToString(iter.Key().Interface())), defaultMaxStringLen)
 			}
-			if IsSecretKey(key) {
+			if isSecretKey(key) {
 				out[RedactString(key)] = placeholderRedacted
 				continue
 			}
@@ -285,7 +262,7 @@ func redactValue(v any, depth int) any {
 			if name == "" {
 				continue
 			}
-			if IsSecretKey(name) {
+			if isSecretKey(name) {
 				out[name] = placeholderRedacted
 				continue
 			}
@@ -338,12 +315,4 @@ func anyToString(v any) string {
 	default:
 		return placeholderInvalid
 	}
-}
-
-// RedactError sanitizes one error message.
-func RedactError(err error) string {
-	if err == nil {
-		return ""
-	}
-	return RedactString(err.Error())
 }

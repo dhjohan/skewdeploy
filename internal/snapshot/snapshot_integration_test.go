@@ -249,13 +249,14 @@ func TestCaptureLimitCleansUpRoot(t *testing.T) {
 	runSnapshotGit(t, repo, "-c", "user.name=Skewdeploy Test", "-c", "user.email=skewdeploy-test@example.invalid", "commit", "-qm", "big")
 
 	out := t.TempDir()
-	_, err := Capture(context.Background(), Options{
-		RepoDir:       repo,
-		BaseRef:       headRef,
-		OutParent:     out,
-		MaxFileBytes:  16,
-		MaxTotalBytes: 16,
-		MaxFiles:      DefaultMaxFiles,
+	_, err := capture(context.Background(), Options{
+		RepoDir:   repo,
+		BaseRef:   headRef,
+		OutParent: out,
+	}, captureLimits{
+		maxFiles:      defaultMaxFiles,
+		maxFileBytes:  16,
+		maxTotalBytes: 16,
 	})
 	var snapErr *Error
 	if !errors.As(err, &snapErr) || snapErr.Kind != domain.ErrorKindCaptureLimit {

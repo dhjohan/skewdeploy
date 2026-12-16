@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 	"github.com/dhjohan/skewdeploy/internal/snapshot"
@@ -17,7 +16,6 @@ func TestRunSnapshotValidatesFlagsAndEmitsJSON(t *testing.T) {
 
 	var got snapshot.Options
 	deps := SnapshotDeps{
-		Timeout: time.Minute,
 		Capture: func(_ context.Context, opts snapshot.Options) (domain.SnapshotReport, error) {
 			got = opts
 			return domain.SnapshotReport{

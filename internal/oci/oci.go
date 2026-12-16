@@ -226,9 +226,6 @@ type NetworkOptions struct {
 	Internal bool
 }
 
-// Validate reports whether the options are admissible.
-func (o NetworkOptions) Validate() error { return nil }
-
 // State is the daemon-neutral container state. Readiness in M2 means
 // Running — container-state readiness only; an in-container probe seam may
 // refine it later without changing this type.

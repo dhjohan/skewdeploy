@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -15,9 +14,9 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/run"
 )
 
-// RunCloseTimeout bounds the store drain at the end of a run command, so a
+// runCloseTimeout bounds the store drain at the end of a run command, so a
 // shutdown can never hang the CLI.
-const RunCloseTimeout = 5 * time.Second
+const runCloseTimeout = 5 * time.Second
 
 // The run subcommands.
 const (
@@ -65,9 +64,9 @@ func DefaultRunDeps() RunDeps {
 	}
 }
 
-// DefaultStateRoot returns the default durable run-state root: the OS user
+// defaultStateRoot returns the default durable run-state root: the OS user
 // cache directory, which is outside any target repository.
-func DefaultStateRoot() string {
+func defaultStateRoot() string {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return ""
@@ -94,7 +93,7 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 
 	fs := flag.NewFlagSet("run "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	stateRoot := fs.String("state-root", DefaultStateRoot(), "durable run-state root (outside the repository)")
+	stateRoot := fs.String("state-root", defaultStateRoot(), "durable run-state root (outside the repository)")
 	var reason, outcome *string
 	if sub == subClose || sub == subReconcile {
 		reason = fs.String("reason", "", "terminal reason; redacted and bounded before it is persisted")
@@ -220,15 +219,13 @@ func parseCloseOutcome(raw string, stderr io.Writer) (domain.RunOutcome, bool) {
 // from the caller's context with WithoutCancel keeps the values but survives
 // its cancellation, which is what a cleanup path needs.
 func closeRunManager(ctx context.Context, m *run.Manager) {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RunCloseTimeout)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runCloseTimeout)
 	defer cancel()
 	_ = m.CloseStore(cleanupCtx)
 }
 
 func encodeRunJSON(w io.Writer, v any, stderr io.Writer) int {
-	encoder := json.NewEncoder(w)
-	encoder.SetEscapeHTML(true)
-	if err := encoder.Encode(v); err != nil {
+	if err := encodeJSON(w, v); err != nil {
 		_, _ = fmt.Fprintf(stderr, "skewdeploy run: encode output: %v\n", err)
 		return 2
 	}

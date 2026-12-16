@@ -837,7 +837,12 @@ func TestRunReportsNeverContainVerdictOrHostPath(t *testing.T) {
 
 	reports := []RunReport{
 		NewRunReport(record),
-		NewRunErrorReport("0123456789abcdef", ErrorKindRecordNotFound, "run not found"),
+		{
+			SchemaVersion: RunReportSchemaVersion,
+			RunID:         "0123456789abcdef",
+			Status:        RunStatusError,
+			Error:         &ReportError{Kind: ErrorKindRecordNotFound, Message: "run not found"},
+		},
 	}
 
 	for _, report := range reports {
