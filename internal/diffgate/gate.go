@@ -9,15 +9,20 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
+// defaultMaxSchemaPaths bounds schema paths in one gate report. It is applied
+// only after schema filtering, so unrelated changed paths cannot consume the
+// report budget or hide a later schema path.
+const defaultMaxSchemaPaths = 1024
+
 // Evaluator applies the Tier 0 gate to a read-only status result.
 type Evaluator struct {
 	reader   source.StatusReader
 	maxPaths int
 }
 
-// NewEvaluator returns a gate evaluator using the default public report bound.
+// NewEvaluator returns a gate evaluator using the default report bound.
 func NewEvaluator(reader source.StatusReader) *Evaluator {
-	return &Evaluator{reader: reader, maxPaths: source.DefaultMaxPaths}
+	return &Evaluator{reader: reader, maxPaths: defaultMaxSchemaPaths}
 }
 
 // Evaluate returns a versioned gate report and a non-nil error when evaluation
@@ -37,7 +42,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, repoDir string) (domain.GateRe
 
 	paths := make([]string, 0, min(len(result.Paths), e.maxPaths))
 	seen := make(map[string]struct{}, len(result.Paths))
-	truncated := result.Truncated
+	truncated := false
 
 	for _, raw := range result.Paths {
 		normalized, normalizeErr := domain.NormalizeRepoPath(raw)
