@@ -49,7 +49,7 @@ func TestServiceInfoRefusals(t *testing.T) {
 			s.Image.Platform = oci.Platform{}
 		},
 		"non-linux image":   func(s *database.ServiceInfo) { s.Image.Platform.OS = "windows" },
-		"wrong database":    func(s *database.ServiceInfo) { s.Database = "postgres" },
+		"wrong database":    func(s *database.ServiceInfo) { s.Database = testSuperuserRole },
 		"missing readyAt":   func(s *database.ServiceInfo) { s.ReadyAt = time.Time{} },
 		"zero memory limit": func(s *database.ServiceInfo) { s.MemoryLimitBytes = 0 },
 		"tmpfs over limit":  func(s *database.ServiceInfo) { s.PGDataTmpfsBytes = s.MemoryLimitBytes + 1 },

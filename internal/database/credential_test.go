@@ -224,7 +224,7 @@ func TestBuildDSNRefusals(t *testing.T) {
 		"hostname not IP":  {database.RoleMigrator, cred, "db.example.invalid", database.DatabaseName},
 		"empty host":       {database.RoleMigrator, cred, "", database.DatabaseName},
 		"host with spaces": {database.RoleMigrator, cred, " 172.18.0.2 ", database.DatabaseName},
-		"wrong database":   {database.RoleMigrator, cred, testHost, "postgres"},
+		"wrong database":   {database.RoleMigrator, cred, testHost, testSuperuserRole},
 		"empty database":   {database.RoleMigrator, cred, testHost, ""},
 	}
 	for name, tc := range cases {
