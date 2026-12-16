@@ -7,7 +7,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -25,8 +24,7 @@ func (f *fakeGateEvaluator) Evaluate(_ context.Context, repoDir string) (domain.
 
 func testDeps(evaluator GateEvaluator) GateDeps {
 	return GateDeps{
-		NewEvaluator: func(string) GateEvaluator { return evaluator },
-		Timeout:      time.Minute,
+		NewEvaluator: func() GateEvaluator { return evaluator },
 	}
 }
 

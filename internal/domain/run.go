@@ -631,17 +631,6 @@ func NewRunReport(r RunRecord) RunReport {
 	}
 }
 
-// NewRunErrorReport returns an infrastructure failure report. It is never a
-// compatibility verdict.
-func NewRunErrorReport(runID string, kind ErrorKind, message string) RunReport {
-	return RunReport{
-		SchemaVersion: RunReportSchemaVersion,
-		RunID:         runID,
-		Status:        RunStatusError,
-		Error:         &ReportError{Kind: kind, Message: message},
-	}
-}
-
 // RunListReport is the public, path-free listing of the durable run set. Like
 // RunReport it never contains a host path, a credential, or a compatibility
 // verdict.

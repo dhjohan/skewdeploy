@@ -18,21 +18,20 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
-// Default capture bounds for the M0B deliverable.
+// Fixed capture bounds for the M0B deliverable. They are not public options:
+// production capture always uses them, and package tests inject smaller
+// limits through capture.
 const (
-	DefaultMaxFiles      = 10000
-	DefaultMaxFileBytes  = 16 << 20  // 16 MiB per file
-	DefaultMaxTotalBytes = 256 << 20 // 256 MiB per tree
+	defaultMaxFiles      = 10000
+	defaultMaxFileBytes  = 16 << 20  // 16 MiB per file
+	defaultMaxTotalBytes = 256 << 20 // 256 MiB per tree
 )
 
 // Options configures one snapshot capture.
 type Options struct {
-	RepoDir       string
-	BaseRef       string
-	OutParent     string
-	MaxFiles      int
-	MaxFileBytes  int
-	MaxTotalBytes int
+	RepoDir   string
+	BaseRef   string
+	OutParent string
 }
 
 // Error is the snapshot failure taxonomy with one wrapped cause.
@@ -111,6 +110,16 @@ func ErrorReport(err error) domain.SnapshotReport {
 // success the caller owns Snapshot.Close. On failure the created root is
 // removed before returning.
 func Capture(ctx context.Context, opts Options) (*Snapshot, error) {
+	return capture(ctx, opts, captureLimits{
+		maxFiles:      defaultMaxFiles,
+		maxFileBytes:  defaultMaxFileBytes,
+		maxTotalBytes: defaultMaxTotalBytes,
+	})
+}
+
+// capture is Capture with injectable limits, used only by package tests to
+// prove limit enforcement without creating oversized fixtures.
+func capture(ctx context.Context, opts Options, limits captureLimits) (*Snapshot, error) {
 	if opts.RepoDir == "" {
 		return nil, &Error{Kind: domain.ErrorKindMalformedOutput, Op: opSnapshot, Detail: "repo is required"}
 	}
@@ -138,12 +147,6 @@ func Capture(ctx context.Context, opts Options) (*Snapshot, error) {
 		return nil, &Error{Kind: domain.ErrorKindMalformedOutput, Op: opSnapshot, Detail: "out parent must be an existing directory"}
 	}
 
-	limits := captureLimits{
-		maxFiles:      orDefault(opts.MaxFiles, DefaultMaxFiles),
-		maxFileBytes:  orDefault(opts.MaxFileBytes, DefaultMaxFileBytes),
-		maxTotalBytes: orDefault(opts.MaxTotalBytes, DefaultMaxTotalBytes),
-	}
-
 	headCommit, err := resolveCommit(ctx, repo, "HEAD")
 	if err != nil {
 		return nil, classifyResolveError("HEAD", err)
@@ -157,12 +160,11 @@ func Capture(ctx context.Context, opts Options) (*Snapshot, error) {
 		return nil, err
 	}
 
-	gitDir, commonDir, indexPath, err := resolveGitPaths(ctx, repo)
+	commonDir, indexPath, err := resolveGitPaths(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
 	objectDir := filepath.Join(commonDir, "objects")
-	_ = gitDir
 
 	root, err := os.MkdirTemp(outParent, "skewdeploy-")
 	if err != nil {
@@ -239,13 +241,6 @@ func Capture(ctx context.Context, opts Options) (*Snapshot, error) {
 	return snap, nil
 }
 
-func orDefault(value, fallback int) int {
-	if value <= 0 {
-		return fallback
-	}
-	return value
-}
-
 func classifyResolveError(ref string, err error) error {
 	var sourceErr *source.Error
 	if errors.As(err, &sourceErr) {
@@ -291,19 +286,19 @@ func mergeBase(ctx context.Context, repo, baseRef, headRef string) (string, erro
 	return base, nil
 }
 
-func resolveGitPaths(ctx context.Context, repo string) (gitDir, commonDir, indexPath string, err error) {
+func resolveGitPaths(ctx context.Context, repo string) (commonDir, indexPath string, err error) {
 	result, err := source.RunGit(ctx, source.Request{
 		Dir:  repo,
 		Args: []string{"rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--git-path", "index"},
 	})
 	if err != nil {
-		return "", "", "", &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "failed to resolve git paths", Err: err}
+		return "", "", &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "failed to resolve git paths", Err: err}
 	}
 	lines := strings.Split(strings.TrimRight(string(result.Stdout), "\n"), "\n")
 	if len(lines) != 3 || lines[0] == "" || lines[1] == "" || lines[2] == "" {
-		return "", "", "", &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "expected git-dir, common-dir, and index paths"}
+		return "", "", &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "expected git-dir, common-dir, and index paths"}
 	}
-	return lines[0], lines[1], lines[2], nil
+	return lines[1], lines[2], nil
 }
 
 type repoState struct {

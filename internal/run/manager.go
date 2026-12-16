@@ -66,14 +66,13 @@ type Options struct {
 
 // Manager drives run lifecycles against a durable store.
 type Manager struct {
-	store     *runstore.Store
-	now       func() time.Time
-	holder    string
-	ttl       time.Duration
-	interval  time.Duration
-	verify    func(context.Context, domain.LedgerResource) error
-	gate      func(context.Context) error
-	newTicker func(time.Duration) (<-chan time.Time, func())
+	store    *runstore.Store
+	now      func() time.Time
+	holder   string
+	ttl      time.Duration
+	interval time.Duration
+	verify   func(context.Context, domain.LedgerResource) error
+	gate     func(context.Context) error
 }
 
 // OpenManager opens the durable state root and returns a Manager over it.
@@ -111,10 +110,6 @@ func NewManager(store *runstore.Store, opts Options) *Manager {
 		interval: interval,
 		verify:   opts.CloseVerifier,
 		gate:     opts.HeartbeatGate,
-		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
-			t := time.NewTicker(d)
-			return t.C, t.Stop
-		},
 	}
 }
 
@@ -374,17 +369,17 @@ func (m *Manager) heartbeatGate(interval time.Duration) heartbeatWait {
 	if m.gate != nil {
 		return heartbeatWait{next: m.gate, stop: func() {}}
 	}
-	ticks, stop := m.newTicker(interval)
+	ticker := time.NewTicker(interval)
 	return heartbeatWait{
 		next: func(ctx context.Context) error {
 			select {
-			case <-ticks:
+			case <-ticker.C:
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		},
-		stop: stop,
+		stop: ticker.Stop,
 	}
 }
 

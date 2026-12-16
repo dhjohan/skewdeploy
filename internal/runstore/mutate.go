@@ -77,9 +77,6 @@ type RunTx struct {
 	haveLed bool
 }
 
-// RunID returns the run identifier this transaction is scoped to.
-func (tx *RunTx) RunID() string { return tx.runID }
-
 // ReadRecord reads and validates the run record. It is the locked half of
 // Store.ReadRecord; use it instead of Store.ReadRecord inside fn.
 func (tx *RunTx) ReadRecord() (domain.RunRecord, error) {

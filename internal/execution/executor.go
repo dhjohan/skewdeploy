@@ -259,8 +259,8 @@ func (e *Executor) Execute(ctx context.Context, req Request) (domain.ExecutionEv
 	// decides.
 	finish := func() (domain.ExecutionEvidence, error) {
 		if needStop && containerID != "" {
-			captured, stopFailure := e.stopAndCapture(execCtx, containerID, exitCode)
-			if exitCode == nil {
+			captured, stopFailure := e.stopAndCapture(execCtx, containerID)
+			if captured != nil {
 				exitCode = captured
 			}
 			if primaryFailure == nil {
@@ -384,7 +384,7 @@ func (e *Executor) drainLeaseLost() bool {
 // then takes one final bounded look at the state to capture an exit
 // code when the runtime reports one. A stop failure is returned for
 // the evidence; the outcome classification is unaffected.
-func (e *Executor) stopAndCapture(ctx context.Context, id string, exitCode *int) (*int, *domain.ReportError) {
+func (e *Executor) stopAndCapture(ctx context.Context, id string) (*int, *domain.ReportError) {
 	var failure *domain.ReportError
 	stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), stopGrace+cleanupSlack)
 	if err := e.rt.Stop(stopCtx, id, stopGrace); err != nil {
@@ -398,7 +398,7 @@ func (e *Executor) stopAndCapture(ctx context.Context, id string, exitCode *int)
 		code := state.ExitCode
 		return &code, failure
 	}
-	return exitCode, failure
+	return nil, failure
 }
 
 // failureFrom renders one supervision failure as bounded evidence. The

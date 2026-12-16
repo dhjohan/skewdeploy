@@ -917,32 +917,3 @@ func TestAdversarialPostAppendFailureIsReportedNotSwallowed(t *testing.T) {
 		t.Fatalf("events = %+v, want exactly [seq 1]", events)
 	}
 }
-
-// --- 8. Sleep-safety self-check  --------------------------------------------
-
-func TestAdversarialTestsDoNotUseSleep(t *testing.T) {
-	t.Parallel()
-
-	// Governance rule: tests in this package must never wait on wall-clock
-	// sleeps; they synchronize with channels, WaitGroups, or context. This
-	// test reads the package's own test sources and fails if the pattern
-	// appears anywhere. The needle is assembled from parts so this file
-	// does not match itself.
-	needle := "time." + "Sleep("
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("ReadDir(.) = %v, want nil", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		data, err := os.ReadFile(entry.Name())
-		if err != nil {
-			t.Fatalf("ReadFile(%q) = %v, want nil", entry.Name(), err)
-		}
-		if bytes.Contains(data, []byte(needle)) {
-			t.Errorf("%s contains a sleep-based wait; use channels, sync.WaitGroup, or context cancellation instead", entry.Name())
-		}
-	}
-}

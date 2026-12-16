@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -12,13 +11,12 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/snapshot"
 )
 
-// DefaultSnapshotTimeout bounds one M0B snapshot capture.
-const DefaultSnapshotTimeout = 5 * time.Minute
+// defaultSnapshotTimeout bounds one M0B snapshot capture.
+const defaultSnapshotTimeout = 5 * time.Minute
 
 // SnapshotDeps is the test seam for the snapshot command.
 type SnapshotDeps struct {
 	Capture func(ctx context.Context, opts snapshot.Options) (domain.SnapshotReport, error)
-	Timeout time.Duration
 }
 
 // DefaultSnapshotDeps wires the production snapshot capture.
@@ -31,7 +29,6 @@ func DefaultSnapshotDeps() SnapshotDeps {
 			}
 			return snap.Report(), nil
 		},
-		Timeout: DefaultSnapshotTimeout,
 	}
 }
 
@@ -59,11 +56,7 @@ func RunSnapshot(ctx context.Context, args []string, deps SnapshotDeps, stdout, 
 		return 2
 	}
 
-	timeout := deps.Timeout
-	if timeout <= 0 {
-		timeout = DefaultSnapshotTimeout
-	}
-	captureCtx, cancel := context.WithTimeout(ctx, timeout)
+	captureCtx, cancel := context.WithTimeout(ctx, defaultSnapshotTimeout)
 	defer cancel()
 
 	report, err := deps.Capture(captureCtx, snapshot.Options{
@@ -71,7 +64,7 @@ func RunSnapshot(ctx context.Context, args []string, deps SnapshotDeps, stdout, 
 		BaseRef:   *base,
 		OutParent: *out,
 	})
-	if encodeErr := encodeSnapshotReport(stdout, report); encodeErr != nil {
+	if encodeErr := encodeJSON(stdout, report); encodeErr != nil {
 		_, _ = fmt.Fprintf(stderr, "skewdeploy snapshot: encode report: %v\n", encodeErr)
 		return 2
 	}
@@ -80,11 +73,4 @@ func RunSnapshot(ctx context.Context, args []string, deps SnapshotDeps, stdout, 
 		return exitCodeForError(err)
 	}
 	return 0
-}
-
-// encodeReport is shared by gate and snapshot JSON output.
-func encodeSnapshotReport(w io.Writer, report domain.SnapshotReport) error {
-	encoder := json.NewEncoder(w)
-	encoder.SetEscapeHTML(true)
-	return encoder.Encode(report)
 }

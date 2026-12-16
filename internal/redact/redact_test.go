@@ -55,8 +55,8 @@ func TestIsSecretKey(t *testing.T) {
 		"credential",
 	}
 	for _, key := range secret {
-		if !IsSecretKey(key) {
-			t.Fatalf("IsSecretKey(%q) = false, want true", key)
+		if !isSecretKey(key) {
+			t.Fatalf("isSecretKey(%q) = false, want true", key)
 		}
 	}
 
@@ -80,8 +80,8 @@ func TestIsSecretKey(t *testing.T) {
 		"dependsOn",
 	}
 	for _, key := range allowed {
-		if IsSecretKey(key) {
-			t.Fatalf("IsSecretKey(%q) = true, want false", key)
+		if isSecretKey(key) {
+			t.Fatalf("isSecretKey(%q) = true, want false", key)
 		}
 	}
 }
@@ -100,8 +100,8 @@ func TestStripControls(t *testing.T) {
 		"unicode \u00e9":  "unicode \u00e9",
 	}
 	for input, want := range cases {
-		if got := StripControls(input); got != want {
-			t.Fatalf("StripControls(%q) = %q, want %q", input, got, want)
+		if got := stripControls(input); got != want {
+			t.Fatalf("stripControls(%q) = %q, want %q", input, got, want)
 		}
 	}
 }
@@ -110,7 +110,7 @@ func TestBoundTruncatesToExactRuneLimit(t *testing.T) {
 	t.Parallel()
 
 	long := strings.Repeat("abcdefghij", 20) // 200 runes
-	got := Bound(long, 50)
+	got := bound(long, 50)
 	if utf8Count(got) != 50 {
 		t.Fatalf("Bound produced %d runes, want 50", utf8Count(got))
 	}
@@ -119,19 +119,19 @@ func TestBoundTruncatesToExactRuneLimit(t *testing.T) {
 	}
 
 	short := "short"
-	if got := Bound(short, 50); got != short {
-		t.Fatalf("Bound(%q) = %q, want unchanged", short, got)
+	if got := bound(short, 50); got != short {
+		t.Fatalf("bound(%q) = %q, want unchanged", short, got)
 	}
 
 	exact := strings.Repeat("a", 40)
-	if got := Bound(exact, 40); got != exact {
+	if got := bound(exact, 40); got != exact {
 		t.Fatalf("Bound at exact limit = %q, want unchanged", got)
 	}
 
-	if got := Bound(strings.Repeat("x", 2000), 0); utf8Count(got) != DefaultMaxStringLen {
+	if got := bound(strings.Repeat("x", 2000), 0); utf8Count(got) != defaultMaxStringLen {
 		t.Fatalf("Bound with zero limit = %d runes, want default", utf8Count(got))
 	}
-	if got := Bound(long, 0); got != long {
+	if got := bound(long, 0); got != long {
 		t.Fatalf("Bound within the default limit must be unchanged: %q", got)
 	}
 }
@@ -257,55 +257,9 @@ func TestRedactStringIsIdempotent(t *testing.T) {
 		if once != twice {
 			t.Fatalf("RedactString is not idempotent for %q:\n once=%q\ntwice=%q", input, once, twice)
 		}
-		if utf8Count(once) > DefaultMaxStringLen {
-			t.Fatalf("RedactString(%q) exceeded %d runes", input, DefaultMaxStringLen)
+		if utf8Count(once) > defaultMaxStringLen {
+			t.Fatalf("RedactString(%q) exceeded %d runes", input, defaultMaxStringLen)
 		}
-	}
-}
-
-func TestRedactKVReplacesSecretKeys(t *testing.T) {
-	t.Parallel()
-
-	if got := RedactKV(testKeyPassword, testSecretPass); got != testRedacted {
-		t.Fatalf("RedactKV(password) = %q, want %q", got, testRedacted)
-	}
-	if got := RedactKV("DB_PASSWORD", "hunter2"); got != testRedacted {
-		t.Fatalf("RedactKV(DB_PASSWORD) = %q, want %q", got, testRedacted)
-	}
-	if got := RedactKV(testFieldDetail, "migration applied"); got != "migration applied" {
-		t.Fatalf("RedactKV(detail) = %q, want unchanged", got)
-	}
-	if got := RedactKV(testFieldDetail, "password=hunter2"); got != testRedacted {
-		t.Fatalf("RedactKV(detail, secret value) = %q, want %q", got, testRedacted)
-	}
-}
-
-func TestRedactMap(t *testing.T) {
-	t.Parallel()
-
-	input := map[string]string{
-		testFieldRunID:  testRunID,
-		testFieldStatus: testValueRunning,
-		testKeyPassword: "hunter2",
-		testKeyDBDSN:    testDSNExample,
-		testFieldDetail: testValueApplied,
-		testKeyAPIKey:   testAWSKeyExample,
-	}
-	got := RedactMap(input)
-	for key, want := range map[string]string{
-		testFieldRunID:  testRunID,
-		testFieldStatus: testValueRunning,
-		testKeyPassword: testRedacted,
-		testKeyDBDSN:    testRedacted,
-		testFieldDetail: testValueApplied,
-		testKeyAPIKey:   testRedacted,
-	} {
-		if got[key] != want {
-			t.Fatalf("RedactMap[%q] = %q, want %q", key, got[key], want)
-		}
-	}
-	if len(got) != len(input) {
-		t.Fatalf("RedactMap dropped keys: got %d, want %d", len(got), len(input))
 	}
 }
 
@@ -431,19 +385,3 @@ func TestRedactValueHandlesNilAndPointers(t *testing.T) {
 		t.Fatalf("RedactValue(map) = %v, want unchanged", out)
 	}
 }
-
-func TestRedactError(t *testing.T) {
-	t.Parallel()
-
-	if got := RedactError(nil); got != "" {
-		t.Fatalf("RedactError(nil) = %q, want empty", got)
-	}
-	err := errTestFailure("connect postgres://u:p@h/db failed")
-	if got := RedactError(err); got != "connect "+testRedacted+" failed" {
-		t.Fatalf("RedactError = %q, want redacted", got)
-	}
-}
-
-type errTestFailure string
-
-func (e errTestFailure) Error() string { return string(e) }
