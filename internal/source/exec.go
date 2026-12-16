@@ -3,11 +3,15 @@ package source
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
+
+// gitCommand is the sole executable this package starts.
+const gitCommand = "git"
 
 // Request describes one fixed-argument Git invocation. Callers must never
 // interpolate repository-controlled text into Args or Stdin.
@@ -25,14 +29,50 @@ type Result struct {
 	Stderr string
 }
 
-// RunGit executes Git through the same bounded, read-only-safe boundary used
-// by the status reader. It never invokes a shell.
+// RunGit executes Git through the package's sole bounded, read-only-safe
+// process executor. It never invokes a shell.
 func RunGit(ctx context.Context, req Request) (Result, error) {
+	op := gitCommand
+	if len(req.Args) > 0 {
+		op = "git " + req.Args[0]
+	}
+	result, err := executeGit(ctx, req)
+	if err != nil {
+		return result, classifyGitRunError(op, result, err)
+	}
+	return result, nil
+}
+
+// classifyGitRunError maps one executeGit failure to the package taxonomy.
+// Already-classified validation and context failures pass through; output
+// overflow becomes OUTPUT_LIMIT; process failures are classified from the
+// already-sanitized stderr in result.
+func classifyGitRunError(op string, result Result, err error) error {
+	if errors.Is(err, errOutputLimited) {
+		return &Error{
+			Kind:   domain.ErrorKindOutputLimit,
+			Op:     op,
+			Detail: detailBoundedOutputLimit,
+			Err:    err,
+		}
+	}
+	var sourceErr *Error
+	if errors.As(err, &sourceErr) {
+		return sourceErr
+	}
+	return classifyCommandError(op, result.Stderr, err)
+}
+
+// executeGit is the only implementation that starts a Git process. It
+// returns the raw process error (or errOutputLimited) for classification by
+// its callers; request-shape and already-expired-context failures are
+// returned classified because no process ran.
+func executeGit(ctx context.Context, req Request) (Result, error) {
 	if req.Dir == "" {
-		return Result{}, &Error{Kind: domain.ErrorKindMalformedOutput, Op: "git", Detail: "missing repository directory"}
+		return Result{}, &Error{Kind: domain.ErrorKindMalformedOutput, Op: gitCommand, Detail: "missing repository directory"}
 	}
 	if len(req.Args) == 0 {
-		return Result{}, &Error{Kind: domain.ErrorKindMalformedOutput, Op: "git", Detail: "missing git command"}
+		return Result{}, &Error{Kind: domain.ErrorKindMalformedOutput, Op: gitCommand, Detail: "missing git command"}
 	}
 	if err := ctx.Err(); err != nil {
 		return Result{}, classifyContextError("git "+req.Args[0], err)
@@ -53,7 +93,7 @@ func RunGit(ctx context.Context, req Request) (Result, error) {
 	)
 	fullArgs = append(fullArgs, req.Args...)
 
-	cmd := exec.CommandContext(ctx, "git")
+	cmd := exec.CommandContext(ctx, gitCommand)
 	cmd.Args = append(cmd.Args, fullArgs...)
 	cmd.Env = applyEnv(gitEnv(), req.Env)
 	if req.Stdin != nil {
@@ -71,17 +111,9 @@ func RunGit(ctx context.Context, req Request) (Result, error) {
 		Stderr: sanitizeGitOutput(stderr.String(), req.Dir),
 	}
 	if stdout.limited || stderr.limited {
-		return Result{}, &Error{
-			Kind:   domain.ErrorKindOutputLimit,
-			Op:     "git " + req.Args[0],
-			Detail: detailBoundedOutputLimit,
-			Err:    errOutputLimited,
-		}
+		return result, errOutputLimited
 	}
-	if runErr != nil {
-		return result, classifyCommandError("git "+req.Args[0], req.Dir, commandResult{stdout: result.Stdout, stderr: result.Stderr}, runErr)
-	}
-	return result, nil
+	return result, runErr
 }
 
 // applyEnv overlays explicit request environment variables on top of the safe

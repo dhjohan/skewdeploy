@@ -67,16 +67,17 @@ type StatusReader interface {
 // GitClient reads Git status through fixed argument arrays and bounded
 // process output.
 type GitClient struct {
-	runner    commandRunner
-	maxOutput int
+	runner gitRunner
 }
+
+// gitRunner is the process seam shared by RunGit and the status reader. The
+// production implementation is executeGit; tests substitute a fake with the
+// same Result-and-error shape.
+type gitRunner func(ctx context.Context, req Request) (Result, error)
 
 // NewGitClient returns a Git-backed status reader with default bounds.
 func NewGitClient() *GitClient {
-	return &GitClient{
-		runner:    execRunner{maxOutput: DefaultMaxOutput},
-		maxOutput: DefaultMaxOutput,
-	}
+	return &GitClient{runner: executeGit}
 }
 
 // Status implements StatusReader.
@@ -89,7 +90,7 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 	if err != nil {
 		return StatusResult{}, err
 	}
-	lines := strings.Split(strings.TrimRight(string(root.stdout), "\n"), "\n")
+	lines := strings.Split(strings.TrimRight(string(root.Stdout), "\n"), "\n")
 	if len(lines) != 3 {
 		return StatusResult{}, &Error{
 			Kind:   domain.ErrorKindMalformedOutput,
@@ -116,7 +117,7 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 	if err != nil {
 		return StatusResult{}, err
 	}
-	if len(submodules.stdout) > 0 {
+	if len(submodules.Stdout) > 0 {
 		return StatusResult{}, &Error{
 			Kind:   domain.ErrorKindUnsupportedRepository,
 			Op:     opStatus,
@@ -129,7 +130,7 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 		return StatusResult{}, err
 	}
 
-	paths, err := parseStatusZ(status.stdout)
+	paths, err := parseStatusZ(status.Stdout)
 	if err != nil {
 		kind := domain.ErrorKindMalformedOutput
 		if errors.Is(err, errUnresolvedConflict) {
@@ -145,69 +146,12 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 	return StatusResult{Paths: paths}, nil
 }
 
-func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (commandResult, error) {
-	result, err := c.runner.run(ctx, dir, args...)
+func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (Result, error) {
+	result, err := c.runner(ctx, Request{Dir: dir, Args: args})
 	if err != nil {
-		if errors.Is(err, errOutputLimited) {
-			return commandResult{}, &Error{
-				Kind:   domain.ErrorKindOutputLimit,
-				Op:     "git " + args[0],
-				Detail: detailBoundedOutputLimit,
-				Err:    err,
-			}
-		}
-		return commandResult{}, classifyCommandError("git "+args[0], dir, result, err)
-	}
-	if len(result.stdout) > c.maxOutput {
-		return commandResult{}, &Error{
-			Kind:   domain.ErrorKindOutputLimit,
-			Op:     "git " + args[0],
-			Detail: detailBoundedOutputLimit,
-		}
+		return Result{}, classifyGitRunError("git "+args[0], result, err)
 	}
 	return result, nil
-}
-
-type commandResult struct {
-	stdout []byte
-	stderr string
-}
-
-type commandRunner interface {
-	run(ctx context.Context, dir string, args ...string) (commandResult, error)
-}
-
-type execRunner struct {
-	maxOutput int
-}
-
-func (r execRunner) run(ctx context.Context, dir string, args ...string) (commandResult, error) {
-	fullArgs := make([]string, 0, len(args)+10)
-	fullArgs = append(fullArgs,
-		"-c", "core.fsmonitor=false",
-		"-c", "core.untrackedCache=false",
-		"-c", "core.preloadIndex=false",
-		"--no-optional-locks",
-		"-C", dir,
-	)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git")
-	cmd.Args = append(cmd.Args, fullArgs...)
-	cmd.Env = gitEnv()
-	cmd.Stdin = nil
-
-	stdout := newBoundedBuffer(r.maxOutput)
-	stderr := newBoundedBuffer(r.maxOutput)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	runErr := cmd.Run()
-	result := commandResult{stdout: append([]byte(nil), stdout.Bytes()...), stderr: sanitizeGitOutput(stderr.String(), dir)}
-	if stdout.limited || stderr.limited {
-		return result, errOutputLimited
-	}
-	return result, runErr
 }
 
 func gitEnv() []string {
@@ -278,7 +222,7 @@ func classifyContextError(op string, err error) *Error {
 	return &Error{Kind: domain.ErrorKindCancelled, Op: op, Detail: "context cancelled", Err: err}
 }
 
-func classifyCommandError(op, dir string, result commandResult, err error) *Error {
+func classifyCommandError(op, stderr string, err error) *Error {
 	if err == nil {
 		return nil
 	}
@@ -291,7 +235,8 @@ func classifyCommandError(op, dir string, result commandResult, err error) *Erro
 	if errors.Is(err, exec.ErrNotFound) {
 		return &Error{Kind: domain.ErrorKindGitUnavailable, Op: op, Detail: "git executable not found", Err: err}
 	}
-	stderr := sanitizeGitOutput(result.stderr, dir)
+	// stderr arrives already sanitized by executeGit; this helper only
+	// classifies it for the public error.
 	if strings.Contains(strings.ToLower(stderr), "not a git repository") {
 		return &Error{Kind: domain.ErrorKindNotRepository, Op: op, Detail: "not a Git work tree", Err: err}
 	}
