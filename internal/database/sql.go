@@ -37,9 +37,11 @@ type Rows interface {
 	Close() error
 }
 
-// OpenPGX is the production SQLFactory: one single-connection session per DSN.
-// The returned Session is lazy — the first Probe or Exec is what dials.
-func OpenPGX(ctx context.Context, dsn DSN) (Session, error) {
+// OpenPGX is the production SQLFactory. The signature matches SQLFactory by
+// contract; the ctx is carried for interface compatibility only, because
+// sql.Open performs no I/O: the session dials lazily on the first Probe or
+// Exec, and every operation thereafter is bounded by the caller's context.
+func OpenPGX(_ context.Context, dsn DSN) (Session, error) {
 	db, err := sql.Open("pgx", dsn.Reveal())
 	if err != nil {
 		return nil, err

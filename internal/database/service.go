@@ -372,6 +372,10 @@ func (s *Starter) waitReady(ctx context.Context, id string, bootstrap Credential
 			cause := fmt.Errorf("container exited with code %d before answering SQL readiness", state.ExitCode)
 			return nil, "", newError(FailureKindNotReady, opReadiness, "container exited before SQL readiness", cause)
 		}
+		if state.Paused {
+			closeSession()
+			return nil, "", newError(FailureKindNotReady, opReadiness, "container is paused and will not answer readiness", nil)
+		}
 		if state.Running && state.NetworkAddress == "" {
 			// The address is assigned at attachment; a running container
 			// without one violates the spec we created, so waiting cannot

@@ -18,12 +18,13 @@ import (
 // validRequest) live in request_test.go; this file adds the service fakes,
 // their clock/gate, and the statement prefixes the suites assert on.
 const (
-	testCatalogPrefix  = "SELECT rolname"
-	testForbiddenTable = "CREATE TABLE public.skewdeploy_forbidden"
-	testForbiddenRole  = "CREATE ROLE skewdeploy_forbidden"
-	testDropProbe      = "DROP TABLE public.skewdeploy_priv_probe"
-	testCreateMigrator = "CREATE ROLE db_migrator"
-	testSuperuserRole  = "postgres"
+	testCatalogPrefix    = "SELECT rolname"
+	testProbeCountPrefix = "SELECT count"
+	testForbiddenTable   = "CREATE TABLE public.skewdeploy_forbidden"
+	testForbiddenRole    = "CREATE ROLE skewdeploy_forbidden"
+	testDropProbe        = "DROP TABLE public.skewdeploy_priv_probe"
+	testCreateMigrator   = "CREATE ROLE db_migrator"
+	testSuperuserRole    = "postgres"
 )
 
 var testNow = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -66,7 +67,7 @@ func (r *fakeRecorder) recorded() []domain.LedgerResource {
 
 // fakeSession is a scripted SQL session. Statements are recorded in order;
 // probe results are consumed from a queue; exec errors and query rows are
-// matched by statement prefix.
+// matched by statement prefix; query errors are injected with queryErr.
 type fakeSession struct {
 	mu         sync.Mutex
 	statements []string
@@ -74,6 +75,7 @@ type fakeSession struct {
 	probeQueue []error // consumed first, one per Probe
 	probeErr   error   // returned once the queue is drained
 	execErr    map[string]error
+	queryErr   map[string]error
 	rows       map[string][][]any
 	closed     bool
 	Events     *[]string
@@ -112,6 +114,11 @@ func (s *fakeSession) Query(_ context.Context, statement string, _ ...any) (data
 	s.statements = append(s.statements, statement)
 	if s.Events != nil {
 		*s.Events = append(*s.Events, "query:"+firstWord(statement))
+	}
+	for prefix, err := range s.queryErr {
+		if strings.HasPrefix(statement, prefix) {
+			return nil, err
+		}
 	}
 	for prefix, rows := range s.rows {
 		if strings.HasPrefix(statement, prefix) {
@@ -233,7 +240,7 @@ func newFakeFactory() *fakeFactory {
 		},
 	}
 	f.byKey[database.RoleAppRuntime+"/"+database.DatabaseName].rows = map[string][][]any{
-		"SELECT count": {{int64(1)}},
+		testProbeCountPrefix: {{int64(1)}},
 	}
 	// The happy-path denials: each forbidden app statement fails with
 	// insufficient_privilege, exactly as the real boundary must.

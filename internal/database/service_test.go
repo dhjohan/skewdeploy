@@ -404,6 +404,37 @@ func TestReadinessFatalAuthFailsFast(t *testing.T) {
 	}
 }
 
+// TestReadinessContainerPaused: a paused (e.g. OOM-frozen) container never
+// answers readiness; the failure is NOT_READY on the next inspection, not a
+// timeout after the whole budget. The container pauses after one refused
+// probe, exactly like the exited-container test drives the exit transition.
+func TestReadinessContainerPaused(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.maintenance().probeErr = errors.New("connection refused")
+	starter, err := database.NewStarter(h.rt, h.rec.record, h.factory.open, database.Options{
+		Now: fixedClock,
+		Wait: func(context.Context) error {
+			h.rt.SetState("skewdeploy-db-"+testRunID, oci.State{Paused: true})
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewStarter = %v, want nil", err)
+	}
+	_, err = starter.Start(h.background(), validRequest())
+	if database.KindOf(err) != database.FailureKindNotReady {
+		t.Fatalf("kind = %q (%v), want NOT_READY", database.KindOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("error = %q, want a paused-container detail", err.Error())
+	}
+	if got := h.maintenance().probeCount(); got != 1 {
+		t.Fatalf("probes = %d, want 1 (the pause is observed at the next inspection)", got)
+	}
+}
+
 // TestStartDeadlineAndCancellation classify the wait's end deterministically
 // through the injected gate.
 func TestStartDeadlineAndCancellation(t *testing.T) {

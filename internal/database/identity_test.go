@@ -8,6 +8,57 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/database"
 )
 
+// TestProbeReadIsVerifiedNotAssumed: the read side of the privilege probe is
+// itself proven, not assumed — a denied read, an empty read, or a broken
+// catalog query is a mismatch, never a pass.
+func TestProbeReadIsVerifiedNotAssumed(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]struct {
+		configure func(*harness)
+		wantKind  database.FailureKind
+	}{
+		"catalog read denied": {
+			configure: func(h *harness) {
+				h.migrator().queryErr = map[string]error{
+					testCatalogPrefix: pgError("42501", "permission denied for function pg_catalog.pg_roles"),
+				}
+			},
+			wantKind: database.FailureKindPrivilegeMismatch,
+		},
+		"probe read denied": {
+			configure: func(h *harness) {
+				h.appRuntime().queryErr = map[string]error{
+					testProbeCountPrefix: pgError("42501", "permission denied for table skewdeploy_priv_probe"),
+				}
+			},
+			wantKind: database.FailureKindPrivilegeMismatch,
+		},
+		"probe read sees no migrator row": {
+			configure: func(h *harness) {
+				h.appRuntime().rows = map[string][][]any{
+					testProbeCountPrefix: {{int64(0)}},
+				}
+			},
+			wantKind: database.FailureKindPrivilegeMismatch,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			tc.configure(h)
+			svc, err := h.starter.Start(h.background(), validRequest())
+			if svc != nil {
+				t.Fatalf("service = %+v, want nil", svc)
+			}
+			if database.KindOf(err) != tc.wantKind {
+				t.Fatalf("kind = %q (%v), want %q", database.KindOf(err), err, tc.wantKind)
+			}
+		})
+	}
+}
+
 // Identity-focused failure classifications, driven end-to-end through Start.
 // Catalog disagreement is PRIVILEGE_MISMATCH; SQL failures during setup or
 // probing are ROLE_SETUP_FAILED; a forbidden operation that succeeds is a
@@ -97,7 +148,7 @@ func TestIdentityVerificationClassifications(t *testing.T) {
 		"app cannot read the probe table": {
 			configure: func(h *harness) {
 				h.appRuntime().execErr = map[string]error{"INSERT INTO": errSentinel}
-				h.appRuntime().rows = map[string][][]any{"SELECT count": {}}
+				h.appRuntime().rows = map[string][][]any{testProbeCountPrefix: {}}
 			},
 			wantKind: database.FailureKindPrivilegeMismatch,
 		},

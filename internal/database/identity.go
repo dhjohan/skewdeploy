@@ -177,7 +177,9 @@ func verifyPrivilegeProbe(ctx context.Context, migrator, app Session) error {
 		return mismatchErr("the migrator could not insert into the probe table", err)
 	}
 
-	// App DML must work.
+	// App DML must work; the read must also observe the migrator's row, so a
+	// silently empty read (wrong schema, wrong role) is still a mismatch. count
+	// itself carries no information beyond that.
 	countRows, err := app.Query(ctx, stmtProbeCount)
 	if err != nil {
 		return mismatchErr("the application role could not read the probe table", err)
@@ -185,6 +187,9 @@ func verifyPrivilegeProbe(ctx context.Context, migrator, app Session) error {
 	var count int
 	if err := scanSingleRow(countRows, &count); err != nil {
 		return mismatchErr("the application role could not read the probe table", err)
+	}
+	if count < 1 {
+		return mismatchErr("the application role read an empty probe table", nil)
 	}
 	if err := app.Exec(ctx, stmtProbeInsert, probeID+1, probeNote); err != nil {
 		return mismatchErr("the application role could not insert into the probe table", err)
