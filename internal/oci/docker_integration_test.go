@@ -192,9 +192,13 @@ func TestInternalBridgeHostConnectivityIntegration(t *testing.T) {
 	rt := requireDockerRuntime(t)
 	ctx := testBackground
 
+	// Fixture names must be unique across every package in the real-Docker
+	// step: go test runs those packages concurrently against one daemon, so a
+	// name shared with another fixture fails at creation ("network ... already
+	// exists") instead of probing anything.
 	const (
-		networkName   = "skewdeploy-itest-bridge"
-		containerName = "skewdeploy-itest-bridge-listener"
+		networkName   = "skewdeploy-itest-hostdial-net"
+		containerName = "skewdeploy-itest-hostdial"
 		listenPort    = "5432"
 	)
 	network, err := rt.CreateNetwork(ctx, networkName, oci.NetworkOptions{
