@@ -48,8 +48,16 @@ jobs:
       - name: OCI integration tests (real Docker)
         run: go test ./internal/oci ./internal/sandbox ./internal/execution -run Integration -count=1 -timeout 10m
 
+      # The daemon-backed packages contend for one Docker daemon under
+      # -count=5: the executor's bounded final inspect lost that race twice
+      # (run 49687177225 on main, and the first attempt of run 49713776523,
+      # both in TestExecutionHardenedCommandsIntegration). They run
+      # serialized; every other package keeps the default parallelism.
       - name: Repeated core tests
-        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run ./internal/oci ./internal/sandbox ./internal/execution ./internal/database -count=5
+        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run ./internal/database -count=5
+
+      - name: Repeated Docker-backed tests
+        run: go test ./internal/oci ./internal/sandbox ./internal/execution -count=5 -p 1
 
       - name: Race tests
         run: go test ./... -race -count=1 -skip Integration

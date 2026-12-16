@@ -223,6 +223,19 @@ live registry. Two design points:
   resolved at runtime and pinned by the adapter — no hardcoded digest
   to go stale.
 
+## As-built: daemon-backed repeated core serialized (M5 B1 follow-up)
+
+The repeated-core step ran the pure packages and the three daemon-backed
+packages concurrently; under `-count=5` they saturated one daemon, and
+`TestExecutionHardenedCommandsIntegration` lost its final bounded inspect
+(`integration_test.go:182`, `Kind:INSPECT_FAILED` then, in the earlier flake,
+`Kind:TIMEOUT`) in two independent runs — `49687177225` (pre-M5) and the first
+attempt of `49713776523`. The repeated-core step now keeps the pure packages
+in parallel and runs the three daemon-backed packages
+(`internal/oci`, `internal/sandbox`, `internal/execution`) serialized with
+`-p 1` in their own step. Coverage is identical — no test was removed, no
+count was lowered, no retry was added — only the schedule changed.
+
 ## As-built: trusted-service path extensions (M5 B1)
 
 The per-run PostgreSQL service (ADR 0013) needs three things the sandbox
