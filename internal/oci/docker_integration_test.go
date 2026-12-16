@@ -3,6 +3,8 @@ package oci_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -170,6 +172,111 @@ func errChain(err error) string {
 		parts = append(parts, msg)
 	}
 	return strings.Join(parts, " <- ")
+}
+
+// probeGreeting is what the listener container sends on the connection. The
+// probe asserts the exact bytes arrive host-side, so the check proves a
+// container-to-host payload flowed over the internal bridge, not just that a
+// SYN was answered.
+const probeGreeting = "skewdeploy-bridge-probe"
+
+// TestInternalBridgeHostConnectivityIntegration is ADR 0013's transport probe.
+// It creates an internal (no-egress) bridge, starts a listener container
+// attached to it, reads the container's address from Inspect, and dials that
+// address directly from this host process — the exact reachability M5's
+// pgx transport depends on. No port is published. If this fails on Linux CI,
+// the ADR's provisional transport decision is disproved and must be amended
+// before the database service is written; publishing a host port is not the
+// fallback.
+func TestInternalBridgeHostConnectivityIntegration(t *testing.T) {
+	rt := requireDockerRuntime(t)
+	ctx := testBackground
+
+	const (
+		networkName   = "skewdeploy-itest-bridge"
+		containerName = "skewdeploy-itest-bridge-listener"
+		listenPort    = "5432"
+	)
+	network, err := rt.CreateNetwork(ctx, networkName, oci.NetworkOptions{
+		Internal: true,
+		Labels:   map[string]string{"skewdeploy.role": "integration-fixture"},
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork = %v, want nil; chain: %s", err, errChain(err))
+	}
+	if !network.Internal {
+		t.Fatalf("network = %+v, want the internal no-egress bridge", network)
+	}
+	// Registered before the container cleanup, so it runs after it: Docker
+	// refuses to remove a network that still has a container attached.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+		defer cancel()
+		_ = rt.RemoveNetwork(cleanupCtx, network.ID)
+	})
+
+	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", integrationPlatform)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil; chain: %s", err, errChain(err))
+	}
+	c, err := rt.Create(ctx, oci.ContainerSpec{
+		Image:             resolved.Reference,
+		Name:              containerName,
+		Command:           []string{"sh", "-c", "printf '" + probeGreeting + "' | nc -l -p " + listenPort},
+		Network:           oci.NetworkBridge,
+		NetworkAttachment: networkName,
+	})
+	if err != nil {
+		t.Fatalf("Create = %v, want nil; chain: %s", err, errChain(err))
+	}
+	removeOnCleanup(t, rt, c.ID)
+	if err := rt.Start(ctx, c.ID); err != nil {
+		t.Fatalf("Start = %v, want nil; chain: %s", err, errChain(err))
+	}
+
+	state := inspectUntil(t, rt, c.ID, func(s oci.State) bool {
+		return s.Running && s.NetworkAddress != ""
+	})
+	address := net.JoinHostPort(state.NetworkAddress, listenPort)
+	conn := dialUntil(t, address)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline = %v, want nil", err)
+	}
+	buf := make([]byte, len(probeGreeting))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("reading the probe greeting from %s = %v, want the container payload host-side; chain: %s",
+			address, err, errChain(err))
+	}
+	if string(buf) != probeGreeting {
+		t.Fatalf("greeting = %q, want %q", buf, probeGreeting)
+	}
+}
+
+// dialUntil retries a host-side TCP dial on a ticker until it connects or the
+// bounded context expires. Retries are expected: the listener needs a moment
+// after the container reports running.
+func dialUntil(t *testing.T, address string) net.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		dialer := net.Dialer{Timeout: 2 * time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err == nil {
+			return conn
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out dialing %s from the host: %v (last error: %v)", address, ctx.Err(), lastErr)
+		case <-ticker.C:
+		}
+	}
 }
 
 // TestDockerImageNotFoundIntegration: resolving a reference that does not
