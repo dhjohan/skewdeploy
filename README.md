@@ -191,6 +191,21 @@ unprivileged UID by in-container exit codes, and the compile-time
 invariants are mutation-tested. The contract is recorded in
 [`docs/adr/0011-hardened-sandbox.md`](./docs/adr/0011-hardened-sandbox.md).
 
+The M4 controlled execution is in
+[`internal/execution`](./internal/execution): `Execute` compiles the
+hardened spec through the sandbox policy, records the ledger entry
+before the container exists, supervises the workload under a required
+bounded timeout, and returns an evidence record — observed exit code,
+bounded redacted failure, never command text — classified by the ADR-6
+outcome precedence (`ResolveOutcome`) as an executable contract.
+Infrastructure failure is data: once execution is attempted, every
+ending returns evidence with a classified outcome and never a verdict,
+and silence resolves to `INFRASTRUCTURE_ERROR`, never success. The
+executor stops the workload on a detached bounded context but never
+removes; verified removal stays with the run-close sweep. The contract,
+composition proofs, and real-Docker gate are recorded in
+[`docs/adr/0012-controlled-execution.md`](./docs/adr/0012-controlled-execution.md).
+
 ## Roadmap summary
 
 | Milestone | Outcome |

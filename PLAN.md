@@ -63,7 +63,7 @@ Each milestone ends green on the full verification matrix (§9) before the next 
 | M1 | Durable run state | store, record + state machine, ledger, lease/heartbeat, `Run.Close`, artifacts | crash-reconcile, path-escape, transition, and `-race` heartbeat tests |
 | M2 | OCI runtime | `Runtime` + Docker adapter, readiness, frozen failure kinds, digest+platform verification | fake suite + real Docker lifecycle/OOM/not-found tests — **gate closed** (PRs #29–#33, ADR 0010) |
 | M3 | Hardened sandbox | `SandboxSpec` compile, policy validation, per-run internal network, ledger discipline | mutation-tested escape invariants — **gate closed** (PRs #35–#38, ADR 0011) |
-| M4 | Controlled execution | supervised command, outcome precedence, bounded evidence, no-verdict records | fake-runtime outcome/cleanup matrix + real Docker hardened command |
+| M4 | Controlled execution | supervised command, outcome precedence, bounded evidence, no-verdict records | fake-runtime outcome/cleanup matrix + real Docker hardened command — **gate closed** (PRs #41–#46, ADR 0012) |
 | M5 | DB service | per-run Postgres, roles, tmpfs PGDATA, digest pin, readiness, cleanup | real Docker: identity, hardening, no ports, credentials isolated |
 | M6a | Migration engine | SQL discovery/order/apply, lexer, tracking table, drift | splitter unit suite + real Docker apply/re-apply/drift/rollback |
 | M6b | Matrix runner | server-admin surface (roles, freeze, template, clones) in `internal/database`; cells from policy; per-cell evidence; verdict synthesis; fault-injection gate | no fault (Docker down, pull fail, DB fail, migration fail, timeout, cancel, evidence loss, missing cell) can emit PASS; peak-clone memory profile holds inside the spec bound |
@@ -180,6 +180,32 @@ escape suite proves no egress by default, peer-only traffic on the
 internal bridge, no daemon socket inside the workload, read-only
 rootfs, and unprivileged UID — each by an in-container exit code, since
 the runtime has no log surface — on Linux CI.
+
+The M4 controlled execution landed (`internal/execution`, ADR 0012; PRs
+#41–#46): the evidence contract (`domain.ExecutionEvidence`,
+`skewdeploy.execution.v1`) records one supervised command with its
+observed exit code, bounded redacted failure, and no command text;
+`ResolveOutcome` makes the ADR-6 precedence — heartbeat-lost >
+cancelled > timed-out > nonzero-exit > infrastructure-error >
+completed — a total function, so zero signal resolves to
+`INFRASTRUCTURE_ERROR` and an infrastructure accident can never be read
+as a workload result. `Execute` compiles the spec through
+`sandbox.Compile` itself, requires a recorder (the ledger entry is
+written before creation), requires a positive timeout, polls through an
+injected gate, stops the workload on a detached bounded context, and
+never removes — verified removal stays with `Manager.Close`. Step B1
+proved the caller-side composition: the heartbeat handshake, a
+test-local lease-loss gate, three deterministic composition proofs, and
+one real-Docker gate supervising hardened commands through
+`COMPLETED`/0, `NONZERO_EXIT`/17, and `TIMED_OUT`, then proving verified
+removal through a single `Manager.Close`. The M4 gate is closed: the
+fake-runtime outcome/cleanup matrix and the real-Docker hardened
+command pass on Linux CI. The follow-up work removed unused B1
+scaffolding (#43), fixed the source-level path truncation that could
+hide a migration behind unrelated paths (#44), consolidated the two Git
+process executors into one (#45), and deleted unused convenience
+surfaces (#46). The blocking run-command CLI surface stays deferred to
+M9 per ADR 0012.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,
