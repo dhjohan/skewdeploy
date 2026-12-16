@@ -19,15 +19,15 @@ const (
 )
 
 type fakeRunner struct {
-	results map[string]commandResult
+	results map[string]Result
 	errs    map[string]error
 }
 
-func (f *fakeRunner) run(ctx context.Context, _ string, args ...string) (commandResult, error) {
+func (f *fakeRunner) run(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
-		return commandResult{}, err
+		return Result{}, err
 	}
-	key := args[0]
+	key := req.Args[0]
 	result := f.results[key]
 	if err := f.errs[key]; err != nil {
 		return result, err
@@ -35,22 +35,22 @@ func (f *fakeRunner) run(ctx context.Context, _ string, args ...string) (command
 	return result, nil
 }
 
-func newTestClient(runner commandRunner, maxOutput int) *GitClient {
-	return &GitClient{runner: runner, maxOutput: maxOutput}
+func newTestClient(runner *fakeRunner) *GitClient {
+	return &GitClient{runner: runner.run}
 }
 
-func revParseResult() commandResult {
-	return commandResult{stdout: []byte("false\ntrue\n/repo\n")}
+func revParseResult() Result {
+	return Result{Stdout: []byte("false\ntrue\n/repo\n")}
 }
 
-func statusResult(records ...string) commandResult {
-	return commandResult{stdout: []byte(strings.Join(records, "\x00") + "\x00")}
+func statusResult(records ...string) Result {
+	return Result{Stdout: []byte(strings.Join(records, "\x00") + "\x00")}
 }
 
 func TestGitClientStatusParsesChangesAndRenames(t *testing.T) {
 	t.Parallel()
 
-	runner := &fakeRunner{results: map[string]commandResult{
+	runner := &fakeRunner{results: map[string]Result{
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus: statusResult(
@@ -60,7 +60,7 @@ func TestGitClientStatusParsesChangesAndRenames(t *testing.T) {
 			"? README.md",
 		),
 	}}
-	client := newTestClient(runner, DefaultMaxOutput)
+	client := newTestClient(runner)
 
 	result, err := client.Status(context.Background(), ".")
 	if err != nil {
@@ -87,24 +87,24 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 	}{
 		{
 			name: "bare repository",
-			runner: &fakeRunner{results: map[string]commandResult{
-				cmdRevParse: {stdout: []byte("true\ntrue\n/repo\n")},
+			runner: &fakeRunner{results: map[string]Result{
+				cmdRevParse: {Stdout: []byte("true\ntrue\n/repo\n")},
 			}},
 			kind: domain.ErrorKindUnsupportedRepository,
 		},
 		{
 			name: "not a repository",
 			runner: &fakeRunner{
-				results: map[string]commandResult{cmdRevParse: {stderr: "fatal: not a git repository"}},
+				results: map[string]Result{cmdRevParse: {Stderr: "fatal: not a git repository"}},
 				errs:    map[string]error{cmdRevParse: errors.New("exit status 128")},
 			},
 			kind: domain.ErrorKindNotRepository,
 		},
 		{
 			name: "gitmodules unsupported",
-			runner: &fakeRunner{results: map[string]commandResult{
+			runner: &fakeRunner{results: map[string]Result{
 				cmdRevParse: revParseResult(),
-				cmdLsFiles:  {stdout: []byte(".gitmodules\x00")},
+				cmdLsFiles:  {Stdout: []byte(".gitmodules\x00")},
 			}},
 			kind: domain.ErrorKindUnsupportedRepository,
 		},
@@ -113,7 +113,7 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			client := newTestClient(tc.runner, DefaultMaxOutput)
+			client := newTestClient(tc.runner)
 			_, err := client.Status(context.Background(), ".")
 			var sourceErr *Error
 			if !errors.As(err, &sourceErr) {
@@ -129,33 +129,36 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 func TestGitClientClassifiesUnresolvedConflictMalformedAndLimit(t *testing.T) {
 	t.Parallel()
 
-	conflict := newTestClient(&fakeRunner{results: map[string]commandResult{
+	conflict := newTestClient(&fakeRunner{results: map[string]Result{
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus:   statusResult("u UU N... 100644 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 conflict.sql"),
-	}}, DefaultMaxOutput)
+	}})
 	_, err := conflict.Status(context.Background(), ".")
 	var conflictErr *Error
 	if !errors.As(err, &conflictErr) || conflictErr.Kind != domain.ErrorKindUnresolvedConflict {
 		t.Fatalf("conflict Kind = %v, want %q", err, domain.ErrorKindUnresolvedConflict)
 	}
 
-	malformed := newTestClient(&fakeRunner{results: map[string]commandResult{
+	malformed := newTestClient(&fakeRunner{results: map[string]Result{
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus:   statusResult("1 A."),
-	}}, DefaultMaxOutput)
+	}})
 	_, err = malformed.Status(context.Background(), ".")
 	var malformedErr *Error
 	if !errors.As(err, &malformedErr) || malformedErr.Kind != domain.ErrorKindMalformedOutput {
 		t.Fatalf("malformed Kind = %v, want %q", err, domain.ErrorKindMalformedOutput)
 	}
 
-	limited := newTestClient(&fakeRunner{results: map[string]commandResult{
-		cmdRevParse: revParseResult(),
-		cmdLsFiles:  {},
-		cmdStatus:   {stdout: []byte(strings.Repeat("x", 2048))},
-	}}, 1024)
+	limited := newTestClient(&fakeRunner{
+		results: map[string]Result{
+			cmdRevParse: revParseResult(),
+			cmdLsFiles:  {},
+			cmdStatus:   {Stdout: []byte(strings.Repeat("x", 2048))},
+		},
+		errs: map[string]error{cmdStatus: errOutputLimited},
+	})
 	_, err = limited.Status(context.Background(), ".")
 	var limitedErr *Error
 	if !errors.As(err, &limitedErr) || limitedErr.Kind != domain.ErrorKindOutputLimit {
@@ -175,11 +178,11 @@ func TestGitClientStatusDoesNotTruncatePaths(t *testing.T) {
 		records = append(records, fmt.Sprintf("? src/file-%04d.go", i))
 	}
 	records = append(records, "? "+unitMigrationPath)
-	client := newTestClient(&fakeRunner{results: map[string]commandResult{
+	client := newTestClient(&fakeRunner{results: map[string]Result{
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
 		cmdStatus:   statusResult(records...),
-	}}, DefaultMaxOutput)
+	}})
 
 	result, err := client.Status(context.Background(), ".")
 	if err != nil {
@@ -210,5 +213,20 @@ func TestParseStatusZRejectsUnknownRecords(t *testing.T) {
 
 	if _, err := parseStatusZ([]byte("x weird\x00")); err == nil {
 		t.Fatalf("parseStatusZ accepted unknown record")
+	}
+}
+
+// TestBoundedBufferReportsOverflow pins the sole executor's output bound:
+// the buffer retains exactly the limit and reports overflow instead of
+// allowing an unbounded allocation.
+func TestBoundedBufferReportsOverflow(t *testing.T) {
+	t.Parallel()
+
+	buf := newBoundedBuffer(4)
+	if _, err := buf.Write([]byte("12345")); !errors.Is(err, errOutputLimited) {
+		t.Fatalf("Write overflow err = %v, want %v", err, errOutputLimited)
+	}
+	if got := buf.String(); got != "1234" {
+		t.Fatalf("buffer = %q, want exactly %q", got, "1234")
 	}
 }
