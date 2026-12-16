@@ -49,7 +49,7 @@ jobs:
         run: go test ./internal/oci ./internal/sandbox ./internal/execution -run Integration -count=1 -timeout 10m
 
       - name: Repeated core tests
-        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run ./internal/oci ./internal/sandbox ./internal/execution -count=5
+        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run ./internal/oci ./internal/sandbox ./internal/execution ./internal/database -count=5
 
       - name: Race tests
         run: go test ./... -race -count=1 -skip Integration

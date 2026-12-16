@@ -24,6 +24,7 @@ const (
 	pkgRun       = "internal/run"
 	pkgSandbox   = "internal/sandbox"
 	pkgExecution = "internal/execution"
+	pkgDatabase  = "internal/database"
 )
 
 // skipDockerDaemon is the environment-prerequisite reason the real-Docker
@@ -206,6 +207,11 @@ func TestLayeringDirection(t *testing.T) {
 		// the injected Recorder seam. It may not import run: heartbeat
 		// and lease composition belong to callers, not the executor.
 		pkgExecution: {pkgDomain: true, pkgOCI: true, pkgRedact: true, pkgSandbox: true},
+		// The trusted per-run database service (ADR 0013): it composes the
+		// runtime contract, the run vocabulary, and redaction, and records
+		// through an injected Recorder. It may not import run or runstore:
+		// lease composition and verified removal stay with callers.
+		pkgDatabase: {pkgDomain: true, pkgOCI: true, pkgRedact: true},
 	}
 
 	// testOnly holds composition edges that external tests need and
