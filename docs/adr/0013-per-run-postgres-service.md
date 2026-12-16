@@ -5,9 +5,9 @@
 Accepted (M5). Defines the trusted database service: one PostgreSQL
 server per run, its network, its identities, its credentials, its
 readiness contract, and its cleanup boundary. The transport decision
-(host-to-container IP, no published ports) is provisional on the B1
-connectivity probe described below; a disproof amends this ADR before
-the service is implemented.
+(host-to-container IP, no published ports) is **confirmed** by the B1
+connectivity probe (see "As-built: the B1 transport probe" below); it
+is no longer provisional.
 
 ## Context
 
@@ -104,7 +104,7 @@ internal bridge, start a listener container, inspect its address, dial
 it from the test process, and prove the dial succeeds and the peer is
 the container. If that probe fails on Linux CI, this ADR is amended
 before the service is written. The fallback is **not** a silent port
-publish.
+publish. **Confirmed** — see "As-built: the B1 transport probe" below.
 
 Docker Desktop is explicitly out of scope for M5: its daemon runs in a
 VM, container IPs are not host addresses, and the supported execution
@@ -247,6 +247,36 @@ No migrations, seeding, template freezing, or cloning (M6b); no matrix
 cells or verdicts; no CLI surface; no durable DSNs; no application
 workloads. The service returns a usable peer and says nothing about
 whether any schema is compatible with anything.
+
+## As-built: the B1 transport probe
+
+`TestInternalBridgeHostConnectivityIntegration`
+(`internal/oci/docker_integration_test.go`) creates an internal bridge,
+starts an `alpine:3.23` listener container attached to it, reads the
+container's address from `Inspect`, and dials it from the host process.
+The test asserts the network reports `internal: true`, the state reports
+an address on exactly one attachment, the TCP dial succeeds, and the
+container's greeting arrives intact over that connection. No port is
+published, in the spec or on the wire.
+
+The probe's first CI appearance failed for an unrelated reason: its
+fixture network shared the name `skewdeploy-itest-bridge` with the
+sandbox integration fixture, so the internal/oci package lost the create
+race in the shared real-Docker daemon (run `49709456250`, `main`). Fixture
+names are namespaced per package since the as-built fix (#50), and the
+comment next to the names records the rule.
+
+Transport result: **confirmed** (run `49713776523` on
+`fix/m5-probe-fixture-name`: `Verify` → `OCI integration tests (real
+Docker)` → `ok	github.com/dhjohan/skewdeploy/internal/oci	21.184s`; the
+same probe ran five times in `Repeated core tests`,
+`ok	github.com/dhjohan/skewdeploy/internal/oci	97.639s`). A Linux host dials
+a container IP on an internal bridge with no published port; the assumption the
+DSN composition rests on holds on CI hardware. The probe remains a permanent
+regression gate: a future daemon or platform change that breaks
+host-to-container dialing fails CI before any migration result depends on it.
+Not covered by this result: the `pgx` handshake against the real server
+(B3's real-Docker gate) and non-Linux hosts (out of scope for M5).
 
 ## Rejected alternatives
 
