@@ -17,14 +17,20 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/redact"
 )
 
-// Stable operation names for classified failures. Operations arrive with the
-// implementation step that performs them; only the contract operations exist
-// now.
+// Stable operation names for classified failures.
 const (
 	opBase       = "database"
 	opValidate   = "database validate-request"
 	opCredential = "database generate-credential"
 	opDSN        = "database build-dsn"
+	opStart      = "database start"
+	opRecord     = "database record-resource"
+	opNetwork    = "database create-network"
+	opContainer  = "database create-container"
+	opReadiness  = "database readiness"
+	opRoles      = "database setup-roles"
+	opVerify     = "database verify-privileges"
+	opStop       = "database stop-container"
 )
 
 // FailureKind is the database service's own failure vocabulary. It is

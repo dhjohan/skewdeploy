@@ -123,6 +123,17 @@ func BuildDSN(role string, password Credential, host, database string) (DSN, err
 	if err := validateDatabase(database); err != nil {
 		return DSN{}, err
 	}
+	return composeDSN(role, password, host, database)
+}
+
+// composeDSN builds the wire form without the public database restriction. The
+// bootstrap session needs the maintenance database, which the public contract
+// never exposes; its callers pass only constant database names, and the result
+// never leaves the package.
+func composeDSN(role string, password Credential, host, database string) (DSN, error) {
+	if err := validateDatabaseShape(database); err != nil {
+		return DSN{}, err
+	}
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return DSN{}, newError(FailureKindInvalidRequest, opDSN, "database host is not an IP address", nil)
@@ -160,6 +171,22 @@ func validateRole(role string) error {
 func validateDatabase(database string) error {
 	if database != DatabaseName {
 		return newError(FailureKindInvalidRequest, opDSN, "database name is not the service database", nil)
+	}
+	return nil
+}
+
+// validateDatabaseShape bounds one database name entering the internal wire
+// form: a short identifier that cannot smuggle URL structure.
+func validateDatabaseShape(database string) error {
+	if database == "" || len(database) > 64 {
+		return newError(FailureKindInvalidRequest, opDSN, "database name is out of bounds", nil)
+	}
+	for _, ch := range database {
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '_':
+		default:
+			return newError(FailureKindInvalidRequest, opDSN, "database name is malformed", nil)
+		}
 	}
 	return nil
 }

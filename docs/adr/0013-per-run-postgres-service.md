@@ -278,6 +278,65 @@ host-to-container dialing fails CI before any migration result depends on it.
 Not covered by this result: the `pgx` handshake against the real server
 (B3's real-Docker gate) and non-Linux hosts (out of scope for M5).
 
+## As-built: the service implementation (B2)
+
+`internal/database` now implements `Start` per the 11-step order above:
+validate → generate three credentials → pull the digest-pinned image →
+record `network:` then `container:` (depending on the network) before
+creating them → internal bridge → container → readiness → roles and grants →
+catalog + privilege verification → non-secret `ServiceInfo` plus the two
+DSNs. A failure after start stops the container with a bounded detached
+context and never removes anything; no partial `Service` is ever returned,
+and no error carries statement text or a credential (proven by extracting
+the interpolated passwords from the recorded DDL in tests). SQL runs through
+`database/sql` with `pgx/v5` stdlib behind a small `Session` seam, so every
+path above is unit-verified against fakes; **no real-Postgres evidence
+exists yet — that is B3's gate**.
+
+Decisions the contract left open, resolved here:
+
+- **Maintenance database.** The bootstrap superuser connects only to the
+  `postgres` maintenance database, created out of band by one unexported DSN
+  constructor; public `BuildDSN` still admits only `db_seed_stage`, so no new
+  public DSN surface appeared. Grants run in the *migrator* session (it owns
+  the run database and may alter its own default privileges), and
+  `REVOKE CONNECT ON DATABASE postgres FROM PUBLIC` — the only effective way
+  to deny a role access it holds via `PUBLIC` — keeps `app_runtime` out of the
+  maintenance database.
+- **Container posture (unverified until B3).** Image-default user and the
+  daemon's default capability set, read-only rootfs, `no-new-privileges`, two
+  root-owned tmpfs mounts (`PGDATA`, `/var/run/postgresql`) chowned by the
+  entrypoint, no binds, no published ports. This trusts the official
+  entrypoint to drop privileges itself, which needs `CHOWN`/`SETUID`/`SETGID`.
+  If B3 proves the entrypoint needs more (a writable path, a capability), the
+  spec changes with that evidence and `CapAdd` is added only then.
+- **Credential delivery.** Only the bootstrap password enters the container,
+  via `POSTGRES_PASSWORD` env; it is therefore visible in `docker inspect` to
+  anyone with socket access, which is this design's existing trust boundary.
+  The migrator and app_runtime credentials never enter the container config.
+  A tmpfs secret file was considered and rejected: a tmpfs is an empty
+  directory at start, the runtime contract has no file-injection surface, and
+  bind-mounting a host directory would put the credential on host storage
+  *and* a host path in the inspect output. Removing it from `docker inspect`
+  altogether needs an ADR 0010 amendment and is out of scope.
+- **Readiness.** `SELECT 1` as the superuser on the maintenance database,
+  probed on the injected poll gate with a 5s per-attempt bound. A transport
+  failure or `57P03` retries; `28P01`/`28000`/`3D000` fail fast (`NOT_READY`);
+  an exited container is `NOT_READY`, a deadline is `TIMEOUT`, a cancel is
+  `CANCELLED`. A running container with no attributable address fails fast —
+  the address is assigned at attachment, so its absence is a spec violation,
+  not a race — and no DSN is ever composed from an empty address.
+- **Bootstrap retention.** `Service` keeps the bootstrap DSN in an unexported
+  field with **no accessor**, so M6b's server-admin surface has a path to
+  superuser access without M5 exposing a third DSN. Rendering is redacted by
+  explicit `String`/`GoString` on `Service` because `fmt` cannot invoke a
+  DSN's redaction on unexported fields reached by reflection; a test pins
+  every rendering path.
+- **Dependency.** `github.com/jackc/pgx/v5 v5.13.0` (MIT), pinned exactly;
+  transitives are `pgconn`, `pgpassfile`, `pgservicefile`, `puddle/v2`,
+  `golang.org/x/sync`, `golang.org/x/text`. `govulncheck` reports no reachable
+  vulnerabilities.
+
 ## Rejected alternatives
 
 - **Publishing a host port.** It is the simplest transport and the
