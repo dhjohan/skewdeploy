@@ -229,6 +229,12 @@ func TestLayeringDirection(t *testing.T) {
 		// public manager API as its caller. Production execution code
 		// stays forbidden from importing run.
 		pkgExecution: {pkgRun: true},
+		// internal/database's real-Docker integration test drives the public
+		// manager API as its caller (verified close over the runtime
+		// verifier). Production database code stays forbidden from importing
+		// run or runstore: lease composition and verified removal stay with
+		// callers.
+		pkgDatabase: {pkgRun: true},
 	}
 
 	files := loadSources(t)
@@ -308,6 +314,9 @@ func TestSkipsAreJustified(t *testing.T) {
 			skipDockerDaemon,
 		},
 		"internal/execution/integration_test.go": {
+			skipDockerDaemon,
+		},
+		"internal/database/integration_test.go": {
 			skipDockerDaemon,
 		},
 	}
