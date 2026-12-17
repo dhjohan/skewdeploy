@@ -182,8 +182,14 @@ func TestDatabaseServiceRealPostgresIntegration(t *testing.T) {
 	if info.ContainerName != names.Container || info.NetworkName != names.Network {
 		t.Fatalf("info names = %q/%q, want %q/%q", info.ContainerName, info.NetworkName, names.Container, names.Network)
 	}
-	if !strings.HasPrefix(info.Image.Reference, itestPostgresImage+"@sha256:") {
-		t.Fatalf("image = %q, want the digest-pinned %s reference", info.Image.Reference, itestPostgresImage)
+	// The resolver pins the pure name@digest form (no tag), per the
+	// digest-resolution procedure in the runtime contract.
+	if !strings.HasPrefix(info.Image.Reference, "docker.io/library/postgres@sha256:") {
+		t.Fatalf("image = %q, want the digest-pinned postgres reference", info.Image.Reference)
+	}
+	if !strings.HasPrefix(info.Image.Digest, "sha256:") ||
+		!strings.Contains(info.Image.Reference, "@"+info.Image.Digest) {
+		t.Fatalf("image = %q / digest %q, want reference carrying the resolved digest", info.Image.Reference, info.Image.Digest)
 	}
 	if info.MemoryLimitBytes != validBudget().ContainerLimitBytes ||
 		info.PGDataTmpfsBytes != validBudget().PGDataTmpfsBytes {
