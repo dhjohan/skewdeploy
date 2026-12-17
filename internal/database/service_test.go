@@ -68,6 +68,7 @@ func TestStartHappyPath(t *testing.T) {
 		testCreateMigrator,
 		"CREATE ROLE app_runtime",
 		"CREATE DATABASE db_seed_stage",
+		"REVOKE CONNECT ON DATABASE postgres FROM PUBLIC",
 	}
 	assertStatementPrefixes(t, h.maintenance(), wantMaintenance)
 

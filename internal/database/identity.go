@@ -85,6 +85,7 @@ func bootstrapIdentities(ctx context.Context, s Session, migrator, app Credentia
 		{fmt.Sprintf(stmtCreateMigratorRole, migrator.Reveal()), "creating the migrator role failed"},
 		{fmt.Sprintf(stmtCreateAppRole, app.Reveal()), "creating the application role failed"},
 		{stmtCreateDatabase, "creating the run database failed"},
+		{stmtRevokeMaintenance, "locking the maintenance database failed"},
 	} {
 		if err := s.Exec(ctx, st.statement); err != nil {
 			return roleSetupErr(st.detail, err)
