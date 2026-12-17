@@ -275,8 +275,8 @@ a container IP on an internal bridge with no published port; the assumption the
 DSN composition rests on holds on CI hardware. The probe remains a permanent
 regression gate: a future daemon or platform change that breaks
 host-to-container dialing fails CI before any migration result depends on it.
-Not covered by this result: the `pgx` handshake against the real server
-(B3's real-Docker gate) and non-Linux hosts (out of scope for M5).
+The `pgx` handshake against the real server is now covered by B3's
+real-Docker gate below; non-Linux hosts remain out of scope for M5.
 
 ## As-built: the service implementation (B2)
 
@@ -289,9 +289,9 @@ DSNs. A failure after start stops the container with a bounded detached
 context and never removes anything; no partial `Service` is ever returned,
 and no error carries statement text or a credential (proven by extracting
 the interpolated passwords from the recorded DDL in tests). SQL runs through
-`database/sql` with `pgx/v5` stdlib behind a small `Session` seam, so every
-path above is unit-verified against fakes; **no real-Postgres evidence
-exists yet — that is B3's gate**.
+`database/sql` with `pgx/v5` stdlib behind a small `Session` seam. Unit
+tests cover every path against fakes; the real-PostgreSQL evidence is recorded
+in "As-built: the real-Docker gate (B3)" below.
 
 Decisions the contract left open, resolved here:
 
@@ -303,13 +303,12 @@ Decisions the contract left open, resolved here:
   `REVOKE CONNECT ON DATABASE postgres FROM PUBLIC` — the only effective way
   to deny a role access it holds via `PUBLIC` — keeps `app_runtime` out of the
   maintenance database.
-- **Container posture (unverified until B3).** Image-default user and the
-  daemon's default capability set, read-only rootfs, `no-new-privileges`, two
+- **Container posture (verified on Linux CI by B3).** Image-default user and
+  the daemon's default capability set, read-only rootfs, `no-new-privileges`, two
   root-owned tmpfs mounts (`PGDATA`, `/var/run/postgresql`) chowned by the
-  entrypoint, no binds, no published ports. This trusts the official
-  entrypoint to drop privileges itself, which needs `CHOWN`/`SETUID`/`SETGID`.
-  If B3 proves the entrypoint needs more (a writable path, a capability), the
-  spec changes with that evidence and `CapAdd` is added only then.
+  entrypoint, no binds, no published ports. The real image starts and serves
+  under exactly this posture (see "As-built: the real-Docker gate (B3)"): no
+  spec change, no `CapAdd`, no writable path beyond the two tmpfs mounts.
 - **Credential delivery.** Only the bootstrap password enters the container,
   via `POSTGRES_PASSWORD` env; it is therefore visible in `docker inspect` to
   anyone with socket access, which is this design's existing trust boundary.
@@ -336,6 +335,68 @@ Decisions the contract left open, resolved here:
   transitives are `pgconn`, `pgpassfile`, `pgservicefile`, `puddle/v2`,
   `golang.org/x/sync`, `golang.org/x/text`. `govulncheck` reports no reachable
   vulnerabilities.
+
+## As-built: the real-Docker gate (B3)
+
+`internal/database/integration_test.go` starts the service against a real
+PostgreSQL server on a real daemon, on Linux CI only (Docker Desktop is out
+of scope; the fixture skips with a written reason where no daemon exists).
+Two fixtures, unique run ids, registered in the dedicated "OCI integration
+tests (real Docker)" step and in the serialized daemon-backed repeated step
+(`go test ./internal/database -run Integration -count=1` / `-count=5 -p 1`);
+the unit and race steps skip `Integration`, and `AGENTS.md` carries the same
+commands.
+
+`TestDatabaseServiceRealPostgresIntegration` proves, on one lifecycle: the
+digest-pinned pull of `docker.io/library/postgres:17` (digest resolved by the
+ADR 0010 double resolution; the reference is the pure `name@digest` form),
+the full Start path (internal bridge, spec, readiness over `pgx`), the
+independent identity verification through the returned DSNs (a post-start
+table created by `db_migrator` is readable and writable by `app_runtime`
+through default privileges; `CREATE TABLE` / `CREATE ROLE` / `DROP TABLE`
+from `app_runtime` fail with SQLSTATE `42501`; connecting to the `postgres`
+maintenance database as `app_runtime` fails with SQLSTATE `42501`), and
+verified close (both resources not-found afterwards; 2 verified removals, 0
+close failures, 1 close-finished event).
+`TestDatabaseServiceFailureLeavesStoppedContainerIntegration` proves the
+failure path: an image with no server (`alpine:3.23`) yields `NOT_READY`, a
+stopped-but-present container (never removed by the service), and one
+verified `Manager.Close` removing both resources.
+
+Posture verdict: **confirmed, no change required.** The official image runs
+under the B2 spec as written — image-default user, default capability set
+(`CHOWN`/`SETUID`/`SETGID` suffice), read-only rootfs, two root-owned tmpfs
+mounts chowned by the entrypoint, `no-new-privileges`, 512 MiB limit — and no
+writable path, capability, or bind was needed. The first contact with the
+real image surfaced exactly one defect, in the test itself: the resolved
+image reference is the pure `name@digest` form
+(`docker.io/library/postgres@sha256:…`), not `name:tag@digest`; the assertion
+was corrected. `Start` itself succeeded on that first contact, including the
+full readiness probe and identity verification.
+
+Falsification probes (both executed on the PR branch; the tree was restored
+byte-identical afterwards):
+
+- probe 1 — `REVOKE CONNECT ON DATABASE postgres FROM PUBLIC` removed (unit
+  expectation updated to match). The unit suite passed its half; the
+  real-Docker gate failed at the independent maintenance-lockout assertion
+  (`maintenance lockout: "connect to the postgres maintenance database"
+  succeeded, want SQLSTATE 42501`; run `50130458333`, job `154576069339`,
+  step "OCI integration tests (real Docker)").
+- probe 2 — `ALTER DEFAULT PRIVILEGES … TABLES … GRANT SELECT, INSERT,
+  UPDATE, DELETE` removed (unit expectation updated to match). The gate
+  failed inside `Start` at the privilege probe
+  (`verify-privileges: the application role could not read the probe table`,
+  `PRIVILEGE_MISMATCH`, SQLSTATE `42501`; run `50132390283`, job
+  `154582932035`).
+- The gate passed green before and after the probes (`Verify` 6m13s, run
+  `50126834304`: real-Docker step `ok internal/database 8.054s`; daemon-backed
+  step `ok internal/database 16.139s` at `-count=5`; unit and race steps skip
+  `Integration`).
+
+Not covered (unchanged from B2): Docker Desktop and non-Linux hosts; clone
+sizing (M7/ADR 0015); migrations (M6a). The `pgx` handshake against the real
+server — B1's explicitly uncovered item — is now exercised by this gate.
 
 ## Rejected alternatives
 
