@@ -46,18 +46,23 @@ jobs:
         run: go test ./... -count=1 -skip Integration
 
       - name: OCI integration tests (real Docker)
-        run: go test ./internal/oci ./internal/sandbox ./internal/execution -run Integration -count=1 -timeout 10m
+        run: go test ./internal/oci ./internal/sandbox ./internal/execution ./internal/database -run Integration -count=1 -timeout 10m
 
       # The daemon-backed packages contend for one Docker daemon under
       # -count=5: the executor's bounded final inspect lost that race twice
       # (run 49687177225 on main, and the first attempt of run 49713776523,
       # both in TestExecutionHardenedCommandsIntegration). They run
       # serialized; every other package keeps the default parallelism.
+      # internal/database joins them in B3: its real-Docker integration tests
+      # (a real PostgreSQL server per run) must run against the same serialized
+      # daemon, and this step has no -skip Integration. The pure step below
+      # cannot carry them without either racing the daemon or dropping the
+      # source/snapshot git integration fixtures via -skip.
       - name: Repeated core tests
-        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run ./internal/database -count=5
+        run: go test ./internal/domain ./internal/source ./internal/diffgate ./internal/cli ./internal/snapshot ./internal/redact ./internal/runstore ./internal/arch ./internal/run -count=5
 
       - name: Repeated Docker-backed tests
-        run: go test ./internal/oci ./internal/sandbox ./internal/execution -count=5 -p 1
+        run: go test ./internal/oci ./internal/sandbox ./internal/execution ./internal/database -count=5 -p 1
 
       - name: Race tests
         run: go test ./... -race -count=1 -skip Integration
