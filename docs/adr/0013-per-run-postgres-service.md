@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (M5). Defines the trusted database service: one PostgreSQL
+Accepted (M5; gate closed). Defines the trusted database service: one PostgreSQL
 server per run, its network, its identities, its credentials, its
 readiness contract, and its cleanup boundary. The transport decision
 (host-to-container IP, no published ports) is **confirmed** by the B1
@@ -393,6 +393,11 @@ byte-identical afterwards):
   `50126834304`: real-Docker step `ok internal/database 8.054s`; daemon-backed
   step `ok internal/database 16.139s` at `-count=5`; unit and race steps skip
   `Integration`).
+- The merged main branch also passed the full gate and was green at
+  `06ff3e5` (CI run `50147283042`, job `154635218595`): real-Docker step
+  `ok internal/database 13.503s`; daemon-backed step
+  `ok internal/database 36.580s` at `-count=5`; race step
+  `ok internal/database 1.070s`.
 
 Not covered (unchanged from B2): Docker Desktop and non-Linux hosts; clone
 sizing (M7/ADR 0015); migrations (M6a). The `pgx` handshake against the real

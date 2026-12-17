@@ -64,7 +64,7 @@ Each milestone ends green on the full verification matrix (§9) before the next 
 | M2 | OCI runtime | `Runtime` + Docker adapter, readiness, frozen failure kinds, digest+platform verification | fake suite + real Docker lifecycle/OOM/not-found tests — **gate closed** (PRs #29–#33, ADR 0010) |
 | M3 | Hardened sandbox | `SandboxSpec` compile, policy validation, per-run internal network, ledger discipline | mutation-tested escape invariants — **gate closed** (PRs #35–#38, ADR 0011) |
 | M4 | Controlled execution | supervised command, outcome precedence, bounded evidence, no-verdict records | fake-runtime outcome/cleanup matrix + real Docker hardened command — **gate closed** (PRs #41–#46, ADR 0012) |
-| M5 | DB service | per-run Postgres, roles, tmpfs PGDATA, digest pin, readiness, cleanup | real Docker: identity, hardening, no ports, credentials isolated |
+| M5 | DB service | per-run Postgres, roles, tmpfs PGDATA, digest pin, readiness, cleanup | real Docker: identity, hardening, no ports, credentials isolated — **gate closed** (PRs #48–#54, ADR 0013) |
 | M6a | Migration engine | SQL discovery/order/apply, lexer, tracking table, drift | splitter unit suite + real Docker apply/re-apply/drift/rollback |
 | M6b | Matrix runner | server-admin surface (roles, freeze, template, clones) in `internal/database`; cells from policy; per-cell evidence; verdict synthesis; fault-injection gate | no fault (Docker down, pull fail, DB fail, migration fail, timeout, cancel, evidence loss, missing cell) can emit PASS; peak-clone memory profile holds inside the spec bound |
 | M7 | Tier 1 lock probe + verdict engine | lock_timeout probe, `pg_locks` polling, relfilenode rewrite detection, SQLSTATE↔DDL↔site correlation, expand/contract recipes | golden-corpus lock cases fail as `FAIL_LOCK_HAZARD`, safe-expand passes; ADR 0015 records measured clone sizes and the final memory bound |
@@ -206,6 +206,24 @@ hide a migration behind unrelated paths (#44), consolidated the two Git
 process executors into one (#45), and deleted unused convenience
 surfaces (#46). The blocking run-command CLI surface stays deferred to
 M9 per ADR 0012.
+
+The M5 per-run PostgreSQL service landed (`internal/database`, ADR 0013;
+PRs #48–#54): the OCI contract was extended for a trusted database service,
+then the service itself gained the per-run internal bridge, digest-pinned
+image resolution, bounded tmpfs PGDATA, the `db_migrator`/`app_runtime`
+identity split, digest-pinned platform validation, real SQL readiness,
+credential generation and isolation, verified privilege boundaries, and
+record-before-create ledger entries. Failure paths stop a started container
+without ever removing it; `Manager.Close` owns verified removal. M5's gate
+is closed on Linux CI: the merged-tree real-Docker suite proved identity,
+privilege denial, maintenance-database lockout, post-start default
+privileges, no published ports, and verified close, and the full post-merge
+CI run was green. The first real-image contact exposed one test-only
+assertion defect (the resolved reference is the pure `name@digest` form);
+the posture itself needed no change. Two falsification probes proved the
+gate fails when the maintenance lockout or default table grants are removed
+and were reverted after observation. Migration application remains M6a;
+no compatibility verdict exists yet.
 
 The defects found while building the store are now guarded mechanically, not
 just fixed: `internal/arch` enforces the process boundary, the M1 layering,

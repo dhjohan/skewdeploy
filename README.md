@@ -206,6 +206,25 @@ removes; verified removal stays with the run-close sweep. The contract,
 composition proofs, and real-Docker gate are recorded in
 [`docs/adr/0012-controlled-execution.md`](./docs/adr/0012-controlled-execution.md).
 
+The M5 per-run PostgreSQL service is in
+[`internal/database`](./internal/database): one PostgreSQL container on a
+per-run internal bridge, resolved from a digest-pinned image, with a bounded
+tmpfs for `PGDATA`, no published ports, and readiness proven by SQL rather
+than process state alone. It creates `db_migrator` and DML-only
+`app_runtime`, keeps the bootstrap superuser unexposed, returns only the two
+scoped DSNs in memory, and never persists or renders credentials. Every
+created resource is recorded before it exists and is removed only through the
+verified run-close path; startup failures stop a started container without
+deleting it.
+
+The real-Docker gate on Linux CI proves the identity model end to end: the
+migrator can apply schema, `app_runtime` can read and write compatible
+objects but cannot perform DDL or connect to the maintenance database, and a
+verified close removes both the network and container. M5 does not yet apply
+migrations or compare schemas; those are M6a and later. The contract and
+as-built evidence are recorded in
+[`docs/adr/0013-per-run-postgres-service.md`](./docs/adr/0013-per-run-postgres-service.md).
+
 ## Roadmap summary
 
 | Milestone | Outcome |
