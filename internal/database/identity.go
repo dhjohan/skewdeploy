@@ -47,7 +47,9 @@ const (
 	stmtRevokePublicCreate  = "REVOKE CREATE ON SCHEMA public FROM PUBLIC"
 	stmtGrantMigratorSchema = "GRANT CREATE, USAGE ON SCHEMA public TO " + RoleMigrator
 	stmtGrantAppUsage       = "GRANT USAGE ON SCHEMA public TO " + RoleAppRuntime
-	stmtDefaultSequences    = "ALTER DEFAULT PRIVILEGES IN SCHEMA public " +
+	stmtDefaultTables       = "ALTER DEFAULT PRIVILEGES IN SCHEMA public " +
+		"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO " + RoleAppRuntime
+	stmtDefaultSequences = "ALTER DEFAULT PRIVILEGES IN SCHEMA public " +
 		"GRANT USAGE, SELECT ON SEQUENCES TO " + RoleAppRuntime
 
 	stmtCatalogCheck = "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolcanlogin " +
@@ -105,6 +107,7 @@ func grantPrivileges(ctx context.Context, s Session) error {
 		{stmtRevokePublicCreate, "revoking public schema creation failed"},
 		{stmtGrantMigratorSchema, "granting the migrator schema access failed"},
 		{stmtGrantAppUsage, "granting the application schema usage failed"},
+		{stmtDefaultTables, "granting default table privileges failed"},
 		{stmtDefaultSequences, "granting default sequence privileges failed"},
 	} {
 		if err := s.Exec(ctx, st.statement); err != nil {
