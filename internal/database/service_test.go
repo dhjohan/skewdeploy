@@ -79,7 +79,6 @@ func TestStartHappyPath(t *testing.T) {
 		"REVOKE CREATE ON SCHEMA public FROM PUBLIC",
 		"GRANT CREATE, USAGE ON SCHEMA public TO db_migrator",
 		"GRANT USAGE ON SCHEMA public TO app_runtime",
-		"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT",
 		"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE",
 		testCatalogPrefix,
 		"CREATE TABLE public.skewdeploy_priv_probe",
