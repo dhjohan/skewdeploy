@@ -27,9 +27,12 @@ const (
 	pkgDatabase  = "internal/database"
 )
 
-// skipDockerDaemon is the environment-prerequisite reason the real-Docker
-// fixtures state, shared here so the skip allowlist stays one literal.
-const skipDockerDaemon = "a reachable Docker daemon is required for this integration fixture"
+// Environment-prerequisite skip reasons are constants so repeated allowlist
+// entries cannot drift into alternate spellings.
+const (
+	skipDockerDaemon  = "a reachable Docker daemon is required for this integration fixture"
+	skipGitExecutable = "git executable is required for this integration fixture"
+)
 
 // hooksPattern is the attribute pattern the executed-files guard requires,
 // and the table labels the canonical tables by these names.
@@ -302,10 +305,13 @@ func TestSkipsAreJustified(t *testing.T) {
 			"POSIX permission bits are not enforced on Windows",
 		},
 		"internal/snapshot/snapshot_integration_test.go": {
-			"git executable is required for this integration fixture",
+			skipGitExecutable,
 		},
 		"internal/source/git_integration_test.go": {
-			"git executable is required for this integration fixture",
+			skipGitExecutable,
+		},
+		"internal/diffgate/git_integration_test.go": {
+			skipGitExecutable,
 		},
 		"internal/oci/docker_integration_test.go": {
 			skipDockerDaemon,

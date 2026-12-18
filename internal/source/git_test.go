@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	cmdRevParse       = "rev-parse"
-	cmdLsFiles        = "ls-files"
-	cmdStatus         = "status"
-	unitMigrationPath = "db/migrations/001_init.sql"
+	cmdRevParse             = "rev-parse"
+	cmdLsFiles              = "ls-files"
+	cmdStatus               = "status"
+	unitMigrationPath       = "db/migrations/001_init.sql"
+	unitSpacedMigrationPath = "db/migrations/001 add users.sql"
 )
 
 type fakeRunner struct {
@@ -132,7 +133,7 @@ func TestGitClientClassifiesUnresolvedConflictMalformedAndLimit(t *testing.T) {
 	conflict := newTestClient(&fakeRunner{results: map[string]Result{
 		cmdRevParse: revParseResult(),
 		cmdLsFiles:  {},
-		cmdStatus:   statusResult("u UU N... 100644 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 conflict.sql"),
+		cmdStatus:   statusResult("u UU N... 100644 100644 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 conflict.sql"),
 	}})
 	_, err := conflict.Status(context.Background(), ".")
 	var conflictErr *Error
@@ -205,6 +206,80 @@ func TestGitClientHonorsExpiredContext(t *testing.T) {
 	var ctxErr *Error
 	if !errors.As(err, &ctxErr) || ctxErr.Kind != domain.ErrorKindTimeout {
 		t.Fatalf("expired context Kind = %v, want %q", err, domain.ErrorKindTimeout)
+	}
+}
+
+func TestParseStatusZPreservesCompletePaths(t *testing.T) {
+	t.Parallel()
+
+	const (
+		changePrefix = "1 M. N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 "
+		renamePrefix = "2 R. N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 R100 "
+	)
+	cases := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			name:  "tracked modification with a space",
+			input: changePrefix + unitSpacedMigrationPath + "\x00",
+			want:  []string{unitSpacedMigrationPath},
+		},
+		{
+			name:  "untracked schema path with a space",
+			input: "? " + unitSpacedMigrationPath + "\x00",
+			want:  []string{unitSpacedMigrationPath},
+		},
+		{
+			name:  "rename with spaces on both sides",
+			input: renamePrefix + "db/migrations/002 add users.sql\x00" + unitSpacedMigrationPath + "\x00",
+			want:  []string{"db/migrations/002 add users.sql", unitSpacedMigrationPath},
+		},
+		{
+			name:  "multiple consecutive spaces",
+			input: changePrefix + "db/migrations/001  add  users.sql\x00",
+			want:  []string{"db/migrations/001  add  users.sql"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseStatusZ([]byte(tc.input))
+			if err != nil {
+				t.Fatalf("parseStatusZ returned error: %v", err)
+			}
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("paths = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseStatusZReportsCompleteUnmergedPath(t *testing.T) {
+	t.Parallel()
+
+	input := "u UU N... 100644 100644 100644 100644 " +
+		"0000000000000000000000000000000000000000 " +
+		"1111111111111111111111111111111111111111 " +
+		"2222222222222222222222222222222222222222 " + unitSpacedMigrationPath + "\x00"
+	_, err := parseStatusZ([]byte(input))
+	if !errors.Is(err, errUnresolvedConflict) {
+		t.Fatalf("error = %v, want unresolved conflict", err)
+	}
+	if !strings.Contains(err.Error(), unitSpacedMigrationPath) {
+		t.Fatalf("error = %q, want complete unmerged path %q", err, unitSpacedMigrationPath)
+	}
+}
+
+func TestParseStatusZRejectsMalformedMetadata(t *testing.T) {
+	t.Parallel()
+
+	if _, err := parseStatusZ([]byte("1 M. N... 100644 100644\x00")); err == nil {
+		t.Fatal("parseStatusZ accepted a truncated change record")
+	}
+	if _, err := parseStatusZ([]byte("2 R. N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 R100\x00")); err == nil {
+		t.Fatal("parseStatusZ accepted a rename record without a path")
 	}
 }
 
