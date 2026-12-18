@@ -113,6 +113,12 @@ Failures use stable kinds including `INVALID_BASE`, `BASE_NOT_FOUND`,
 `PATH_ESCAPE`, `CAPTURE_LIMIT`, `SOURCE_CHANGED_DURING_CAPTURE`,
 `OBJECT_CAPTURE_FAILED`, `MANIFEST_WRITE_FAILED`, and `CLEANUP_FAILED`.
 
+Cancellation, deadlines, unavailable Git, output limits, and repository errors
+retain their infrastructure classifications through every snapshot wrapper;
+output overflow becomes `CAPTURE_LIMIT`. `EMPTY_REPOSITORY` and
+`BASE_NOT_FOUND` require an actual ref-resolution diagnostic, never merely a
+failed command. Process failures remain distinct from malformed Git output.
+
 If `HEAD`, the original index hash, or original object counts change during
 capture, the run returns `SOURCE_CHANGED_DURING_CAPTURE` and removes only the
 snapshot-created root. A failed capture is never reported as usable.

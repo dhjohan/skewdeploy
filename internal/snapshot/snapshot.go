@@ -244,18 +244,35 @@ func capture(ctx context.Context, opts Options, limits captureLimits) (*Snapshot
 }
 
 func classifyResolveError(ref string, err error) error {
-	var sourceErr *source.Error
-	if errors.As(err, &sourceErr) {
-		lower := strings.ToLower(sourceErr.Error() + " " + sourceErr.Detail)
-		if strings.Contains(lower, "head") && strings.Contains(lower, "unknown revision") || strings.Contains(lower, "ambiguous argument 'head'") {
-			return &Error{Kind: domain.ErrorKindEmptyRepository, Op: opGitRevParse, Detail: "repository has no HEAD commit", Err: err}
-		}
-		if ref == "HEAD" {
-			return &Error{Kind: domain.ErrorKindEmptyRepository, Op: opGitRevParse, Detail: "repository has no HEAD commit", Err: err}
-		}
-		return &Error{Kind: domain.ErrorKindBaseNotFound, Op: opGitRevParse, Detail: "base ref could not be resolved: " + ref, Err: err}
+	var snapshotErr *Error
+	if errors.As(err, &snapshotErr) {
+		return err
 	}
-	return &Error{Kind: domain.ErrorKindInvalidBase, Op: opGitRevParse, Detail: "base ref could not be resolved: " + ref, Err: err}
+	var sourceErr *source.Error
+	if !errors.As(err, &sourceErr) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return wrapSourceError(opGitRevParse, err)
+		}
+		return &Error{Kind: domain.ErrorKindInvalidBase, Op: opGitRevParse, Detail: "base ref could not be resolved: " + ref, Err: err}
+	}
+	if sourceErr.Kind != domain.ErrorKindCommandFailed || !isRevisionResolutionFailure(sourceErr.Detail) {
+		return wrapSourceError(opGitRevParse, err)
+	}
+	if ref == "HEAD" {
+		return &Error{Kind: domain.ErrorKindEmptyRepository, Op: opGitRevParse, Detail: "repository has no HEAD commit", Err: err}
+	}
+	return &Error{Kind: domain.ErrorKindBaseNotFound, Op: opGitRevParse, Detail: "base ref could not be resolved: " + ref, Err: err}
+}
+
+// isRevisionResolutionFailure recognizes only diagnostics that demonstrate a
+// ref could not be resolved. Other command failures remain infrastructure
+// failures instead of being relabelled as an empty repository or missing base.
+func isRevisionResolutionFailure(detail string) bool {
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "needed a single revision") ||
+		strings.Contains(lower, "unknown revision") ||
+		strings.Contains(lower, "ambiguous argument") ||
+		strings.Contains(lower, "bad revision")
 }
 
 func resolveCommit(ctx context.Context, repo, ref string) (string, error) {
@@ -279,7 +296,11 @@ func mergeBase(ctx context.Context, repo, baseRef, headRef string) (string, erro
 		Args: []string{"merge-base", baseRef + "^{commit}", headRef + "^{commit}"},
 	})
 	if err != nil {
-		return "", &Error{Kind: domain.ErrorKindInvalidBase, Op: opGitMergeBase, Detail: "no merge base between base and HEAD", Err: err}
+		var sourceErr *source.Error
+		if errors.As(err, &sourceErr) && sourceErr.Kind == domain.ErrorKindCommandFailed {
+			return "", &Error{Kind: domain.ErrorKindInvalidBase, Op: opGitMergeBase, Detail: "no merge base between base and HEAD", Err: err}
+		}
+		return "", wrapSourceError(opGitMergeBase, err)
 	}
 	base := strings.TrimSpace(string(result.Stdout))
 	if !isHexHash(base) {
@@ -294,7 +315,7 @@ func resolveGitPaths(ctx context.Context, repo string) (commonDir, indexPath str
 		Args: []string{"rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--git-path", "index"},
 	})
 	if err != nil {
-		return "", "", &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "failed to resolve git paths", Err: err}
+		return "", "", wrapSourceError(opGitRevParse, err)
 	}
 	lines := strings.Split(strings.TrimRight(string(result.Stdout), "\n"), "\n")
 	if len(lines) != 3 || lines[0] == "" || lines[1] == "" || lines[2] == "" {
@@ -312,21 +333,21 @@ type repoState struct {
 func captureRepoState(ctx context.Context, repo, indexPath string) (repoState, error) {
 	head, err := resolveCommit(ctx, repo, "HEAD")
 	if err != nil {
-		return repoState{}, err
+		return repoState{}, wrapSourceError(opGitRevParse, err)
 	}
 	index, err := source.RunGit(ctx, source.Request{
 		Dir:  repo,
 		Args: []string{"hash-object", "--no-filters", "--", indexPath},
 	})
 	if err != nil {
-		return repoState{}, &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitHashObject, Detail: "failed to hash original index", Err: err}
+		return repoState{}, wrapSourceError(opGitHashObject, err)
 	}
 	counts, err := source.RunGit(ctx, source.Request{
 		Dir:  repo,
 		Args: []string{"count-objects", "-v"},
 	})
 	if err != nil {
-		return repoState{}, &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitCountObjects, Detail: "failed to inspect original object database", Err: err}
+		return repoState{}, wrapSourceError(opGitCountObjects, err)
 	}
 	return repoState{head: head, indexHash: strings.TrimSpace(string(index.Stdout)), objectCount: string(counts.Stdout)}, nil
 }
@@ -372,6 +393,10 @@ func isWithin(parent, child string) (bool, error) {
 }
 
 func wrapSourceError(op string, err error) error {
+	var snapshotErr *Error
+	if errors.As(err, &snapshotErr) {
+		return err
+	}
 	var sourceErr *source.Error
 	if errors.As(err, &sourceErr) {
 		if sourceErr.Kind == domain.ErrorKindOutputLimit {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -271,6 +272,64 @@ func TestCaptureRejectsInvalidBaseAndInsideRepoOut(t *testing.T) {
 	if !errors.As(err, &snapErr) || snapErr.Kind != domain.ErrorKindPathEscape {
 		t.Fatalf("inside-repo out err = %v, want PATH_ESCAPE", err)
 	}
+}
+
+func TestCaptureClassifiesUnbornHEAD(t *testing.T) {
+	requireGitExecutable(t)
+	repo := t.TempDir()
+	runSnapshotGit(t, repo, "init", "-q", "-b", "main")
+
+	_, err := Capture(context.Background(), Options{RepoDir: repo, BaseRef: headRef, OutParent: t.TempDir()})
+	requireSnapshotErrorKind(t, err, domain.ErrorKindEmptyRepository)
+}
+
+func TestSnapshotOperationsPreserveDeadline(t *testing.T) {
+	requireGitExecutable(t)
+	repo := initSnapshotRepo(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	_, err := Capture(ctx, Options{RepoDir: repo, BaseRef: headRef, OutParent: t.TempDir()})
+	requireSnapshotErrorKind(t, err, domain.ErrorKindTimeout)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Capture error = %v, want wrapped deadline", err)
+	}
+
+	_, err = mergeBase(ctx, repo, headRef, headRef)
+	requireSnapshotErrorKind(t, err, domain.ErrorKindTimeout)
+
+	_, _, err = resolveGitPaths(ctx, repo)
+	requireSnapshotErrorKind(t, err, domain.ErrorKindTimeout)
+
+	_, err = captureRepoState(ctx, repo, filepath.Join(repo, ".git", "index"))
+	requireSnapshotErrorKind(t, err, domain.ErrorKindTimeout)
+}
+
+func TestSnapshotOperationsPreserveMissingGit(t *testing.T) {
+	requireGitExecutable(t)
+	repo := initSnapshotRepo(t)
+	t.Setenv("PATH", t.TempDir())
+
+	_, err := Capture(context.Background(), Options{RepoDir: repo, BaseRef: headRef, OutParent: t.TempDir()})
+	requireSnapshotErrorKind(t, err, domain.ErrorKindGitUnavailable)
+
+	_, err = mergeBase(context.Background(), repo, headRef, headRef)
+	requireSnapshotErrorKind(t, err, domain.ErrorKindGitUnavailable)
+
+	_, _, err = resolveGitPaths(context.Background(), repo)
+	requireSnapshotErrorKind(t, err, domain.ErrorKindGitUnavailable)
+
+	_, err = captureRepoState(context.Background(), repo, filepath.Join(repo, ".git", "index"))
+	requireSnapshotErrorKind(t, err, domain.ErrorKindGitUnavailable)
+}
+
+func TestCaptureRepoStatePreservesIndexCommandFailure(t *testing.T) {
+	requireGitExecutable(t)
+	repo := initSnapshotRepo(t)
+	missingIndex := filepath.Join(repo, "missing-index")
+
+	_, err := captureRepoState(context.Background(), repo, missingIndex)
+	requireSnapshotErrorKind(t, err, domain.ErrorKindCommandFailed)
 }
 
 func TestCaptureLimitCleansUpRoot(t *testing.T) {

@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -131,6 +132,112 @@ func TestErrorRedactsAndBoundsPublicDiagnostics(t *testing.T) {
 	ordinary := (&Error{Kind: domain.ErrorKindInvalidBase, Op: opSnapshot, Detail: "bad base"}).Error()
 	if ordinary != "snapshot: bad base" {
 		t.Fatalf("ordinary diagnostic = %q", ordinary)
+	}
+}
+
+func requireSnapshotErrorKind(t *testing.T, err error, want domain.ErrorKind) string {
+	t.Helper()
+	var snapshotErr *Error
+	if !errors.As(err, &snapshotErr) {
+		t.Fatalf("error type = %T, want *snapshot.Error: %v", err, err)
+	}
+	if snapshotErr.Kind != want {
+		t.Fatalf("Kind = %q, want %q: %v", snapshotErr.Kind, want, err)
+	}
+	return snapshotErr.Op
+}
+
+func TestClassifyResolveErrorPreservesInfrastructure(t *testing.T) {
+	t.Parallel()
+
+	kinds := []domain.ErrorKind{
+		domain.ErrorKindCancelled,
+		domain.ErrorKindTimeout,
+		domain.ErrorKindGitUnavailable,
+		domain.ErrorKindOutputLimit,
+		domain.ErrorKindNotRepository,
+		domain.ErrorKindUnsupportedRepository,
+		domain.ErrorKindMalformedOutput,
+		domain.ErrorKindCommandFailed,
+	}
+	for _, kind := range kinds {
+		for _, ref := range []string{headRef, baseRef} {
+			t.Run(string(kind)+"/"+ref, func(t *testing.T) {
+				t.Parallel()
+				sourceErr := &source.Error{Kind: kind, Op: opGitRevParse, Detail: "infrastructure failure"}
+				got := classifyResolveError(ref, sourceErr)
+				want := kind
+				if kind == domain.ErrorKindOutputLimit {
+					want = domain.ErrorKindCaptureLimit
+				}
+				op := requireSnapshotErrorKind(t, got, want)
+				if op != opGitRevParse {
+					t.Fatalf("Op = %q, want %q", op, opGitRevParse)
+				}
+				if !errors.Is(got, sourceErr) {
+					t.Fatal("classified error no longer wraps the source failure")
+				}
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want domain.ErrorKind
+	}{
+		{name: "direct cancellation", err: context.Canceled, want: domain.ErrorKindCancelled},
+		{name: "direct deadline", err: context.DeadlineExceeded, want: domain.ErrorKindTimeout},
+		{name: "existing snapshot failure", err: &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "invalid commit hash"}, want: domain.ErrorKindMalformedOutput},
+		{name: "non-source failure", err: errors.New("invalid input"), want: domain.ErrorKindInvalidBase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := classifyResolveError(baseRef, tc.err)
+			requireSnapshotErrorKind(t, got, tc.want)
+			if !errors.Is(got, tc.err) {
+				t.Fatal("classified error no longer wraps the input failure")
+			}
+		})
+	}
+}
+
+func TestClassifyResolveErrorRequiresResolutionEvidence(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		ref    string
+		detail string
+		want   domain.ErrorKind
+	}{
+		{name: "unborn HEAD", ref: headRef, detail: "git command failed with exit code 128: fatal: Needed a single revision", want: domain.ErrorKindEmptyRepository},
+		{name: "unknown HEAD revision", ref: headRef, detail: "fatal: ambiguous argument 'HEAD^{commit}': unknown revision or path not in the working tree", want: domain.ErrorKindEmptyRepository},
+		{name: "unknown base", ref: baseRef, detail: "git command failed with exit code 128: fatal: Needed a single revision", want: domain.ErrorKindBaseNotFound},
+		{name: "ambiguous base revision", ref: baseRef, detail: "fatal: ambiguous argument 'base^{commit}': unknown revision", want: domain.ErrorKindBaseNotFound},
+		{name: "unrelated HEAD command failure", ref: headRef, detail: "git command failed with exit code 1: daemon unavailable", want: domain.ErrorKindCommandFailed},
+		{name: "unrelated base command failure", ref: baseRef, detail: "git command failed with exit code 1: daemon unavailable", want: domain.ErrorKindCommandFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sourceErr := &source.Error{Kind: domain.ErrorKindCommandFailed, Op: opGitRevParse, Detail: tc.detail}
+			got := classifyResolveError(tc.ref, sourceErr)
+			requireSnapshotErrorKind(t, got, tc.want)
+			if !errors.Is(got, sourceErr) {
+				t.Fatal("classified error no longer wraps the source failure")
+			}
+		})
+	}
+}
+
+func TestWrapSourceErrorPreservesSnapshotError(t *testing.T) {
+	t.Parallel()
+
+	original := &Error{Kind: domain.ErrorKindMalformedOutput, Op: opGitRevParse, Detail: "invalid commit hash"}
+	got := wrapSourceError(opGitRevParse, original)
+	if !errors.Is(got, original) {
+		t.Fatalf("wrapSourceError replaced an existing snapshot error: %T %v", got, got)
 	}
 }
 
