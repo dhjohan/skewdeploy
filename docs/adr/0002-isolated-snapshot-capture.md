@@ -135,7 +135,11 @@ snapshot-created root. A failed capture is never reported as usable.
 ```
 
 The report never contains host paths, secrets, absolute temporary directories,
-`PASS`, or a skew verdict.
+`PASS`, or a skew verdict. `baseRef` and rendered error diagnostics are
+control-stripped, bounded, and scanned for credential shapes by
+`internal/redact` before they reach the report, manifest, stdout, or stderr.
+Raw wrapped causes remain available only to internal error inspection and are
+never copied into public messages.
 
 ## Non-goals
 

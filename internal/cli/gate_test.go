@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
 type fakeGateEvaluator struct {
@@ -90,6 +91,33 @@ func TestRunGateExitCodesAndValidation(t *testing.T) {
 	}
 	if code := RunGate(context.Background(), []string{"extra"}, testDeps(skipped), &stdout, &stderr); code != 2 {
 		t.Fatalf("extra arg exit = %d, want 2", code)
+	}
+}
+
+func TestRunGateRedactsSourceFailureOutput(t *testing.T) {
+	t.Parallel()
+
+	marker := "cli-gate-test-credential"
+	sourceErr := &source.Error{
+		Kind:   domain.ErrorKindCommandFailed,
+		Op:     "git status",
+		Detail: "git failed: password=" + marker,
+	}
+	evaluator := &fakeGateEvaluator{
+		report: domain.NewErrorReport(sourceErr.Kind, sourceErr.Error()),
+		err:    sourceErr,
+	}
+	var stdout, stderr bytes.Buffer
+	if code := RunGate(context.Background(), nil, testDeps(evaluator), &stdout, &stderr); code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	for name, output := range map[string]string{"stdout": stdout.String(), "stderr": stderr.String()} {
+		if strings.Contains(output, marker) {
+			t.Fatalf("%s leaked credential-shaped text: %q", name, output)
+		}
+		if !strings.Contains(output, "[REDACTED]") {
+			t.Fatalf("%s = %q, want redaction placeholder", name, output)
+		}
 	}
 }
 

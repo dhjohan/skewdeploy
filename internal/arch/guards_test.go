@@ -190,8 +190,8 @@ func TestLayeringDirection(t *testing.T) {
 			pkgOCI: true,
 		},
 		"internal/diffgate": {pkgDomain: true, pkgSource: true},
-		"internal/snapshot": {pkgDomain: true, pkgSource: true},
-		pkgSource:           {pkgDomain: true},
+		"internal/snapshot": {pkgDomain: true, pkgSource: true, pkgRedact: true},
+		pkgSource:           {pkgDomain: true, pkgRedact: true},
 		pkgRunstore:         {pkgDomain: true, pkgRedact: true},
 		// run also imports oci: the close verifier is the run→runtime
 		// boundary (ADR 0010). It may not skip oci to the store or daemon.

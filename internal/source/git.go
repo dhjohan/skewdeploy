@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/redact"
 )
 
 // DefaultMaxOutput bounds combined Git stdout captured for one command.
@@ -38,12 +39,13 @@ type Error struct {
 	Err    error
 }
 
-// Error renders a bounded, non-panicking message.
+// Error renders a bounded, control-stripped, credential-redacted message. The
+// wrapped cause remains available through Unwrap but is never rendered here.
 func (e *Error) Error() string {
 	if e.Detail != "" {
-		return e.Op + ": " + e.Detail
+		return redact.RedactString(e.Op + ": " + e.Detail)
 	}
-	return e.Op
+	return redact.RedactString(e.Op)
 }
 
 // Unwrap exposes the single underlying cause.

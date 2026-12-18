@@ -85,8 +85,9 @@ Unsupported repositories, including bare repositories and repositories with
 - Paths are repository-relative, canonical, slash-normalized, and validated
   against absolute paths, `..`, NUL, and control characters.
 - JSON escapes HTML by default.
-- Diagnostics are bounded, control-stripped, and redact the local repository
-  directory.
+- Diagnostics are bounded, control-stripped, scanned for credential shapes by
+  `internal/redact`, and redact the local repository directory. Raw wrapped
+  causes remain internal and are never copied into public report messages.
 - The gate reads paths only; it never reads migration or `.env` contents.
 
 ## Layering
@@ -97,7 +98,9 @@ cmd/skewdeploy -> internal/cli -> internal/diffgate -> internal/domain
 ```
 
 `internal/domain` imports no I/O or external-process packages.
-`internal/source` is the only M0A package that executes Git.
+`internal/source` is the only M0A package that executes Git. It and the
+snapshot boundary may import the pure `internal/redact` package to sanitize
+public diagnostics; this does not widen the process or I/O boundary.
 
 ## Non-goals
 

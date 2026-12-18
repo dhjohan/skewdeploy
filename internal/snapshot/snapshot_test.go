@@ -2,9 +2,11 @@ package snapshot
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
 func TestIsCredentialPath(t *testing.T) {
@@ -82,10 +84,53 @@ func TestParseLsFilesStage(t *testing.T) {
 func TestErrorReportClassifiesSnapshotError(t *testing.T) {
 	t.Parallel()
 
-	err := &Error{Kind: domain.ErrorKindInvalidBase, Op: "snapshot", Detail: "bad base"}
+	err := &Error{Kind: domain.ErrorKindInvalidBase, Op: opSnapshot, Detail: "bad base"}
 	report := ErrorReport(err)
 	if report.SchemaVersion != domain.SnapshotSchemaVersion || report.Error == nil || report.Error.Kind != domain.ErrorKindInvalidBase {
 		t.Fatalf("report = %+v", report)
+	}
+}
+
+func TestErrorRedactsAndBoundsPublicDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	marker := "snapshot-test-credential"
+	rawCause := errors.New("raw cause")
+	err := &Error{
+		Kind:   domain.ErrorKindUnsupportedFileType,
+		Op:     "snapshot materialize",
+		Detail: "unsupported path db/migrations/password=" + marker + ".sql",
+		Err:    rawCause,
+	}
+	rendered := err.Error()
+	if strings.Contains(rendered, marker) {
+		t.Fatalf("Error() leaked credential-shaped repository text: %q", rendered)
+	}
+	report := ErrorReport(err)
+	if report.Error == nil || strings.Contains(report.Error.Message, marker) || !strings.Contains(report.Error.Message, "[REDACTED]") {
+		t.Fatalf("public report did not redact the diagnostic: %+v", report.Error)
+	}
+	if !errors.Is(err, rawCause) {
+		t.Fatal("Unwrap no longer exposes the raw cause")
+	}
+
+	token := "ghp_" + strings.Repeat("a", 20)
+	sourceReport := ErrorReport(&source.Error{
+		Kind:   domain.ErrorKindCommandFailed,
+		Op:     "git status",
+		Detail: "git rejected " + token,
+	})
+	if sourceReport.Error == nil || strings.Contains(sourceReport.Error.Message, token) || !strings.Contains(sourceReport.Error.Message, "[REDACTED]") {
+		t.Fatalf("source-backed report did not redact the token: %+v", sourceReport.Error)
+	}
+
+	long := (&Error{Kind: domain.ErrorKindCommandFailed, Op: opSnapshot, Detail: strings.Repeat("x", 2000)}).Error()
+	if len(long) > 512 {
+		t.Fatalf("rendered diagnostic has %d bytes, want at most 512", len(long))
+	}
+	ordinary := (&Error{Kind: domain.ErrorKindInvalidBase, Op: opSnapshot, Detail: "bad base"}).Error()
+	if ordinary != "snapshot: bad base" {
+		t.Fatalf("ordinary diagnostic = %q", ordinary)
 	}
 }
 

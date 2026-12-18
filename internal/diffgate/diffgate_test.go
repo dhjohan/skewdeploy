@@ -147,6 +147,27 @@ func TestEvaluateTruncatesAndClassifiesErrors(t *testing.T) {
 	}
 }
 
+func TestEvaluateRedactsSourceFailure(t *testing.T) {
+	t.Parallel()
+
+	marker := "diffgate-test-credential"
+	sourceErr := &source.Error{
+		Kind:   domain.ErrorKindCommandFailed,
+		Op:     "git status",
+		Detail: "git failed: password=" + marker,
+	}
+	report, err := NewEvaluator(fakeStatusReader{err: sourceErr}).Evaluate(context.Background(), ".")
+	if err == nil {
+		t.Fatal("Evaluate succeeded with a source error")
+	}
+	if report.Error == nil || strings.Contains(report.Error.Message, marker) || !strings.Contains(report.Error.Message, "[REDACTED]") {
+		t.Fatalf("gate error report did not redact the diagnostic: %+v", report.Error)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("returned error leaked the diagnostic: %q", err)
+	}
+}
+
 func TestEvaluateFindsSchemaPathAfterManyNonSchemaPaths(t *testing.T) {
 	t.Parallel()
 
