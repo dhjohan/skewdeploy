@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -206,6 +207,50 @@ func TestGitClientHonorsExpiredContext(t *testing.T) {
 	var ctxErr *Error
 	if !errors.As(err, &ctxErr) || ctxErr.Kind != domain.ErrorKindTimeout {
 		t.Fatalf("expired context Kind = %v, want %q", err, domain.ErrorKindTimeout)
+	}
+}
+
+func TestErrorRedactsAndBoundsPublicDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	marker := "source-test-credential"
+	token := "ghp_" + strings.Repeat("a", 20)
+	cases := []struct {
+		name      string
+		detail    string
+		forbidden string
+	}{
+		{name: "password assignment", detail: "git failed: password=" + marker, forbidden: marker},
+		{name: "DSN", detail: "postgres://user:" + marker + "@example.invalid/db", forbidden: marker},
+		{name: "token-shaped diagnostic", detail: "git rejected " + token, forbidden: token},
+		{name: "credential-shaped repository path", detail: "unsupported path db/migrations/password=" + marker + ".sql", forbidden: marker},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := &Error{Kind: domain.ErrorKindCommandFailed, Op: opStatus, Detail: tc.detail}
+			rendered := err.Error()
+			if strings.Contains(rendered, tc.forbidden) {
+				t.Fatalf("Error() leaked credential-shaped text: %q", rendered)
+			}
+			if !strings.Contains(rendered, "[REDACTED]") {
+				t.Fatalf("Error() = %q, want redaction placeholder", rendered)
+			}
+		})
+	}
+
+	ordinary := (&Error{Kind: domain.ErrorKindNotRepository, Op: opStatus, Detail: "not a Git work tree"}).Error()
+	if ordinary != "git status: not a Git work tree" {
+		t.Fatalf("ordinary diagnostic = %q", ordinary)
+	}
+	long := (&Error{Kind: domain.ErrorKindCommandFailed, Op: opStatus, Detail: strings.Repeat("x", 2000)}).Error()
+	if utf8.RuneCountInString(long) > 512 {
+		t.Fatalf("rendered diagnostic has %d runes, want at most 512", utf8.RuneCountInString(long))
+	}
+	rawCause := errors.New("raw cause")
+	wrapped := &Error{Kind: domain.ErrorKindCommandFailed, Op: opStatus, Detail: "git command failed", Err: rawCause}
+	if !errors.Is(wrapped, rawCause) {
+		t.Fatal("Unwrap no longer exposes the raw cause")
 	}
 }
 

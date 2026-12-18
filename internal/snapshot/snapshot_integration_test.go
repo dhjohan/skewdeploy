@@ -221,6 +221,38 @@ func TestCaptureCleanSnapshotMatchesHeadTree(t *testing.T) {
 	}
 }
 
+func TestCaptureRedactsCredentialShapedBaseRefInPublicArtifacts(t *testing.T) {
+	requireGitExecutable(t)
+	repo := initSnapshotRepo(t)
+	marker := "snapshot-ref-test-credential"
+	baseRef := "password=" + marker
+	runSnapshotGit(t, repo, "branch", baseRef, headRef)
+
+	out := t.TempDir()
+	snap, err := Capture(context.Background(), Options{RepoDir: repo, BaseRef: baseRef, OutParent: out})
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	defer func() {
+		if err := snap.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	report := snap.Report()
+	if strings.Contains(report.BaseRef, marker) || !strings.Contains(report.BaseRef, "[REDACTED]") {
+		t.Fatalf("public BaseRef = %q, want redacted value", report.BaseRef)
+	}
+	root := filepath.Join(out, report.SnapshotID)
+	manifest := readSnapshotFile(t, root, "manifest.json")
+	if strings.Contains(manifest, marker) {
+		t.Fatalf("manifest leaked credential-shaped base ref: %s", manifest)
+	}
+	if !strings.Contains(manifest, "[REDACTED]") {
+		t.Fatalf("manifest does not contain the redaction placeholder: %s", manifest)
+	}
+}
+
 func TestCaptureRejectsInvalidBaseAndInsideRepoOut(t *testing.T) {
 	requireGitExecutable(t)
 	repo := initSnapshotRepo(t)

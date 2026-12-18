@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
+	"github.com/dhjohan/skewdeploy/internal/redact"
 	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
@@ -42,12 +43,13 @@ type Error struct {
 	Err    error
 }
 
-// Error renders a bounded failure message.
+// Error renders a bounded, control-stripped, credential-redacted message. The
+// wrapped cause remains available through Unwrap but is never rendered here.
 func (e *Error) Error() string {
 	if e.Detail != "" {
-		return e.Op + ": " + e.Detail
+		return redact.RedactString(e.Op + ": " + e.Detail)
 	}
-	return e.Op
+	return redact.RedactString(e.Op)
 }
 
 // Unwrap exposes the single underlying cause.
@@ -223,7 +225,7 @@ func capture(ctx context.Context, opts Options, limits captureLimits) (*Snapshot
 	report := domain.SnapshotReport{
 		SchemaVersion:   domain.SnapshotSchemaVersion,
 		SnapshotID:      filepath.Base(root),
-		BaseRef:         opts.BaseRef,
+		BaseRef:         redact.RedactString(opts.BaseRef),
 		BaseCommit:      baseCommit,
 		HeadCommit:      headCommit,
 		MergeBaseCommit: mergeBase,
