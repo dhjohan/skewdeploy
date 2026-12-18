@@ -153,12 +153,18 @@ live run look non-existent.
 - Each line is one JSON object plus exactly one newline, bounded per line, and
   carries `Redacted = true`.
 - The sequence is contiguous and continues across rotation.
-- Appends write with `O_APPEND|O_CREATE|O_WRONLY`, verify the full write,
-  `Sync`, and close before reporting success.
+- Appends atomically create the active file with
+  `O_APPEND|O_CREATE|O_EXCL|O_WRONLY`, or open an existing file with
+  `O_APPEND|O_WRONLY`. They verify the full write, `Sync`, and close before
+  reporting success. Creating the file also syncs the run directory before
+  success, so the new directory entry is durable on POSIX; appending to an
+  existing file does not repeat that entry sync.
 - The ledger is bounded by two-file rotation: when the active file reaches
   `domain.MaxEventsPerRun`, it is atomically renamed to
   `events.previous.jsonl`, replacing any older retained file, so retained
-  history stays bounded at roughly twice that count.
+  history stays bounded at roughly twice that count. Rotation syncs the run
+  directory after the rename; creating the next active file follows the
+  creation rule above.
 - A failed rotation fails the append and leaves existing files valid; it never
   resets sequence numbering and never reports the log as empty.
 - The last sequence is recomputed from the active file, then the previous file,

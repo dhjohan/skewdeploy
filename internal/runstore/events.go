@@ -134,7 +134,9 @@ func encodeEventLine(e domain.RunEvent, maxEventBytes int) ([]byte, error) {
 
 // appendLineLocked writes one already-validated ledger line to the active
 // file and reports success only after the write is verified, synced, and
-// closed. Rotation is the caller's decision so that a batched transaction
+// closed. A newly created active file also gets a directory sync so its name
+// is durable; appending to an existing file does not repeat that entry sync.
+// Rotation is the caller's decision so that a batched transaction
 // and an unbatched append rotate at exactly the same boundary.
 //
 // op is the operation the caller invoked. The line write is the last step of
@@ -143,7 +145,13 @@ func encodeEventLine(e domain.RunEvent, maxEventBytes int) ([]byte, error) {
 // guards above it do.
 func (s *Store) appendLineLocked(dir string, line []byte, op string) error {
 	active := path.Join(dir, eventsFileName)
-	f, err := s.root.OpenFile(active, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	created := false
+	f, err := s.root.OpenFile(active, os.O_APPEND|os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		created = true
+	} else if errors.Is(err, fs.ErrExist) {
+		f, err = s.root.OpenFile(active, os.O_APPEND|os.O_WRONLY, 0o600)
+	}
 	if err != nil {
 		return newError(domain.ErrorKindStoreIOFailed, op, "failed to open event ledger", err)
 	}
@@ -161,6 +169,11 @@ func (s *Store) appendLineLocked(dir string, line []byte, op string) error {
 	}
 	if cerr := f.Close(); cerr != nil {
 		return newError(domain.ErrorKindStoreIOFailed, op, "failed to close event ledger", cerr)
+	}
+	if created {
+		if derr := s.syncDir(s.root, dir); derr != nil {
+			return newError(domain.ErrorKindStoreIOFailed, op, "failed to sync directory after event ledger creation", derr)
+		}
 	}
 	if s.afterAppend != nil {
 		if herr := s.afterAppend(); herr != nil {
@@ -192,7 +205,7 @@ func (s *Store) rotateLocked(dir string, op string) error {
 		}
 		return newError(domain.ErrorKindStoreIOFailed, op, "failed to rotate event ledger", err)
 	}
-	if err := syncDir(s.root, dir); err != nil {
+	if err := s.syncDir(s.root, dir); err != nil {
 		return newError(domain.ErrorKindStoreIOFailed, op, "failed to sync directory after rotation", err)
 	}
 	return nil

@@ -103,6 +103,11 @@ type Store struct {
 	// so lease behavior is deterministic and never sleeps.
 	now func() time.Time
 
+	// syncDir is the ledger directory-sync boundary. It is the real syncDir
+	// implementation in a Store returned by Open; package-internal tests replace
+	// it per store to observe calls and inject classified failures.
+	syncDir func(*os.Root, string) error
+
 	// Fault hooks are unexported and nil in a Store returned by Open, so
 	// callers of the public API can never inject faults. Only
 	// package-internal tests set them to simulate infrastructure failures.
@@ -175,6 +180,7 @@ func Open(root string, opts Options) (*Store, error) {
 		maxLedgerBytes: orDefault64(opts.MaxLedgerBytes, DefaultMaxLedgerBytes),
 		locks:          make(map[string]*lockSlot),
 		now:            time.Now,
+		syncDir:        syncDir,
 	}
 	if opts.Now != nil {
 		s.now = opts.Now
