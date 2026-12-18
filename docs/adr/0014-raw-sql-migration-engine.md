@@ -29,20 +29,35 @@ database service. It must be deterministic enough to gate later work, but it
 must not become a workflow engine, ORM migration generator, or compatibility
 checker.
 
+The trust boundary is explicit. Migration files are treated as untrusted for
+path handling, hashing, rendering, logging, and evidence: no migration text,
+path, or bound value may cross those boundaries raw. Migration SQL itself,
+however, executes as `db_migrator`, which owns the tracking table it writes.
+The tracking table therefore detects accidental history edits and supports
+cooperative idempotency; it is **not** a security boundary against migration
+SQL that deliberately attacks its own database. A hostile migration can
+delete or rewrite tracking rows, alter the tracking schema, or change other
+database state, because that is what the migrator role is allowed to do. This
+ADR does not attempt to contain malicious migration SQL; it guarantees that
+accidental drift, ambiguous outcomes, and infrastructure failures are never
+reported as success. Migrations that must run with less authority than
+`db_migrator` are out of scope for M6a.
+
 ## Decision
 
 Create `internal/migrations`, a Linux-hosted database migration engine for
 flat, raw PostgreSQL migration files.
 
-The engine has four explicit phases:
+The engine has five explicit phases:
 
 1. **Discover** the direct children of one migration directory, validate their
    names and bounds, and fingerprint their exact bytes.
 2. **Parse** each accepted file with a PostgreSQL-aware lexer that preserves
    statement order and source positions.
-3. **Preflight** the complete discovered set against one tracking table under
-   a session-level advisory lock.
-4. **Apply** pending files in numeric order, one bounded transaction per
+3. **Connect and verify identity**: open one dedicated session, confirm it is
+   `db_migrator` on the run database, and take the session advisory lock.
+4. **Preflight** the complete discovered set against one tracking table.
+5. **Apply** pending files in numeric order, one bounded transaction per
    ordinary file, with a separate explicit contract for non-transactional
    files.
 
@@ -96,6 +111,11 @@ Rules:
 - Test-only files may compose the package with `internal/run` and
   `internal/database` to reproduce the future M6b control flow.
 - No new module dependencies are expected. `pgx/v5` is already pinned.
+  Migration statements are executed through the driver's simple-protocol
+  path so arbitrary DDL is never forced through prepared-statement describe
+  cycles; no parameter is ever bound into a migration statement. Bound
+  parameters are used only for values the engine itself creates, such as
+  tracking-table inserts.
 
 The package is a library. It does not decide when a file should run relative
 to a matrix, seed phase, or lock probe; those are later orchestration concerns.
@@ -104,14 +124,24 @@ to a matrix, seed phase, or lock probe; those are later orchestration concerns.
 
 ### Directory selection and path safety
 
-The caller supplies one migration directory. The engine examines only direct
+The caller supplies one migration directory, and `Apply` requires it to be an
+immutable snapshot for the duration of the operation — for example, the
+isolated snapshot M0B already produces. The engine examines only direct
 children and never follows a subdirectory. It opens the root with `os.Root`
 so every file access remains beneath the selected directory.
+
+Directory membership is not re-scanned after discovery, and the engine does
+not detect files added to the directory after the snapshot was taken. That
+is the caller's contract: whoever passes a mutable directory violates the
+snapshot precondition, and the engine's re-hashing (below) then detects
+changes to the discovered files only. Callers that cannot guarantee an
+immutable snapshot must materialize one before calling `Apply`.
 
 The following inputs are rejected before any database connection:
 
 - an empty, missing, unreadable, or non-directory path;
 - an absolute path presented as a file identifier;
+- a base name longer than 255 bytes;
 - spaces, NULs, controls, or path separators inside an individual file name;
 - symlinks, fifos, sockets, devices, and other non-regular files;
 - a file whose open-time device/inode/size identity changes during reading;
@@ -121,6 +151,11 @@ The following inputs are rejected before any database connection:
 - more than 1 MiB in one file;
 - more than 16 MiB across the migration set;
 - more than 1024 executable statements in one file.
+
+Every entry in the directory that does not match the file grammar is rejected,
+including documentation files such as `README.md`. This is intentional: the
+migration directory must contain only migration files, and the engine does not
+silently ignore entries it does not recognize.
 
 An empty directory is rejected with a discovery failure. An empty or
 comment-only SQL file is rejected as a migration file. M6b decides not to call
@@ -169,14 +204,24 @@ The discovery pass reads every accepted file exactly once to establish size,
 UTF-8 validity, statement count via the lexer, and SHA-256 over the exact
 bytes. It does not normalize newlines or encoding.
 
-Before applying a file, the engine opens it again under the same root, reads
-at most the per-file bound again, verifies regular-file identity as far as the
-platform can establish it, and recomputes SHA-256. The bytes hashed at this
-point are the bytes sent to PostgreSQL.
+Before a file's transaction is opened, the engine opens the file again under
+the same root, reads at most the per-file bound again, verifies regular-file
+identity as far as the platform can establish it, and recomputes SHA-256. The
+bytes hashed at this point are the bytes sent to PostgreSQL. Revalidation
+happens before `BEGIN`, never after it: a `SOURCE_CHANGED` failure aborts
+before any transaction exists, so revalidation cannot leave a half-open
+transaction behind.
 
 If the file disappeared, changed size, changed digest, or fails to decode as
-strict UTF-8, the engine returns `SOURCE_CHANGED` before executing that file.
-It never executes a different file under a previously discovered checksum.
+strict UTF-8, the engine returns `SOURCE_CHANGED` and executes nothing from
+that file. It never executes a different file under a previously discovered
+checksum.
+
+Re-hashing detects changes to the files that were discovered. It does not and
+cannot detect files added to the directory after discovery; that case is
+excluded by the immutable-snapshot precondition above, not by the re-hash. The
+engine does not claim protection against a caller that mutates the directory
+during `Apply`.
 
 ## PostgreSQL-aware lexing
 
@@ -194,6 +239,13 @@ It recognizes:
 - dollar-quoted strings, including `$$...$$` and `$tag$...$tag$`;
 - arbitrary statement payload inside those quoted or commented regions;
 - CRLF, LF, and mixed line endings while retaining byte offsets for errors.
+
+Keyword and marker recognition is case-insensitive ASCII where PostgreSQL is
+case-insensitive: `E'...'` vs `e'...'`, `U&'...'` vs `u&'...'`, and the
+keywords named in the transaction policy and non-transactional directive are
+matched regardless of case. The directive marker itself
+(`-- skewdeploy: nontransactional`) is matched exactly as written; only the
+surrounding SQL keyword recognition is case-insensitive.
 
 It rejects the input rather than guessing when it sees:
 
@@ -280,8 +332,11 @@ When the directive is present:
 1. the engine does not open an explicit transaction;
 2. it executes statements sequentially;
 3. it inserts the tracking row only after every statement succeeds;
-4. failure is reported as `PARTIAL_OR_UNKNOWN`, with the number of statements
-   known to have started/completed;
+4. failure is reported as `PARTIAL_OR_UNKNOWN`, with the entry's
+   `acknowledgedCount` set to the number of statements the driver reported as
+   succeeded. The failing statement's effect is unknown — the driver returned
+   an error, not a disposition — and no count implies the failing statement
+   did or did not take effect;
 5. it never claims that earlier statements were rolled back;
 6. it never automatically retries or rewrites the file.
 
@@ -299,9 +354,9 @@ database:
 CREATE SCHEMA IF NOT EXISTS skewdeploy;
 
 CREATE TABLE IF NOT EXISTS skewdeploy.schema_migrations (
-    version         bigint       NOT NULL PRIMARY KEY,
-    name            text         NOT NULL,
-    sha256          char(64)     NOT NULL,
+    version         bigint       NOT NULL PRIMARY KEY CHECK (version >= 0),
+    name            text         NOT NULL CHECK (char_length(name) BETWEEN 1 AND 255),
+    sha256          char(64)     NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     statement_count integer      NOT NULL CHECK (statement_count >= 1),
     mode            text         NOT NULL CHECK (mode IN ('transactional', 'nontransactional')),
     applied_at      timestamptz  NOT NULL DEFAULT now()
@@ -309,39 +364,109 @@ CREATE TABLE IF NOT EXISTS skewdeploy.schema_migrations (
 ```
 
 The engine creates the schema/table if absent. If the schema or table exists,
-it must match this shape exactly and remain owned by the migrator. Missing or
-mismatched columns, table ownership by another role, a different checksum type,
-or rows with invalid versions/checksums are `TRACKING_FAILED`; the engine does
-not alter or repair an incompatible schema.
+it must match this shape exactly — columns, types, constraints, and ownership —
+and remain owned by the migrator. Missing or mismatched columns or constraints,
+table or schema ownership by another role, a non-bigint checksum column, or rows
+violating the column constraints are `TRACKING_FAILED`; the engine does not
+alter or repair an incompatible schema. `char(64)` plus the regular-expression
+check pin `sha256` to lowercase hexadecimal digests.
 
 The database user is the migrator. It must not grant application roles write
 access to `skewdeploy.schema_migrations`.
 
+Tracking-table reads are bounded. Discovery accepts at most 256 files, but the
+table legitimately holds the database's whole migration history, so the read
+bound is separate: `maxTrackingRows` is a fixed constant of 10000. The engine
+first checks `SELECT count(*)` against that bound and then reads at most
+`maxTrackingRows + 1` rows with an explicit `LIMIT`; an overflow in either
+check is `TRACKING_FAILED`, never an unbounded allocation. Each returned row is
+validated in Go as well (nonnegative version, name length at most 255 bytes,
+lowercase 64-character hexadecimal checksum, mode enum) so a hostile or
+corrupted table cannot smuggle unbounded or malformed values into memory.
+Rows that fail validation are `TRACKING_FAILED`, not skipped.
+
 `sha256` is the lowercase hexadecimal digest of the exact file bytes. `name` is
-the validated base name, without a path. `statement_count` is the number of
-statements actually executed successfully. `applied_at` is diagnostic only.
+the full validated base name, including the `.sql` extension, never a path.
+`statement_count` is the number of lexer-emitted statements in the file, and it
+is written only when every one of those statements succeeded; a committed row
+therefore always means a complete file. `applied_at` is diagnostic only.
+
+### Identity verification
+
+Immediately after opening the SQL connection and before creating the schema,
+touching tracking state, or running any migration statement, the engine runs:
+
+```sql
+SELECT current_user, current_database();
+```
+
+The result must be exactly `database.RoleMigrator` and
+`database.DatabaseName`. Any other pair — including a valid `app_runtime`
+session, a migrator session pointed at a different database, or a superuser
+session — fails with `IDENTITY_MISMATCH` before any other database action.
+`database.DSN` is an opaque secret wrapper; the engine never infers identity
+from the DSN string, only from the server's own report. A real-PostgreSQL test
+must prove that the application DSN is refused before any migration statement
+executes.
 
 ### Locking
 
 Before reading tracking state, the engine takes a PostgreSQL session advisory
-lock using a constant built from the ASCII bytes of
-`skewdeploy.schema-migrations`. The key is not derived from a path, run ID,
-repository name, or credential.
+lock on a fixed key derived as follows: take the first 8 bytes of
+`SHA-256("skewdeploy.schema-migrations")` (the ASCII bytes of that literal),
+interpret them as a big-endian signed 64-bit integer, and use that value as the
+`bigint` argument to `pg_advisory_lock`. The derivation is pinned so that
+separate processes and future implementations agree on the key. It is not
+derived from a path, run ID, repository name, or credential.
 
-The lock is held for the whole preflight and apply operation on one pooled
-connection. It prevents two concurrent applications from both observing the
-pre-migration tracking state and both applying the same files. The session is
-closed on every exit, releasing the lock even if the caller's context is
-cancelled.
+The lock is held for the whole preflight and apply operation on one dedicated
+single-connection pool. It prevents two concurrent applications from both
+observing the pre-migration tracking state and both applying the same files.
 
-Lock acquisition participates in the operation deadline. Lock wait is not an
-authorization failure and is never treated as a lost claim.
+Lock acquisition participates in the operation deadline (see "Operation
+deadline and cleanup"). Lock wait is not an authorization failure and is never
+treated as a lost claim.
+
+### Operation deadline and cleanup
+
+`ApplyOptions` requires a positive `Timeout`. If the caller's context already
+carries an earlier deadline, that earlier deadline wins; otherwise the engine
+derives its own timeout context from `Timeout`. `Apply` called with a
+non-positive `Timeout` fails with `INVALID_REQUEST` before any database
+activity. A nil-timeout caller context is therefore never a source of
+unbounded waiting: every database operation this engine issues carries a
+deadline.
+
+What the deadline bounds, honestly:
+
+- identity verification, advisory-lock acquisition, preflight reads, tracking
+  inserts, statements, and `COMMIT` are all issued with the deadline context;
+  canceling the context surfaces `CANCELLED` or `TIMEOUT` as classified.
+- `database/sql.Tx.Rollback()` accepts no context. On a failure that is not a
+  commit attempt, the engine calls `Rollback()` exactly once. That call is not
+  time-bounded by the standard library, and the engine does not pretend
+  otherwise; a rollback error is not swallowed: it joins the failure as
+  `ROLLBACK_FAILED`.
+- The migration session uses a dedicated single-connection pool that is closed
+  on every exit path. `DB.Close` waits for queries already started on the
+  server, so cleanup waits on server behavior for an in-flight statement and is
+  not an independent timeout guarantee. If closing the pool fails and no
+  earlier failure exists, the error is `INTERNAL`; otherwise the close failure
+  is recorded as a diagnostic attribute on the primary failure.
+- A server-side statement that ignores cancellation, or a rollback that
+  blocks, is not interrupted by the deadline. The deadline guarantees the
+  engine stops *issuing* work and reports a classified failure; it does not
+  guarantee the server stops executing.
+
+Tests for lock-wait timeout, statement cancellation, rollback failure, and
+cleanup behavior must use fakes and synchronization, never wall-clock sleeps.
 
 ### Complete-set preflight
 
 Before any pending migration executes:
 
-1. Load every row in `skewdeploy.schema_migrations`.
+1. Load rows from `skewdeploy.schema_migrations` using the bounded read
+   defined above (count check, then `LIMIT maxTrackingRows + 1`).
 2. Validate all rows against the table invariants.
 3. Normalize and validate the discovered set.
 4. Compare both sets completely.
@@ -370,25 +495,32 @@ enumeration order.
 
 ### Apply and tracking atomicity
 
-For each pending transactional file:
+For each pending transactional file, in order:
 
-1. Begin the file transaction.
-2. Re-open and re-hash the file immediately before execution.
+1. Re-open and re-hash the file under the same root, before any transaction
+   is opened for it.
+2. Begin the file transaction.
 3. Execute statements in ordinal order.
 4. Insert its tracking row in that same transaction.
 5. Commit once.
 
-If step 2 detects a change, no statements from that file have run and the
-error is `SOURCE_CHANGED`.
+If step 1 detects a change, no transaction exists yet for that file, no
+statement from it has run, and the error is `SOURCE_CHANGED`. Earlier files in
+the same invocation that already committed remain committed; later files are
+never opened. The report shows the changed file and every later file as
+`NOT_STARTED`, with the error carrying `SOURCE_CHANGED`.
 
-If a statement fails, rollback is attempted with a short detached context so
-caller cancellation does not suppress cleanup. The failed file contributes no
-tracking row and no surviving effects in the ordinary transactional case.
+If a statement fails, the engine calls `Rollback()` once. The rollback call is
+not context-bounded (see "Operation deadline and cleanup"); its error, if any,
+joins the failure as `ROLLBACK_FAILED`. The failed file contributes no tracking
+row and no surviving effects in the ordinary transactional case.
 
-For a non-transactional file, steps 1, 5, and rollback do not apply. The
-tracking row is inserted after the last statement. A failure means the actual
-state must be inspected before retry; the engine reports completed statement
-count and `PARTIAL_OR_UNKNOWN`, not success and not rollback.
+For a non-transactional file, steps 2 and 5 and the rollback do not apply;
+step 1 (re-hash before execution) applies unchanged. The tracking row is
+inserted after the last statement. A failure means the actual state must be
+inspected before retry; the engine reports `acknowledgedCount` — the
+statements the driver acknowledged as succeeded — and `PARTIAL_OR_UNKNOWN`,
+not success and not rollback. The failing statement's effect is unknown.
 
 ## Idempotence, commit ambiguity, and retries
 
@@ -417,7 +549,6 @@ The engine returns an in-memory result with schema version
 ```text
 schemaVersion
 runID
-mode
 startedAt
 completedAt
 complete
@@ -427,20 +558,65 @@ entries[] {
   sha256
   mode
   statementCount
-  status                 COMPLETED | ALREADY_APPLIED | ROLLED_BACK | PARTIAL_OR_UNKNOWN | NOT_STARTED
+  acknowledgedCount
+  status                 COMPLETED | ALREADY_APPLIED | ROLLED_BACK |
+                         PARTIAL_OR_UNKNOWN | COMMIT_STATUS_UNKNOWN |
+                         NOT_STARTED
 }
 ```
 
-`runID` is validated with the same contract as domain run identifiers.
-`name` is the bounded base name, never an absolute path. `complete` is true
-only when every discovered file is either already applied or newly applied and
-all tracking rows were committed. A returned error always means the overall
-operation did not complete successfully, even if some earlier files committed.
+There is deliberately no top-level `mode`: a mixed migration set has no single
+mode, and per-entry `mode` already carries it.
+
+Field semantics:
+
+- `runID` is validated with the same contract as domain run identifiers; a
+  failure is `INVALID_REQUEST`.
+- `name` is the full base name of the file, including the `.sql` extension
+  (e.g. `001_initial.sql`), never a path.
+- `version`, `name`, `sha256`, `mode`, and `statementCount` describe the file
+  as discovered, not as applied. `statementCount` is the number of
+  lexer-emitted statements in the file.
+- `acknowledgedCount` is the number of statements whose driver call returned
+  success, counted in execution order. It equals `statementCount` for
+  `COMPLETED` entries. For `PARTIAL_OR_UNKNOWN` it is the succeeded prefix
+  before the failure; the failing statement is never counted. For
+  `ROLLED_BACK` it records what the driver acknowledged before the rollback
+  discarded those effects. For `NOT_STARTED` it is zero.
+- `startedAt` is set from the injected clock when `Apply` begins, before
+  discovery. `completedAt` is set when the returned values are finalized, on
+  success and on failure alike. Tests inject the clock; production defaults
+  to `time.Now`.
+- `complete` is true only when every discovered file is either already applied
+  or newly applied and all tracking rows were committed. A returned error
+  always means the overall operation did not complete successfully, even if
+  some earlier files committed, and `complete` is then false.
+- The report is always returned, never nil. If discovery itself fails,
+  `entries` is empty and the error is `DISCOVERY_FAILED`; otherwise the
+  report contains one entry per discovered file, in version order, and no
+  file is ever omitted from the entries slice.
+
+Deterministic per-entry status mapping:
+
+| Situation | Entry status |
+|---|---|
+| File applied by this invocation, tracking row committed | `COMPLETED` |
+| File already applied with identical tracked fields, skipped | `ALREADY_APPLIED` |
+| Transactional file failed; rollback succeeded or was attempted and succeeded | `ROLLED_BACK` |
+| Non-transactional file failed after some statements were acknowledged | `PARTIAL_OR_UNKNOWN` |
+| Commit issued; outcome unknown | `COMMIT_STATUS_UNKNOWN` |
+| File never opened or never reached execution (earlier failure, preflight rejection, `SOURCE_CHANGED`) | `NOT_STARTED` |
+
+On preflight failure (`DRIFT`, `OUT_OF_ORDER`, `TRACKING_FAILED`), no file is
+executed and every entry is `NOT_STARTED`. On a mid-apply failure, earlier
+files keep their actual outcome, the failing file takes its mapped status,
+and all later files are `NOT_STARTED`.
 
 The error vocabulary is package-owned:
 
 ```text
 INVALID_REQUEST
+IDENTITY_MISMATCH
 DISCOVERY_FAILED
 SOURCE_CHANGED
 UNSUPPORTED_SQL
@@ -455,13 +631,34 @@ CANCELLED
 INTERNAL
 ```
 
-Errors may carry SQLSTATE as a separate structured field. SQLSTATE is never
-interpreted as a compatibility result. Every error carries a fixed safe
-detail string code and an operation name. Raw driver messages, SQL text,
-bound values, DSNs, server-side paths, and bound parameter values are never
-copied into the public rendering. `errors.As` can retrieve the package error;
-`Unwrap` preserves the cause for internal classification, but no caller may
-log or render it directly without the package's redaction rules.
+Every package error carries these structured fields, populated as far as the
+context allows:
+
+```text
+version          the migration version, when a specific file is involved
+name             the file base name, when a specific file is involved
+statementOrdinal the 1-based ordinal, when a specific statement is involved
+line             the 1-based source line, when a specific statement is involved
+sqlState         the five-character SQLSTATE, whenever PostgreSQL supplied one
+```
+
+Rules:
+
+- `version` and `name` are populated whenever the failure involves a specific
+  file, including discovery and re-hash failures.
+- `statementOrdinal` and `line` are populated whenever the failure involves a
+  specific statement.
+- `sqlState` is populated whenever PostgreSQL supplied one; it is never
+  invented from driver prose.
+- None of these fields ever contains SQL text, bound values, driver prose,
+  DSNs, server paths, or credentials.
+- SQLSTATE is never interpreted as a compatibility result.
+- Every error carries a fixed safe detail string code and an operation name.
+  Raw driver messages, SQL text, bound values, DSNs, server-side paths, and
+  bound parameter values are never copied into the public rendering.
+  `errors.As` can retrieve the package error; `Unwrap` preserves the cause
+  for internal classification, but no caller may log or render it directly
+  without the package's redaction rules.
 
 Context cancellation and deadline exceeded are classified before driver text
 until a commit has been issued: `CANCELLED` and `TIMEOUT` outrank
@@ -482,7 +679,11 @@ trusted author. This contract therefore applies:
 - bind parameters only for values the engine creates, never by concatenating
   migration text;
 - use least-privilege `db_migrator`; `app_runtime` is never accepted as an
-  `Apply` credential;
+  `Apply` credential, and the engine verifies the session identity itself
+  (see "Identity verification") rather than trusting the caller's claim;
+- remember that migration SQL runs as `db_migrator` and can by construction
+  rewrite or delete tracking rows; the tracking table detects accidental
+  drift and supports cooperative idempotency, never malicious SQL;
 - treat all statement counts, names, and checksums as metadata, not secrets;
   still bound and sanitize their rendering at the API boundary.
 
@@ -496,8 +697,9 @@ The implementation is intentionally split:
 
 1. **M6a-1 discovery and lexer:** file discovery, validation, hashing,
    statement parsing, source positions, and pure unit tests. No database.
-2. **M6a-2 apply engine:** database sessions, advisory lock, tracking-table
-   setup, preflight, transaction handling, rollback, reports, and fakes.
+2. **M6a-2 apply engine:** database sessions, identity verification,
+   advisory lock, tracking-table setup, bounded preflight, transaction
+   handling, deadline/cleanup behavior, reports, and fakes.
 3. **M6a-3 real-PostgreSQL gate:** one integration lifecycle per concern, with
    apply, reapply, drift, transactional rollback, and non-transactional
    directive fixtures. Register the suite in the CI real-Docker and repeated
@@ -510,6 +712,11 @@ The intended public surface is deliberately small:
 ```text
 Discover(dir) -> Discovery
 Apply(ctx, database.DSN, dir, ApplyOptions) -> (Report, error)
+
+ApplyOptions {
+  Timeout time.Duration   // required, positive; earlier caller-context deadline wins
+  Now     func() time.Time // injected clock; nil defaults to time.Now
+}
 ```
 
 The exact Go names may change during implementation, but the semantic phases
@@ -578,8 +785,10 @@ migrator is the only accepted credential.
   execution, rollback, and commit-ambiguity failures from compatibility
   evidence.
 - CI can falsify safety properties without relying on prose documentation.
-- A migration directory change after discovery is detected at execution, not
-  merely by trusting the earlier scan.
+- A change to a discovered file after discovery is detected at execution,
+  before that file's transaction opens. Changes to the directory's membership,
+  such as newly added files, are not detectable by re-hashing and are excluded
+  by the immutable-snapshot precondition on `Apply`.
 - The tracking schema becomes part of the migrated database and travels with
   template clones. Cloned cells therefore carry the same migration frontier.
 - Future M8 adapters may emit these files, but may not bypass the engine or
@@ -593,9 +802,22 @@ M6a is not complete until all of these are green:
   source positions, directives, and failure mapping;
 - fake-backed tests for preflight drift, out-of-order history, reapply,
   transactional rollback, tracking-row atomicity, advisory-lock behavior,
-  commit ambiguity, and error rendering;
-- a Linux real-PostgreSQL integration in CI for apply, reapply, drift, and
-  rollback;
+  commit ambiguity, error rendering, and report status mapping (including
+  mixed transactional/non-transactional sets, preflight failure entries, and
+  injected-clock timestamps);
+- fake-backed tests for the operation deadline: lock-wait timeout, statement
+  cancellation, rollback failure joined as `ROLLBACK_FAILED`, commit issued at
+  the deadline edge, and cleanup/close behavior — all with synchronization,
+  never wall-clock sleeps;
+- fake-backed tests for bounded tracking reads: row-count overflow classified
+  as `TRACKING_FAILED`, malformed rows (bad checksum shape, negative version,
+  oversized name, unknown mode), and tracking-table shape mismatch;
+- fake-backed tests proving identity verification runs before any migration
+  statement or tracking-schema action, and that an `app_runtime` DSN is
+  refused with `IDENTITY_MISMATCH`;
+- a Linux real-PostgreSQL integration in CI for apply, reapply, drift,
+  rollback, identity refusal of the application DSN, and bounded tracking-read
+  fixtures;
 - `-count=5` execution of both real-Docker and repeated daemon-backed suites;
 - `go test ./... -race -count=1` on Linux CI;
 - architecture guards proving package direction, no `run` import in
