@@ -282,3 +282,71 @@ them.
   `Integration` name filter; locally (no daemon) it skips with the
   written prerequisite, and CI's result decides whether ADR 0013 stands
   or must be amended before the service is written.
+
+## As-built: strict digest-pinned image validation (audit remediation Step 5)
+
+The audit found the image-pinning gate was a substring check: every
+contract that "required a digest-pinned image" only tested
+`strings.Contains(image, "@sha256:")`, so `name:tag@sha256:...`, a
+truncated or uppercase digest, a sha512 pin, surrounding whitespace, or a
+non-normalized repository all passed. The pin — the one thing that makes a
+container reproducible and its image tamper-evident — was not actually
+enforced. Step 5 replaces every loose check with one strict canonical rule
+and makes the Docker adapter verify the facts it returns.
+
+### The canonical rule (`oci.IsPinnedImageReference`)
+
+A pinned image reference is accepted only as
+`<normalized lowercase repository>@sha256:<64 lowercase hex>`, with no
+tag, no surrounding text, and no control characters. The predicate is
+exported (`oci.IsPinnedImageReference`) so every consumer boundary — the
+container spec, the sandbox policy, the evidence record — enforces exactly
+one rule instead of three drifting substring checks. It is built on
+`distribution/reference`'s `ParseNormalizedNamed` (already a direct
+dependency; no new module): a reference is canonical only if it already
+equals its own normalization, so `alpine`, `library/alpine`,
+`docker.io/alpine`, and `index.docker.io/...` are all refused in favour of
+`docker.io/library/alpine`. `name:tag@digest` is refused by rejecting any
+parsed reference that also implements `Tagged`; the digest is then checked
+to be exactly `sha256:` plus 64 lowercase hex (the old check accepted
+uppercase via `hex.DecodeString`).
+
+The rule is enforced in three places, all pre-daemon-contact and all
+`INVALID_SPEC`:
+
+- `ResolvedImage.Validate` now requires a canonical reference that matches
+  its `Digest`, a lowercase sha256 digest, and a well-formed platform
+  (OS and Arch mandatory, Variant optional, each a bounded lowercase
+  token).
+- `ContainerSpec.Validate` requires the spec image to be a canonical pin.
+- `sandbox.Spec.Validate` and `domain.ExecutionEvidence.Validate` enforce
+  the same rule; `domain` re-implements it stdlib-only (its import
+  allowlist forbids importing `oci`), as a strict subset of the OCI grammar
+  documented in `internal/domain/image.go`. The two mutation tables are
+  kept in lockstep.
+
+### The adapter verifies what it returns
+
+`DockerRuntime` no longer trusts the daemon's answers:
+
+- `ResolveImage` validates the requested platform before any daemon
+  contact and refuses a descriptor digest that is not lowercase sha256.
+- The index path reads the child digest from `RepoDigests` but selects the
+  entry whose repository matches the resolved one (`selectRepoDigest`),
+  failing closed: any malformed entry — even one for another repository —
+  fails the whole resolution rather than being silently skipped.
+- The inspected platform is reconciled against the request
+  (`reconcileInspectedPlatform`): a daemon that reports a conflicting
+  platform is `PLATFORM_MISMATCH`, a malformed report is `PULL_FAILED`, and
+  an empty report is only accepted when the caller asked for a specific
+  platform. The adapter never overwrites the inspected platform with the
+  request anymore.
+- Every returned `ResolvedImage` is validated before it leaves the
+  package.
+
+Falsification probes confirmed each guard: neutering `IsPinnedImageReference`
+fails the canonical-pin and resolution tables; first-entry-wins repo-digest
+selection pins the wrong repository's digest; ignoring the inspected
+platform drops the `PLATFORM_MISMATCH` refusal. Real-Docker coverage
+(`TestDockerResolvePinsCanonicalReferenceIntegration`) proves the canonical
+pin and pinned re-pull against a live daemon in CI.

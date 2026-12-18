@@ -32,8 +32,10 @@ const (
 // restrictive reading: anything the caller does not explicitly set is
 // validated against the policy minimum, not silently hardened.
 type Spec struct {
-	// Image is the digest-pinned reference (ResolvedImage.Reference).
-	// Tag-only references are refused: pinning is a policy requirement.
+	// Image is the canonical digest-pinned reference
+	// (ResolvedImage.Reference): repository@sha256:<64 lowercase hex>.
+	// Tag-only and non-normalized references are refused: pinning is a
+	// policy requirement.
 	Image string
 	// Name is the container name; empty lets the daemon assign one.
 	Name string
@@ -72,8 +74,8 @@ type Spec struct {
 // daemon contact, and each rule is mutation-tested. The compiled spec is
 // always at least this strict regardless of what the caller asked for.
 func (s Spec) Validate() error {
-	if strings.TrimSpace(s.Image) == "" || !strings.Contains(s.Image, "@sha256:") {
-		return invalid("sandbox image must be digest-pinned (name@sha256:...)")
+	if !oci.IsPinnedImageReference(s.Image) {
+		return invalid("sandbox image must be a canonical digest-pinned reference (repository@sha256:<64 lowercase hex>)")
 	}
 	if s.UID == "" || isRootUID(s.UID) {
 		return invalid("sandbox workload must run as a non-root numeric uid")

@@ -95,15 +95,39 @@ func TestExecutionEvidenceValidateMutations(t *testing.T) {
 	}
 
 	mutations := map[string]func(*ExecutionEvidence){
-		"wrong schema":      func(e *ExecutionEvidence) { e.SchemaVersion = "skewdeploy.execution.v0" },
-		"empty schema":      func(e *ExecutionEvidence) { e.SchemaVersion = "" },
-		"invalid run id":    func(e *ExecutionEvidence) { e.RunID = testEscapeRunID },
-		"empty name":        func(e *ExecutionEvidence) { e.ContainerName = "" },
-		"blank name":        func(e *ExecutionEvidence) { e.ContainerName = "  " },
-		"overlong name":     func(e *ExecutionEvidence) { e.ContainerName = strings.Repeat("a", MaxExecutionContainerNameLen+1) },
-		"control in name":   func(e *ExecutionEvidence) { e.ContainerName = "cell\n0" },
-		"unpinned image":    func(e *ExecutionEvidence) { e.Image = "alpine:latest" },
-		"empty image":       func(e *ExecutionEvidence) { e.Image = "" },
+		"wrong schema":    func(e *ExecutionEvidence) { e.SchemaVersion = "skewdeploy.execution.v0" },
+		"empty schema":    func(e *ExecutionEvidence) { e.SchemaVersion = "" },
+		"invalid run id":  func(e *ExecutionEvidence) { e.RunID = testEscapeRunID },
+		"empty name":      func(e *ExecutionEvidence) { e.ContainerName = "" },
+		"blank name":      func(e *ExecutionEvidence) { e.ContainerName = "  " },
+		"overlong name":   func(e *ExecutionEvidence) { e.ContainerName = strings.Repeat("a", MaxExecutionContainerNameLen+1) },
+		"control in name": func(e *ExecutionEvidence) { e.ContainerName = "cell\n0" },
+		"unpinned image":  func(e *ExecutionEvidence) { e.Image = "alpine:latest" },
+		"empty image":     func(e *ExecutionEvidence) { e.Image = "" },
+		"tagged digest image": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/library/alpine:latest@sha256:" + strings.Repeat("a", 64)
+		},
+		"short digest image": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/library/alpine@sha256:abc"
+		},
+		"uppercase hex digest": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/library/alpine@sha256:" + strings.Repeat("A", 64)
+		},
+		"uppercase repository": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/library/Alpine@sha256:" + strings.Repeat("a", 64)
+		},
+		"non-canonical docker.io": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/alpine@sha256:" + strings.Repeat("a", 64)
+		},
+		"unnormalized short name": func(e *ExecutionEvidence) {
+			e.Image = "alpine@sha256:" + strings.Repeat("a", 64)
+		},
+		"trailing newline image": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/library/alpine@sha256:" + strings.Repeat("a", 64) + "\n"
+		},
+		"sha512 digest image": func(e *ExecutionEvidence) {
+			e.Image = "docker.io/library/alpine@sha512:" + strings.Repeat("a", 128)
+		},
 		"unknown outcome":   func(e *ExecutionEvidence) { e.Outcome = "UNKNOWN" },
 		"zero startedAt":    func(e *ExecutionEvidence) { e.StartedAt = time.Time{} },
 		"negative duration": func(e *ExecutionEvidence) { e.DurationMillis = -1 },
@@ -169,6 +193,51 @@ func TestExecutionEvidenceValidateMutations(t *testing.T) {
 		mutate(&evidence)
 		if err := evidence.Validate(); err != nil {
 			t.Fatalf("%s: Validate = %v, want nil", name, err)
+		}
+	}
+}
+
+// TestExecutionEvidenceImagePinningParity pins the domain-side mirror of the
+// canonical image rule (the stdlib-pure counterpart of internal/oci's
+// IsPinnedImageReference): the accepted and refused shapes match the oci
+// table, so evidence can never carry an image a runtime refused.
+func TestExecutionEvidenceImagePinningParity(t *testing.T) {
+	t.Parallel()
+	hex64 := strings.Repeat("a", 64)
+	valid := map[string]bool{
+		"docker.io/library/alpine@sha256:" + hex64:       true,
+		"localhost/alpine@sha256:" + hex64:               true,
+		"localhost:5000/team/app@sha256:" + hex64:        true,
+		"registry.example.com/a.b/c_d-e@sha256:" + hex64: true,
+	}
+	invalid := []string{
+		"",
+		"alpine@sha256:" + hex64,           // no registry component
+		"library/alpine@sha256:" + hex64,   // no registry component
+		"docker.io/alpine@sha256:" + hex64, // normalizes to library/alpine
+		"index.docker.io/library/alpine@sha256:" + hex64, // normalizes to docker.io
+		"docker.io/library/alpine:latest@sha256:" + hex64,
+		"docker.io/library/alpine@sha256:" + strings.Repeat("A", 64), // uppercase hex
+		"docker.io/library/alpine@sha512:" + strings.Repeat("a", 128),
+		"docker.io/library/alpine@sha256:" + hex64 + "\n",
+		"docker.io/library/alpine@@sha256:" + hex64,
+		"docker.io/library/Alpine@sha256:" + hex64,
+		"host:99999/app@sha256:" + hex64,
+		"a..b/c@sha256:" + hex64,
+		"prefix docker.io/library/alpine@sha256:" + hex64,
+	}
+	for image := range valid {
+		evidence := validEvidence()
+		evidence.Image = image
+		if err := evidence.Validate(); err != nil {
+			t.Errorf("image %q: Validate = %v, want nil", image, err)
+		}
+	}
+	for _, image := range invalid {
+		evidence := validEvidence()
+		evidence.Image = image
+		if err := evidence.Validate(); err == nil {
+			t.Errorf("image %q: Validate = nil, want a refusal", image)
 		}
 	}
 }

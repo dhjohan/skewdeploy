@@ -85,7 +85,7 @@ func TestRecordResourceDependencyOrderClose(t *testing.T) {
 	now := testNow()
 	rt := oci.NewFakeRuntime()
 	rt.SeedNetwork("net-1", true)
-	created, err := rt.Create(testBackground, oci.ContainerSpec{Name: "cell-0", Image: "docker.io/library/alpine@sha256:x"})
+	created, err := rt.Create(testBackground, oci.ContainerSpec{Name: "cell-0", Image: "docker.io/library/alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 	if err != nil {
 		t.Fatalf("fake Create = %v, want nil", err)
 	}

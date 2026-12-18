@@ -49,6 +49,7 @@ type fakeDockerClient struct {
 	distQueue  []distOutcome
 	pullErr    error
 	pullWait   error
+	pullRef    string
 	pullOpts   *client.ImagePullOptions
 	inspectImg client.ImageInspectResult
 	inspectErr error
@@ -110,10 +111,11 @@ func (f *fakePullResponse) Wait(context.Context) error { return f.waitErr }
 func (f *fakePullResponse) Close() error               { return nil }
 func (f *fakePullResponse) Read([]byte) (int, error)   { return 0, io.EOF }
 
-func (f *fakeDockerClient) ImagePull(_ context.Context, _ string, options client.ImagePullOptions) (client.ImagePullResponse, error) {
+func (f *fakeDockerClient) ImagePull(_ context.Context, ref string, options client.ImagePullOptions) (client.ImagePullResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("pull")
+	f.pullRef = ref
 	opts := options
 	f.pullOpts = &opts
 	if f.pullErr != nil {
@@ -224,11 +226,13 @@ func manifestResult(digest string, platform oci.Platform) client.DistributionIns
 }
 
 // indexResult builds a multi-arch index reply listing both test platforms.
-func indexResult(digest string) client.DistributionInspectResult {
+// Every index in these tests resolves through the same index digest, so it is
+// fixed here rather than parameterized.
+func indexResult() client.DistributionInspectResult {
 	return client.DistributionInspectResult{DistributionInspect: registry.DistributionInspect{
 		Descriptor: ocispec.Descriptor{
 			MediaType: ocispec.MediaTypeImageIndex,
-			Digest:    godigest.Digest(digest),
+			Digest:    godigest.Digest(testDigestI),
 		},
 		Platforms: []ocispec.Platform{
 			{OS: testOSLinux, Architecture: testArchAMD64},
@@ -301,7 +305,7 @@ func TestDockerResolvePlatformMismatch(t *testing.T) {
 // pull+inspect to the requested platform's child digest.
 func TestDockerResolveIndexPullsChild(t *testing.T) {
 	t.Parallel()
-	idx := indexResult(testDigestI)
+	idx := indexResult()
 	fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
 	fake.inspectImg = client.ImageInspectResult{}
 	fake.inspectImg.RepoDigests = []string{"docker.io/library/alpine@" + testDigestB}
@@ -385,7 +389,7 @@ func TestDockerResolveUnauthorizedIsNotFound(t *testing.T) {
 // does not carry fails before any pull.
 func TestDockerResolveIndexPlatformNotListed(t *testing.T) {
 	t.Parallel()
-	idx := indexResult(testDigestI)
+	idx := indexResult()
 	fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
 	r := oci.NewDockerRuntime(fake)
 
@@ -664,6 +668,193 @@ func TestDockerNetworkOps(t *testing.T) {
 	fake.networkInspectEr = errors.Join(errors.New("network not found"), errdefs.ErrNotFound)
 	if _, err := r.InspectNetwork(testBackground, testNetworkID); !oci.IsNotFound(err) {
 		t.Fatalf("absent inspect IsNotFound = false (%v), want true", err)
+	}
+}
+
+// TestDockerResolveRejectsInvalidRequestedPlatform: a malformed requested
+// platform is INVALID_SPEC before any daemon contact.
+func TestDockerResolveRejectsInvalidRequestedPlatform(t *testing.T) {
+	t.Parallel()
+	for name, platform := range map[string]oci.Platform{
+		"os without arch":     {OS: testOSLinux},
+		"arch without os":     {Arch: testArchAMD64},
+		"variant without os":  {Variant: "v7"},
+		"uppercase os":        {OS: "Linux", Arch: testArchAMD64},
+		"whitespace in arch":  {OS: testOSLinux, Arch: "amd 64"},
+		"overlong token":      {OS: strings.Repeat("l", 33), Arch: testArchAMD64},
+		"bad separator":       {OS: testOSLinux, Arch: "amd//64"},
+		"pathy arch":          {OS: testOSLinux, Arch: "amd/64"},
+		"leading separator":   {OS: "-linux", Arch: testArchAMD64},
+		"overlong variant":    {OS: testOSLinux, Arch: testArchARM64, Variant: strings.Repeat("v", 33)},
+		"variant with spaces": {OS: testOSLinux, Arch: testArchARM64, Variant: "v8 beta"},
+	} {
+		fake := &fakeDockerClient{}
+		r := oci.NewDockerRuntime(fake)
+		_, err := r.ResolveImage(testBackground, "alpine:latest", platform)
+		if oci.KindOf(err) != oci.FailureKindInvalidSpec {
+			t.Errorf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
+		}
+		if len(fake.calls) != 0 {
+			t.Errorf("%s: calls = %v, want none (validation precedes daemon contact)", name, fake.calls)
+		}
+	}
+}
+
+// TestDockerResolveRejectsNonSHA256DescriptorDigest: a descriptor digest that
+// is not sha256 is never pinned into a reference.
+func TestDockerResolveRejectsNonSHA256DescriptorDigest(t *testing.T) {
+	t.Parallel()
+	sha512 := "sha512:" + strings.Repeat("ab", 64)
+	fake := &fakeDockerClient{distQueue: []distOutcome{
+		{res: manifestResult(sha512, testPlatformAMD64)},
+		{res: manifestResult(sha512, testPlatformAMD64)},
+	}}
+	r := oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:latest", testPlatformAMD64); oci.KindOf(err) != oci.FailureKindInvalidSpec {
+		t.Fatalf("kind = %q (%v), want INVALID_SPEC for a non-sha256 descriptor digest", oci.KindOf(err), err)
+	}
+}
+
+// TestDockerResolveSingleManifestWithoutPlatformFacts: when neither the
+// descriptor nor the request carries a platform, the resolution cannot be
+// verified and must be refused rather than returned unchecked.
+func TestDockerResolveSingleManifestWithoutPlatformFacts(t *testing.T) {
+	t.Parallel()
+	res := manifestResult(testDigestA, testPlatformAMD64)
+	res.Descriptor.Platform = nil
+	fake := &fakeDockerClient{distQueue: []distOutcome{{res: res}, {res: res}}}
+	r := oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:latest", oci.Platform{}); oci.KindOf(err) != oci.FailureKindInvalidSpec {
+		t.Fatalf("kind = %q (%v), want INVALID_SPEC when no platform can be verified", oci.KindOf(err), err)
+	}
+}
+
+// indexPullFake scripts an index double-resolution plus a pull+inspect of
+// the requested platform for one ResolveImage call.
+func indexPullFake(repoDigests []string) *fakeDockerClient {
+	idx := indexResult()
+	fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
+	fake.inspectImg = client.ImageInspectResult{}
+	fake.inspectImg.Os = testOSLinux
+	fake.inspectImg.Architecture = testArchARM64
+	fake.inspectImg.RepoDigests = repoDigests
+	return fake
+}
+
+// TestDockerResolveIndexSelectsMatchingRepoDigest: the pinned digest comes
+// from the repo-digest entry for the resolved repository, never the first
+// entry in RepoDigests, and a malformed entry in that list poisons the
+// selection rather than being silently skipped.
+func TestDockerResolveIndexSelectsMatchingRepoDigest(t *testing.T) {
+	t.Parallel()
+
+	poisoned := indexPullFake([]string{
+		"docker.io/library/other@" + testDigestA,
+		"docker.io/library/alpine@sha256:" + strings.Repeat("A", 64), // parses, fails sha256 pin
+		"docker.io/library/alpine@" + testDigestB,
+	})
+	if _, err := oci.NewDockerRuntime(poisoned).ResolveImage(testBackground, "alpine:latest", testPlatformARM64); oci.KindOf(err) != oci.FailureKindPullFailed {
+		t.Fatalf("kind = %q (%v), want PULL_FAILED for a malformed repo digest entry", oci.KindOf(err), err)
+	}
+
+	ok := indexPullFake([]string{
+		"docker.io/library/other@" + testDigestA,
+		"docker.io/library/alpine@" + testDigestB,
+	})
+	got, err := oci.NewDockerRuntime(ok).ResolveImage(testBackground, "alpine:latest", testPlatformARM64)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil", err)
+	}
+	if got.Digest != testDigestB || got.Reference != "docker.io/library/alpine@"+testDigestB {
+		t.Fatalf("resolution = %+v, want the alpine repo digest %q", got, testDigestB)
+	}
+}
+
+// TestDockerResolveIndexWithoutMatchingRepoDigest: a pull whose repo digests
+// carry no entry for the resolved repository cannot be pinned.
+func TestDockerResolveIndexWithoutMatchingRepoDigest(t *testing.T) {
+	t.Parallel()
+	idx := indexResult()
+	fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
+	fake.inspectImg = client.ImageInspectResult{}
+	fake.inspectImg.Os = testOSLinux
+	fake.inspectImg.Architecture = testArchARM64
+	fake.inspectImg.RepoDigests = []string{"docker.io/library/other@" + testDigestA}
+	r := oci.NewDockerRuntime(fake)
+	if _, err := r.ResolveImage(testBackground, "alpine:latest", testPlatformARM64); oci.KindOf(err) != oci.FailureKindPullFailed {
+		t.Fatalf("kind = %q (%v), want PULL_FAILED when no repo digest matches", oci.KindOf(err), err)
+	}
+}
+
+// TestDockerResolveIndexRejectedInspectedPlatform covers the three ways the
+// daemon's reported platform fails verification: malformed tokens, a
+// mismatch against the request, and absence with no request to fall back on.
+func TestDockerResolveIndexRejectedInspectedPlatform(t *testing.T) {
+	t.Parallel()
+	newFake := func(os_, arch string) *fakeDockerClient {
+		idx := indexResult()
+		fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
+		fake.inspectImg = client.ImageInspectResult{}
+		fake.inspectImg.Os = os_
+		fake.inspectImg.Architecture = arch
+		fake.inspectImg.RepoDigests = []string{"docker.io/library/alpine@" + testDigestB}
+		return fake
+	}
+	for name, tc := range map[string]struct {
+		platform oci.Platform
+		request  oci.Platform
+		want     oci.FailureKind
+	}{
+		"malformed inspected os":     {oci.Platform{OS: "linux\n", Arch: testArchAMD64}, testPlatformARM64, oci.FailureKindPullFailed},
+		"mismatch with request":      {oci.Platform{OS: testOSLinux, Arch: testArchAMD64}, testPlatformARM64, oci.FailureKindPlatformMismatch},
+		"inspected without platform": {oci.Platform{}, oci.Platform{}, oci.FailureKindPullFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := newFake(tc.platform.OS, tc.platform.Arch)
+			r := oci.NewDockerRuntime(fake)
+			_, err := r.ResolveImage(testBackground, "alpine:latest", tc.request)
+			if oci.KindOf(err) != tc.want {
+				t.Fatalf("kind = %q (%v), want %s", oci.KindOf(err), err, tc.want)
+			}
+		})
+	}
+}
+
+// TestDockerResolveIndexTrustsRequestWhenDaemonReportsNothing: a pull with a
+// requested platform whose inspect reports nothing falls back to the request
+// (the daemon verified nothing, but the request is explicit and valid).
+func TestDockerResolveIndexTrustsRequestWhenDaemonReportsNothing(t *testing.T) {
+	t.Parallel()
+	idx := indexResult()
+	fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
+	fake.inspectImg = client.ImageInspectResult{}
+	fake.inspectImg.RepoDigests = []string{"docker.io/library/alpine@" + testDigestB}
+	r := oci.NewDockerRuntime(fake)
+	got, err := r.ResolveImage(testBackground, "alpine:latest", testPlatformARM64)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil", err)
+	}
+	if got.Platform != testPlatformARM64 {
+		t.Fatalf("platform = %+v, want the requested platform back", got.Platform)
+	}
+}
+
+// TestDockerPullPinsResolvedReference: Pull re-pulls the canonical pinned
+// reference produced by resolution, not the caller's mutable tag.
+func TestDockerPullPinsResolvedReference(t *testing.T) {
+	t.Parallel()
+	idx := indexResult()
+	fake := &fakeDockerClient{distQueue: []distOutcome{{res: idx}, {res: idx}}}
+	fake.inspectImg = client.ImageInspectResult{}
+	fake.inspectImg.Os = testOSLinux
+	fake.inspectImg.Architecture = testArchARM64
+	fake.inspectImg.RepoDigests = []string{"docker.io/library/alpine@" + testDigestB}
+	r := oci.NewDockerRuntime(fake)
+	if _, err := r.Pull(testBackground, "alpine:latest", testPlatformARM64); err != nil {
+		t.Fatalf("Pull = %v, want nil", err)
+	}
+	if fake.pullRef != "docker.io/library/alpine@"+testDigestB {
+		t.Fatalf("pull ref = %q, want the pinned reference", fake.pullRef)
 	}
 }
 

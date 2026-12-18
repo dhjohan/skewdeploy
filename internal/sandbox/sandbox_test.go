@@ -92,6 +92,14 @@ func TestPolicyMutationsAreRefused(t *testing.T) {
 	mutations := map[string]func(*sandbox.Spec){
 		"unpinned image":          func(s *sandbox.Spec) { s.Image = "alpine:latest" },
 		"missing image":           func(s *sandbox.Spec) { s.Image = "" },
+		"tagged digest image":     func(s *sandbox.Spec) { s.Image = "docker.io/library/alpine:latest@sha256:" + strings.Repeat("a", 64) },
+		"short digest image":      func(s *sandbox.Spec) { s.Image = "docker.io/library/alpine@sha256:abc" },
+		"uppercase hex digest":    func(s *sandbox.Spec) { s.Image = "docker.io/library/alpine@sha256:" + strings.Repeat("A", 64) },
+		"uppercase repo":          func(s *sandbox.Spec) { s.Image = "docker.io/library/Alpine@sha256:" + strings.Repeat("a", 64) },
+		"non-canonical docker.io": func(s *sandbox.Spec) { s.Image = "docker.io/alpine@sha256:" + strings.Repeat("a", 64) },
+		"unnormalized short name": func(s *sandbox.Spec) { s.Image = "alpine@sha256:" + strings.Repeat("a", 64) },
+		"trailing newline image":  func(s *sandbox.Spec) { s.Image = "docker.io/library/alpine@sha256:" + strings.Repeat("a", 64) + "\n" },
+		"sha512 digest image":     func(s *sandbox.Spec) { s.Image = "docker.io/library/alpine@sha512:" + strings.Repeat("a", 128) },
 		"missing uid":             func(s *sandbox.Spec) { s.UID = "" },
 		"root uid":                func(s *sandbox.Spec) { s.UID = "0" },
 		"root uid with gid":       func(s *sandbox.Spec) { s.UID = "0:0" },
@@ -118,10 +126,16 @@ func TestPolicyMutationsAreRefused(t *testing.T) {
 }
 
 // TestValidSpecPasses is the control for the mutation table: the baseline
-// itself compiles.
+// itself compiles, as does a pinned reference on a non-Docker-Hub registry
+// (explicit port, multiple path components).
 func TestValidSpecPasses(t *testing.T) {
 	t.Parallel()
 	if _, err := sandbox.Compile(validSpec()); err != nil {
 		t.Fatalf("Compile(valid) = %v, want nil", err)
+	}
+	spec := validSpec()
+	spec.Image = "localhost:5000/team/app@sha256:" + strings.Repeat("b", 64)
+	if _, err := sandbox.Compile(spec); err != nil {
+		t.Fatalf("Compile(localhost-pinned) = %v, want nil", err)
 	}
 }

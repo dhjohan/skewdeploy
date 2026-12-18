@@ -12,7 +12,7 @@ import (
 
 var testBackground = context.Background()
 
-const testImageRef = "example.invalid/test@sha256:x"
+const testImageRef = "example.invalid/test@" + testDigestA
 
 const testVolumeID = "vol-1"
 
@@ -151,14 +151,65 @@ func TestFakeCreateValidatesSpec(t *testing.T) {
 	f := oci.NewFakeRuntime()
 	for name, spec := range map[string]oci.ContainerSpec{
 		"empty image":     {},
-		"negative memory": {Image: testImageRef, MemoryLimitBytes: -1},
-		"negative cpu":    {Image: testImageRef, CPULimit: -0.5},
-		"negative pids":   {Image: testImageRef, PidsLimit: -1},
-		"empty arg":       {Image: testImageRef, Command: []string{testSleepCmd, ""}},
-		"oversized arg":   {Image: testImageRef, Command: []string{strings.Repeat("y", 5000)}},
+		"unpinned image":  {Image: "example.invalid/test:latest"},
+		"malformed image": {Image: "example.invalid/test@sha256:x"},
+		"tagged digest": {
+			Image: "example.invalid/test:latest@sha256:" + strings.Repeat("a", 64),
+		},
+		"unnormalized image": {Image: "test@sha256:" + strings.Repeat("a", 64)},
+		"negative memory":    {Image: testImageRef, MemoryLimitBytes: -1},
+		"negative cpu":       {Image: testImageRef, CPULimit: -0.5},
+		"negative pids":      {Image: testImageRef, PidsLimit: -1},
+		"empty arg":          {Image: testImageRef, Command: []string{testSleepCmd, ""}},
+		"oversized arg":      {Image: testImageRef, Command: []string{strings.Repeat("y", 5000)}},
 	} {
 		if _, err := f.Create(testBackground, spec); oci.KindOf(err) != oci.FailureKindInvalidSpec {
 			t.Fatalf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
+		}
+	}
+}
+
+// TestContainerSpecImageRequiresCanonicalDigestPin: the create contract
+// accepts only fully normalized <repo>@sha256:<64 lowercase hex> references
+// with no tag, surrounding text, or malformed digest.
+func TestContainerSpecImageRequiresCanonicalDigestPin(t *testing.T) {
+	t.Parallel()
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	for name, image := range map[string]string{
+		"docker hub official": "docker.io/library/alpine@" + digestA,
+		"private registry":    "example.invalid/test@" + digestB,
+		"localhost port":      "localhost:5000/team/app@" + digestA,
+		"nested separators":   "registry.example.com/a__b/c.d-e@" + digestB,
+	} {
+		if err := (oci.ContainerSpec{Image: image}).Validate(); err != nil {
+			t.Errorf("%s: Validate = %v, want nil", name, err)
+		}
+	}
+	for name, image := range map[string]string{
+		"empty":                "",
+		"unpinned tag":         "docker.io/library/alpine:latest",
+		"only digest marker":   "docker.io/library/alpine@sha256:",
+		"short digest":         "docker.io/library/alpine@sha256:abc",
+		"non-hex digest":       "docker.io/library/alpine@sha256:" + strings.Repeat("z", 64),
+		"uppercase digest":     "docker.io/library/alpine@sha256:" + strings.Repeat("A", 64),
+		"sha512 digest":        "docker.io/library/alpine@sha512:" + strings.Repeat("a", 128),
+		"tag plus digest":      "docker.io/library/alpine:latest@" + digestA,
+		"unnormalized short":   "alpine@" + digestA,
+		"legacy docker domain": "index.docker.io/library/alpine@" + digestA,
+		"noncanonical hub":     "docker.io/alpine@" + digestA,
+		"uppercase repository": "docker.io/library/Alpine@" + digestA,
+		"leading space":        " docker.io/library/alpine@" + digestA,
+		"trailing space":       "docker.io/library/alpine@" + digestA + " ",
+		"trailing newline":     "docker.io/library/alpine@" + digestA + "\n",
+		"embedded newline":     "docker.io/library/\nalpine@" + digestA,
+		"extra at sign":        "docker.io/library/alpine@@sha256:" + strings.Repeat("a", 64),
+		"prefix text":          "prefix docker.io/library/alpine@" + digestA,
+		"unrelated digest":     "image@" + digestA,
+	} {
+		err := (oci.ContainerSpec{Image: image}).Validate()
+		if oci.KindOf(err) != oci.FailureKindInvalidSpec {
+			t.Errorf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
 		}
 	}
 }
@@ -289,26 +340,95 @@ func TestFakeNetworkLifecycle(t *testing.T) {
 	}
 }
 
-// TestResolvedImageValidate pins the digest/platform shape checks.
+// TestResolvedImageValidate pins the strict digest, canonical reference, and
+// platform-token checks.
 func TestResolvedImageValidate(t *testing.T) {
 	t.Parallel()
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	reference := "docker.io/library/alpine@" + digest
 	valid := oci.ResolvedImage{
-		Digest:   "sha256:" + strings.Repeat("ab", 32),
-		Platform: oci.Platform{OS: testOSLinux, Arch: testArchARM64},
+		Reference: reference,
+		Digest:    digest,
+		Platform:  oci.Platform{OS: testOSLinux, Arch: testArchARM64},
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("Validate(valid) = %v, want nil", err)
 	}
+	withVariant := valid
+	withVariant.Platform.Variant = "v8"
+	if err := withVariant.Validate(); err != nil {
+		t.Fatalf("Validate(valid variant) = %v, want nil", err)
+	}
 	for name, bad := range map[string]oci.ResolvedImage{
-		"short digest":   {Digest: "sha256:abc", Platform: valid.Platform},
-		"non-hex digest": {Digest: "sha256:" + strings.Repeat("zz", 32), Platform: valid.Platform},
-		"wrong algo":     {Digest: "md5:" + strings.Repeat("ab", 32), Platform: valid.Platform},
-		"no digest":      {Platform: valid.Platform},
-		"no os":          {Digest: valid.Digest, Platform: oci.Platform{Arch: testArchAMD64}},
-		"no arch":        {Digest: valid.Digest, Platform: oci.Platform{OS: testOSLinux}},
+		"short digest": {
+			Reference: reference, Digest: "sha256:abc", Platform: valid.Platform,
+		},
+		"non-hex digest": {
+			Reference: "docker.io/library/alpine@sha256:" + strings.Repeat("zz", 32),
+			Digest:    "sha256:" + strings.Repeat("zz", 32),
+			Platform:  valid.Platform,
+		},
+		"uppercase digest": {
+			Reference: "docker.io/library/alpine@sha256:" + strings.Repeat("AB", 32),
+			Digest:    "sha256:" + strings.Repeat("AB", 32),
+			Platform:  valid.Platform,
+		},
+		"wrong algo": {
+			Reference: "docker.io/library/alpine@sha512:" + strings.Repeat("ab", 64),
+			Digest:    "sha512:" + strings.Repeat("ab", 64),
+			Platform:  valid.Platform,
+		},
+		"no digest": {
+			Reference: reference, Platform: valid.Platform,
+		},
+		"no reference": {
+			Digest: valid.Digest, Platform: valid.Platform,
+		},
+		"mismatched reference digest": {
+			Reference: "docker.io/library/alpine@sha256:" + strings.Repeat("cd", 32),
+			Digest:    valid.Digest,
+			Platform:  valid.Platform,
+		},
+		"unnormalized reference": {
+			Reference: "alpine@" + valid.Digest, Digest: valid.Digest, Platform: valid.Platform,
+		},
+		"tagged reference": {
+			Reference: "docker.io/library/alpine:latest@" + valid.Digest,
+			Digest:    valid.Digest,
+			Platform:  valid.Platform,
+		},
+		"malformed reference": {
+			Reference: "not-a-pinned-reference", Digest: valid.Digest, Platform: valid.Platform,
+		},
+		"no os": {
+			Reference: reference, Digest: valid.Digest, Platform: oci.Platform{Arch: testArchAMD64},
+		},
+		"no arch": {
+			Reference: reference, Digest: valid.Digest, Platform: oci.Platform{OS: testOSLinux},
+		},
+		"malformed os": {
+			Reference: reference, Digest: valid.Digest,
+			Platform: oci.Platform{OS: "linux\n", Arch: testArchAMD64},
+		},
+		"malformed arch": {
+			Reference: reference, Digest: valid.Digest,
+			Platform: oci.Platform{OS: testOSLinux, Arch: "amd/64"},
+		},
+		"uppercase arch": {
+			Reference: reference, Digest: valid.Digest,
+			Platform: oci.Platform{OS: testOSLinux, Arch: "AMD64"},
+		},
+		"malformed variant": {
+			Reference: reference, Digest: valid.Digest,
+			Platform: oci.Platform{OS: testOSLinux, Arch: testArchARM64, Variant: "v8 beta"},
+		},
+		"overlong variant": {
+			Reference: reference, Digest: valid.Digest,
+			Platform: oci.Platform{OS: testOSLinux, Arch: testArchARM64, Variant: strings.Repeat("v", 33)},
+		},
 	} {
 		if err := bad.Validate(); oci.KindOf(err) != oci.FailureKindInvalidSpec {
-			t.Fatalf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
+			t.Errorf("%s: kind = %q (%v), want INVALID_SPEC", name, oci.KindOf(err), err)
 		}
 	}
 }

@@ -119,6 +119,9 @@ func (r *DockerRuntime) ResolveImage(ctx context.Context, ref string, platform P
 	if err := ctx.Err(); err != nil {
 		return ResolvedImage{}, classifyContext(opResolve, err)
 	}
+	if platformErr := platformError(platform, false); platformErr != nil {
+		return ResolvedImage{}, platformErr
+	}
 	named, err := reference.ParseNormalizedNamed(ref)
 	if err != nil {
 		return ResolvedImage{}, newError(FailureKindInvalidSpec, opResolve, "invalid image reference", err)
@@ -136,7 +139,9 @@ func (r *DockerRuntime) ResolveImage(ctx context.Context, ref string, platform P
 	if first.Digest != second.Digest {
 		return ResolvedImage{}, newError(FailureKindDigestMismatch, opResolve, "image digest changed between resolutions", nil)
 	}
-
+	if !isSHA256Digest(first.Digest) || !isSHA256Digest(second.Digest) {
+		return ResolvedImage{}, newError(FailureKindInvalidSpec, opResolve, "descriptor digest is not a lowercase sha256 digest", nil)
+	}
 	if first.IsIndex {
 		if platform.OS != "" && !platformInList(platform, first.Platforms) {
 			return ResolvedImage{}, newError(FailureKindPlatformMismatch, opResolve, "no image for the requested platform", nil)
@@ -158,7 +163,11 @@ func (r *DockerRuntime) ResolveImage(ctx context.Context, ref string, platform P
 	if err != nil {
 		return ResolvedImage{}, newError(FailureKindInvalidSpec, opResolve, "invalid resolved digest", err)
 	}
-	return ResolvedImage{Reference: pinned, Digest: first.Digest, Platform: resolvedPlatform}, nil
+	resolved := ResolvedImage{Reference: pinned, Digest: first.Digest, Platform: resolvedPlatform}
+	if err := resolved.Validate(); err != nil {
+		return ResolvedImage{}, err
+	}
+	return resolved, nil
 }
 
 // distribution is one DistributionInspect read: digest, descriptor platform,
@@ -223,8 +232,13 @@ func toOCI(p Platform) ocispec.Platform {
 }
 
 func withDigest(named reference.Named, digest string) (string, error) {
-	// Named.Name() is the bare repository (no tag/digest), so the pinned
-	// reference is the pure name@digest form, never name:tag@digest.
+	// The digest must already be a lowercase sha256; the pinned reference is
+	// canonical only then. Named.Name() is the bare repository (no
+	// tag/digest), so the pinned reference is the pure name@digest form,
+	// never name:tag@digest.
+	if !isSHA256Digest(digest) {
+		return "", fmt.Errorf("digest is not a lowercase sha256 digest")
+	}
 	repo, err := reference.ParseNormalizedNamed(named.Name())
 	if err != nil {
 		return "", err
@@ -237,7 +251,11 @@ func withDigest(named reference.Named, digest string) (string, error) {
 }
 
 // pullAndInspect resolves an index descriptor to the child manifest digest
-// for platform by pulling that platform and reading the digest back.
+// for platform by pulling that platform and reading the digest back. The
+// returned resolution is fully validated: the inspected platform must match
+// the requested one (never silently overwritten), and the digest must come
+// from a repository digest entry for the resolved repository — never from an
+// arbitrary first entry.
 func (r *DockerRuntime) pullAndInspect(ctx context.Context, named reference.Named, platform Platform) (ResolvedImage, error) {
 	var platforms []ocispec.Platform
 	if platform.OS != "" {
@@ -258,25 +276,82 @@ func (r *DockerRuntime) pullAndInspect(ctx context.Context, named reference.Name
 		return ResolvedImage{}, mapDaemonError(opPull, FailureKindPullFailed, FailureKindImageNotFound, err)
 	}
 	img := insp.InspectResponse
-	var digest string
-	for _, repoDigest := range img.RepoDigests {
-		if i := strings.LastIndex(repoDigest, "@"); i >= 0 && i+1 < len(repoDigest) {
-			digest = repoDigest[i+1:]
-			break
-		}
+	inspected := Platform{OS: img.Os, Arch: img.Architecture, Variant: img.Variant}
+	resolvedPlatform, err := reconcileInspectedPlatform(platform, inspected)
+	if err != nil {
+		return ResolvedImage{}, err
 	}
-	if digest == "" {
-		return ResolvedImage{}, newError(FailureKindPullFailed, opPull, "pulled image has no digest", nil)
+	repo := named.Name()
+	digest, err := selectRepoDigest(img.RepoDigests, repo)
+	if err != nil {
+		return ResolvedImage{}, err
 	}
 	pinned, err := withDigest(named, digest)
 	if err != nil {
 		return ResolvedImage{}, newError(FailureKindInvalidSpec, opResolve, "invalid resolved digest", err)
 	}
-	resolvedPlatform := Platform{OS: img.Os, Arch: img.Architecture, Variant: img.Variant}
-	if platform.OS != "" {
-		resolvedPlatform = platform
+	resolved := ResolvedImage{Reference: pinned, Digest: digest, Platform: resolvedPlatform}
+	if err := resolved.Validate(); err != nil {
+		return ResolvedImage{}, err
 	}
-	return ResolvedImage{Reference: pinned, Digest: digest, Platform: resolvedPlatform}, nil
+	return resolved, nil
+}
+
+// reconcileInspectedPlatform decides which platform the pulled image is. A
+// daemon that reports nothing is only acceptable when the caller asked for a
+// specific platform (the request stands in); a daemon that reports a platform
+// must report it completely and consistently, else the pull cannot be
+// verified. A reported platform that conflicts with the request is
+// PLATFORM_MISMATCH.
+func reconcileInspectedPlatform(requested, inspected Platform) (Platform, error) {
+	if inspected == (Platform{}) {
+		if requested.OS != "" {
+			return requested, nil
+		}
+		return Platform{}, newError(FailureKindPullFailed, opPull, "pulled image does not report a platform", nil)
+	}
+	if err := platformError(inspected, true); err != nil {
+		return Platform{}, newError(FailureKindPullFailed, opPull, "pulled image reports a malformed platform", err)
+	}
+	if requested.OS != "" && !samePlatformLoose(requested, inspected) {
+		return Platform{}, newError(FailureKindPlatformMismatch, opPull, "pulled image is for a different platform", nil)
+	}
+	return inspected, nil
+}
+
+// selectRepoDigest picks the digest of repo from the daemon's RepoDigests
+// list. Fail closed: every entry must be a canonical repo@digest reference
+// with a sha256 digest — one malformed entry fails the whole resolution,
+// even one for another repository. Only then is the entry for the resolved
+// repository selected; if none exists, the resolution fails rather than
+// pinning something unverifiable.
+func selectRepoDigest(entries []string, repo string) (string, error) {
+	type canonicalEntry struct {
+		name   string
+		digest string
+	}
+	parsed := make([]canonicalEntry, 0, len(entries))
+	for _, entry := range entries {
+		named, err := reference.ParseNormalizedNamed(entry)
+		if err != nil {
+			return "", newError(FailureKindPullFailed, opPull, "pulled image reports a malformed repository digest", nil)
+		}
+		canonical, ok := named.(reference.Canonical)
+		if !ok {
+			return "", newError(FailureKindPullFailed, opPull, "pulled image reports a malformed repository digest", nil)
+		}
+		digest := canonical.Digest().String()
+		if !isSHA256Digest(digest) {
+			return "", newError(FailureKindPullFailed, opPull, "pulled image reports a malformed repository digest", nil)
+		}
+		parsed = append(parsed, canonicalEntry{name: canonical.Name(), digest: digest})
+	}
+	for _, entry := range parsed {
+		if entry.name == repo {
+			return entry.digest, nil
+		}
+	}
+	return "", newError(FailureKindPullFailed, opPull, "pulled image reports no digest for the resolved repository", nil)
 }
 
 // Pull implements Runtime: fetch the platform's image at the digest-pinned

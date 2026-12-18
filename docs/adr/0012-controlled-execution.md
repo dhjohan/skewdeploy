@@ -226,3 +226,16 @@ B1 adds no CLI command, no durable `execution.json`, no exported
 composition API, and no supervisor framework; the composition is
 caller-side code proven by tests, and the future caller composes the
 same pieces.
+
+## As-built: canonical image pin in evidence (audit remediation Step 5)
+
+`ExecutionEvidence.Validate` checked its `Image` field with the same loose
+`strings.Contains(image, "@sha256:")` substring test. Because `domain` may
+not import `oci` (its import allowlist is stdlib-only plus the registered
+vocabulary), the canonical rule is re-implemented stdlib-only in
+`internal/domain/image.go` as a strict subset of the OCI grammar, and
+`Validate` now enforces it. A record whose image is `name:tag@digest`, a
+malformed or non-lowercase digest, or a non-normalized repository is
+refused, so persisted evidence can never carry an image the runtime would
+not have accepted. The mutation and parity tables in `execution_test.go`
+pin the accepted and refused shapes.

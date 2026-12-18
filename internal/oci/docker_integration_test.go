@@ -283,6 +283,36 @@ func dialUntil(t *testing.T, address string) net.Conn {
 	}
 }
 
+// TestDockerResolvePinsCanonicalReferenceIntegration: resolution returns a
+// canonical digest-pinned reference that passes validation, and a pull of the
+// pinned reference yields the same digest — the exact contract the sandbox,
+// evidence, and ledger layers rely on.
+func TestDockerResolvePinsCanonicalReferenceIntegration(t *testing.T) {
+	rt := requireDockerRuntime(t)
+	ctx := testBackground
+
+	resolved, err := rt.ResolveImage(ctx, "alpine:3.23", integrationPlatform)
+	if err != nil {
+		t.Fatalf("ResolveImage = %v, want nil; chain: %s", err, errChain(err))
+	}
+	if err := resolved.Validate(); err != nil {
+		t.Fatalf("Resolved.Validate = %v, want nil", err)
+	}
+	if !oci.IsPinnedImageReference(resolved.Reference) {
+		t.Fatalf("reference = %q, want a canonical digest-pinned reference", resolved.Reference)
+	}
+	if want := "docker.io/library/alpine@" + resolved.Digest; resolved.Reference != want {
+		t.Fatalf("reference = %q, want %q", resolved.Reference, want)
+	}
+	pulled, err := rt.Pull(ctx, resolved.Reference, integrationPlatform)
+	if err != nil {
+		t.Fatalf("Pull(pinned) = %v, want nil; chain: %s", err, errChain(err))
+	}
+	if pulled.Digest != resolved.Digest {
+		t.Fatalf("pulled digest = %q, want the resolved digest %q", pulled.Digest, resolved.Digest)
+	}
+}
+
 // TestDockerImageNotFoundIntegration: resolving a reference that does not
 // exist is IMAGE_NOT_FOUND through the real client.
 func TestDockerImageNotFoundIntegration(t *testing.T) {
