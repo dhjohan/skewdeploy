@@ -47,6 +47,93 @@ func TestAppendEventContiguousSequence(t *testing.T) {
 	}
 }
 
+func TestAppendEventSyncsDirectoryOnlyWhenCreatingLedger(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{MaxEvents: 2})
+	seedRunRecord(t, s)
+	realSyncDir := s.syncDir
+	calls := 0
+	s.syncDir = func(root *os.Root, dir string) error {
+		calls++
+		if dir != runDir(testRunID) {
+			t.Errorf("sync directory = %q, want %q", dir, runDir(testRunID))
+		}
+		return realSyncDir(root, dir)
+	}
+
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1)); err != nil {
+		t.Fatalf("first AppendEvent = %v, want nil", err)
+	}
+	if calls != 1 {
+		t.Fatalf("directory syncs after first creation = %d, want 1", calls)
+	}
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(2)); err != nil {
+		t.Fatalf("second AppendEvent = %v, want nil", err)
+	}
+	if calls != 1 {
+		t.Fatalf("directory syncs after append to existing ledger = %d, want still 1", calls)
+	}
+
+	// The third append rotates the full active file (one directory sync) and
+	// creates its replacement (a second directory sync).
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(3)); err != nil {
+		t.Fatalf("rotating AppendEvent = %v, want nil", err)
+	}
+	if calls != 3 {
+		t.Fatalf("directory syncs after rotation and replacement creation = %d, want 3", calls)
+	}
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(4)); err != nil {
+		t.Fatalf("post-rotation AppendEvent = %v, want nil", err)
+	}
+	if calls != 3 {
+		t.Fatalf("directory syncs after post-rotation append = %d, want still 3", calls)
+	}
+}
+
+func TestAppendEventClassifiesLedgerDirectorySyncFailure(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newTestStore(t, Options{})
+	seedRunRecord(t, s)
+	afterAppendCalled := false
+	s.afterAppend = func() error {
+		afterAppendCalled = true
+		return nil
+	}
+	s.syncDir = func(*os.Root, string) error {
+		return errors.New("injected directory sync fault")
+	}
+
+	err := s.AppendEvent(testBackground, testRunID, nil, testEvent(1))
+	requireStoreError(t, err, domain.ErrorKindStoreIOFailed)
+	if !strings.Contains(err.Error(), "event ledger creation") {
+		t.Fatalf("error = %q, want ledger-creation directory-sync detail", err)
+	}
+	if afterAppendCalled {
+		t.Fatal("afterAppend ran after the directory-sync failure")
+	}
+
+	// Like an atomic rename's directory-sync failure, this failure does not
+	// roll back the synced file. It is never reported as a successful append,
+	// and a later append can continue from the retained sequence.
+	events, readErr := s.ReadEvents(testBackground, testRunID)
+	if readErr != nil {
+		t.Fatalf("ReadEvents after sync failure = %v, want nil", readErr)
+	}
+	if len(events) != 1 || events[0].Seq != 1 {
+		t.Fatalf("events after sync failure = %+v, want [seq 1]", events)
+	}
+	s.syncDir = syncDir
+	if err := s.AppendEvent(testBackground, testRunID, nil, testEvent(2)); err != nil {
+		t.Fatalf("AppendEvent after clearing sync fault = %v, want nil", err)
+	}
+	events, readErr = s.ReadEvents(testBackground, testRunID)
+	if readErr != nil || len(events) != 2 || events[1].Seq != 2 {
+		t.Fatalf("events after recovery = %+v, err=%v; want [seq 1 seq 2]", events, readErr)
+	}
+}
+
 func TestAppendEventRejectsDuplicateAndSkippedSeq(t *testing.T) {
 	t.Parallel()
 
@@ -312,7 +399,7 @@ func TestAppendEventRejectsTerminalRunClosed(t *testing.T) {
 
 	before := readRunFile(t, s, eventsFileName)
 	err := s.AppendEvent(testBackground, id, nil, testEvent(2))
-	requireStoreError(t, err, domain.ErrorKindTerminalImmutable, "runstore append-event")
+	requireStoreError(t, err, domain.ErrorKindTerminalImmutable)
 	after := readRunFile(t, s, eventsFileName)
 	if string(after) != string(before) {
 		t.Fatalf("terminal append changed the event ledger")
@@ -349,7 +436,7 @@ func TestAppendEventRejectsTerminalRecordWrittenInSameTransaction(t *testing.T) 
 		}
 		return tx.AppendEvent(testEvent(2))
 	})
-	requireStoreError(t, err, domain.ErrorKindTerminalImmutable, "runstore append-event")
+	requireStoreError(t, err, domain.ErrorKindTerminalImmutable)
 
 	events, err := s.ReadEvents(testBackground, id)
 	if err != nil {
@@ -380,7 +467,7 @@ func TestAppendEventRejectsTerminalRunClosedWithinTransaction(t *testing.T) {
 	err := s.Mutate(testBackground, id, nil, func(tx *RunTx) error {
 		return tx.AppendEvent(testEvent(2))
 	})
-	requireStoreError(t, err, domain.ErrorKindTerminalImmutable, "runstore append-event")
+	requireStoreError(t, err, domain.ErrorKindTerminalImmutable)
 	if after := readRunFile(t, s, eventsFileName); string(after) != string(before) {
 		t.Fatal("terminal append changed the event ledger")
 	}
@@ -431,7 +518,7 @@ func terminalRecord(rec domain.RunRecord, finishedAt time.Time) domain.RunRecord
 	return out
 }
 
-func requireStoreError(t *testing.T, err error, kind domain.ErrorKind, op string) {
+func requireStoreError(t *testing.T, err error, kind domain.ErrorKind) {
 	t.Helper()
 	var storeErr *Error
 	if !errors.As(err, &storeErr) {
@@ -440,7 +527,7 @@ func requireStoreError(t *testing.T, err error, kind domain.ErrorKind, op string
 	if storeErr.Kind != kind {
 		t.Fatalf("kind = %q, want %q (err=%v)", storeErr.Kind, kind, err)
 	}
-	if storeErr.Op != op {
-		t.Fatalf("op = %q, want %q (err=%v)", storeErr.Op, op, err)
+	if storeErr.Op != opAppendEvent {
+		t.Fatalf("op = %q, want %q (err=%v)", storeErr.Op, opAppendEvent, err)
 	}
 }
