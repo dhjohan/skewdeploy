@@ -1,4 +1,7 @@
 package snapshot
 
-// headRef is the fixture base ref used by snapshot integration tests.
-const headRef = "HEAD"
+// Fixture refs used by snapshot tests.
+const (
+	headRef = "HEAD"
+	baseRef = "base"
+)
