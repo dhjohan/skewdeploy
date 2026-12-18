@@ -286,14 +286,19 @@ func parseStatusZ(data []byte) ([]string, error) {
 		if record == "" || strings.HasPrefix(record, "#") {
 			continue
 		}
-		fields := strings.Split(record, " ")
-		switch fields[0] {
+		recordType, _, _ := strings.Cut(record, " ")
+		switch recordType {
 		case "1":
+			// The path is the remainder after eight fixed metadata fields.
+			fields := strings.SplitN(record, " ", 9)
 			if len(fields) < 9 {
 				return nil, fmt.Errorf("malformed porcelain v2 change record: %q", truncateForError(record))
 			}
 			paths = appendPath(paths, fields[8])
 		case "2":
+			// The new path is the remainder after nine fixed metadata fields;
+			// the original path is the following NUL-delimited record.
+			fields := strings.SplitN(record, " ", 10)
 			if len(fields) < 10 {
 				return nil, fmt.Errorf("malformed porcelain v2 rename record: %q", truncateForError(record))
 			}
@@ -304,12 +309,15 @@ func parseStatusZ(data []byte) ([]string, error) {
 			paths = appendPath(paths, string(records[i+1]))
 			i++
 		case "u":
+			// Unmerged records have ten fixed metadata fields before the path.
+			fields := strings.SplitN(record, " ", 11)
 			path := ""
-			if len(fields) >= 10 {
-				path = fields[9]
+			if len(fields) >= 11 {
+				path = fields[10]
 			}
 			return nil, fmt.Errorf("%w: %q", errUnresolvedConflict, truncateForError(path))
 		case "?":
+			fields := strings.SplitN(record, " ", 2)
 			if len(fields) < 2 {
 				return nil, fmt.Errorf("malformed porcelain v2 untracked record: %q", truncateForError(record))
 			}
@@ -317,7 +325,7 @@ func parseStatusZ(data []byte) ([]string, error) {
 		case "!":
 			// Ignored entries are intentionally not evaluated.
 		default:
-			return nil, fmt.Errorf("unknown porcelain v2 record type %q", truncateForError(fields[0]))
+			return nil, fmt.Errorf("unknown porcelain v2 record type %q", truncateForError(recordType))
 		}
 	}
 	return paths, nil
