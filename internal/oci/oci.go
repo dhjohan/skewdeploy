@@ -11,10 +11,11 @@ package oci
 
 import (
 	"context"
-	"encoding/hex"
 	"path"
 	"strings"
 	"time"
+
+	"github.com/distribution/reference"
 )
 
 // Stable operation names for classified failures.
@@ -40,10 +41,17 @@ type Platform struct {
 	Variant string
 }
 
+// maxImageReferenceLen bounds a digest-pinned reference. Registry paths are
+// capped well below this; anything longer is not a reference we recognize.
+const maxImageReferenceLen = 512
+
+// maxPlatformTokenLen bounds one platform token (os/arch/variant).
+const maxPlatformTokenLen = 32
+
 // ResolvedImage is one image reference resolved to a verified digest and
 // platform. Reference is the canonical digest-pinned form
-// ("repo@sha256:<digest>") once resolution has run; Digest is the selected
-// manifest's digest ("sha256:<64 hex>").
+// ("repo@sha256:<64 lowercase hex>") once resolution has run; Digest is the
+// selected manifest's digest ("sha256:<64 lowercase hex>").
 type ResolvedImage struct {
 	Reference string
 	Digest    string
@@ -51,28 +59,123 @@ type ResolvedImage struct {
 }
 
 // Validate reports whether the resolution is well-formed: a sha256 digest of
-// the right shape and a non-empty platform identity. A malformed resolution
-// must never be handed to container creation.
+// the right shape, a canonical digest-pinned reference that matches it, and a
+// well-formed platform identity. A malformed resolution must never be handed
+// to container creation.
 func (r ResolvedImage) Validate() error {
 	if !isSHA256Digest(r.Digest) {
 		return newError(FailureKindInvalidSpec, opResolve, "resolved image has no valid sha256 digest", nil)
 	}
-	if r.Platform.OS == "" || r.Platform.Arch == "" {
-		return newError(FailureKindInvalidSpec, opResolve, "resolved image has no platform identity", nil)
+	if !IsPinnedImageReference(r.Reference) {
+		return newError(FailureKindInvalidSpec, opResolve, "resolved image reference is not a canonical digest-pinned reference", nil)
+	}
+	if pinnedDigest(r.Reference) != r.Digest {
+		return newError(FailureKindInvalidSpec, opResolve, "resolved image reference does not match its digest", nil)
+	}
+	if err := platformError(r.Platform, true); err != nil {
+		return newError(FailureKindInvalidSpec, opResolve, "resolved image platform is malformed", nil)
 	}
 	return nil
 }
 
+// pinnedDigest returns the digest portion of a canonical pinned reference.
+// Callers must have already accepted the reference through
+// IsPinnedImageReference.
+func pinnedDigest(ref string) string {
+	return ref[strings.LastIndexByte(ref, '@')+1:]
+}
+
+// IsPinnedImageReference reports whether s is a canonical digest-pinned
+// reference: a normalized lowercase repository (registry included, no tag)
+// followed by "@sha256:" and exactly 64 lowercase hex characters. Anything
+// else — unpinned tags, tag+digest, sha512 or truncated/uppercase digests,
+// non-normalized repositories, surrounding whitespace, control characters —
+// is refused. This is the single image-pinning rule for the OCI boundary;
+// the domain layer mirrors it stdlib-only in internal/domain.
+func IsPinnedImageReference(s string) bool {
+	if len(s) == 0 || len(s) > maxImageReferenceLen {
+		return false
+	}
+	named, err := reference.ParseNormalizedNamed(s)
+	if err != nil {
+		return false
+	}
+	// ParseNormalizedNamed normalizes (alpine -> docker.io/library/alpine,
+	// index.docker.io -> docker.io, ...): the input is canonical only if it
+	// already equals its normalization.
+	if named.String() != s {
+		return false
+	}
+	// Reject name:tag@digest; only name@digest is a pin.
+	if _, tagged := named.(reference.Tagged); tagged {
+		return false
+	}
+	digested, ok := named.(reference.Digested)
+	if !ok {
+		return false
+	}
+	return isSHA256Digest(digested.Digest().String())
+}
+
+// isSHA256Digest reports whether d is exactly "sha256:" plus 64 lowercase
+// hex characters.
 func isSHA256Digest(d string) bool {
 	if !strings.HasPrefix(d, sha256Algo) {
 		return false
 	}
-	hexPart := strings.TrimPrefix(d, sha256Algo)
+	hexPart := d[len(sha256Algo):]
 	if len(hexPart) != sha256Hex {
 		return false
 	}
-	_, err := hex.DecodeString(hexPart)
-	return err == nil
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlatformToken reports whether s is a well-formed platform token: 1-32
+// ASCII lowercase alphanumerics, optionally joined by single '.', '_' or '-'
+// separators between alphanumerics.
+func isPlatformToken(s string) bool {
+	if len(s) == 0 || len(s) > maxPlatformTokenLen {
+		return false
+	}
+	isAlnum := func(c byte) bool {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isAlnum(c) {
+			continue
+		}
+		if (c == '.' || c == '_' || c == '-') && i > 0 && i < len(s)-1 && isAlnum(s[i-1]) && isAlnum(s[i+1]) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// platformError classifies p. A zero Platform is accepted only when required
+// is false (the "any platform" request sentinel); otherwise both OS and Arch
+// are mandatory and every token must be well-formed.
+func platformError(p Platform, required bool) error {
+	if p == (Platform{}) {
+		if required {
+			return newError(FailureKindInvalidSpec, opResolve, "platform requires an os and an arch", nil)
+		}
+		return nil
+	}
+	if !isPlatformToken(p.OS) || !isPlatformToken(p.Arch) {
+		return newError(FailureKindInvalidSpec, opResolve, "platform tokens are malformed", nil)
+	}
+	if p.Variant != "" && !isPlatformToken(p.Variant) {
+		return newError(FailureKindInvalidSpec, opResolve, "platform variant is malformed", nil)
+	}
+	return nil
 }
 
 // NetworkMode is the daemon-neutral network attachment for a container.
@@ -144,12 +247,17 @@ type TmpfsMount struct {
 // it is validated like every other unbounded string before daemon contact.
 const maxCommandArgLen = 4 << 10
 
-// Validate reports whether the spec is admissible. An empty image, a
-// negative bound, a malformed command, or a malformed hardening field is a
-// caller bug classified INVALID_SPEC, detected before any daemon contact.
+// Validate reports whether the spec is admissible. An empty or non-pinned
+// image, a negative bound, a malformed command, or a malformed hardening
+// field is a caller bug classified INVALID_SPEC, detected before any daemon
+// contact. The image must be a canonical digest-pinned reference (see
+// IsPinnedImageReference); anything else is refused.
 func (s ContainerSpec) Validate() error {
 	if strings.TrimSpace(s.Image) == "" {
 		return newError(FailureKindInvalidSpec, opCreate, "container spec has no image", nil)
+	}
+	if !IsPinnedImageReference(s.Image) {
+		return newError(FailureKindInvalidSpec, opCreate, "container spec image must be a canonical digest-pinned reference (repository@sha256:<64 lowercase hex>)", nil)
 	}
 	if s.MemoryLimitBytes < 0 || s.CPULimit < 0 || s.PidsLimit < 0 {
 		return newError(FailureKindInvalidSpec, opCreate, "container spec has a negative resource bound", nil)

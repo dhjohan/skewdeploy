@@ -29,7 +29,7 @@ func seedKindedResource(t *testing.T, peer interface {
 func TestVerifierRemovesPresentContainer(t *testing.T) {
 	now := testNow()
 	rt := oci.NewFakeRuntime()
-	created, err := rt.Create(testBackground, oci.ContainerSpec{Name: "cell-0", Image: "docker.io/library/alpine@sha256:x"})
+	created, err := rt.Create(testBackground, oci.ContainerSpec{Name: "cell-0", Image: "docker.io/library/alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 	if err != nil {
 		t.Fatalf("fake Create = %v, want nil", err)
 	}

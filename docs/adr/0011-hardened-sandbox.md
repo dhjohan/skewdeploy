@@ -125,3 +125,17 @@ containers are removed before it, LIFO).
   real-Docker escape suite is Step B3.
 - Adding a hardening field means extending both the spec validation
   and its mutation row — the table fails until both exist.
+
+## As-built: canonical image pin (audit remediation Step 5)
+
+The sandbox policy's image rule was a substring check
+(`strings.Contains(image, "@sha256:")`), which accepted `name:tag@digest`,
+malformed digests, and non-normalized repositories. `Spec.Validate` now
+enforces the single canonical rule exported by `oci.IsPinnedImageReference`
+(see ADR 0010): a fully normalized `repository@sha256:<64 lowercase hex>`
+with no tag and no surrounding text. The mutation table grew rows for the
+newly refused shapes (tagged digest, short and uppercase digest, uppercase
+repository, non-canonical `docker.io/<name>`, unnormalized short name,
+trailing newline, sha512), and the control table adds a non-Docker-Hub
+registry pin (`localhost:5000/team/app@...`) so the rule is not accidentally
+Docker-Hub-only.

@@ -163,8 +163,8 @@ func (e ExecutionEvidence) Validate() error {
 			return newExecutionError("execution container name contains control characters")
 		}
 	}
-	if strings.TrimSpace(e.Image) == "" || !strings.Contains(e.Image, "@sha256:") {
-		return newExecutionError("execution image must be digest-pinned (name@sha256:...)")
+	if !isPinnedImageReference(e.Image) {
+		return newExecutionError("execution image must be a canonical digest-pinned reference (repository@sha256:<64 lowercase hex>)")
 	}
 	if !e.Outcome.IsValid() {
 		return newExecutionError("unknown execution outcome")
