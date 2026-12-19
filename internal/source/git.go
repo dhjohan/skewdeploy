@@ -253,25 +253,20 @@ func classifyCommandError(op, stderr string, err error) *Error {
 	return &Error{Kind: domain.ErrorKindCommandFailed, Op: op, Detail: detail, Err: err}
 }
 
-// sanitizeGitOutput removes terminal control characters, redacts the local
-// repository directory, and bounds diagnostics before they can reach a report.
+// maxGitDiagnosticLen bounds one sanitized git stderr diagnostic.
+const maxGitDiagnosticLen = 256
+
+// sanitizeGitOutput redacts the local repository directory, removes terminal
+// control characters, scans for credential shapes, and bounds the diagnostic
+// before it can reach a report. The credential scan runs before the bound (via
+// redact.RedactBound), so a credential straddling the bound is redacted whole
+// and can never survive as a severed fragment.
 func sanitizeGitOutput(s, dir string) string {
 	if dir != "" {
 		s = strings.ReplaceAll(s, dir, "<repo>")
 		s = strings.ReplaceAll(s, strings.ReplaceAll(dir, `/`, `\`), "<repo>")
 	}
-	var b strings.Builder
-	b.Grow(min(len(s), 256))
-	for _, r := range s {
-		if r < 0x20 && r != '\t' || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-		if b.Len() >= 256 {
-			break
-		}
-	}
-	return b.String()
+	return redact.RedactBound(s, maxGitDiagnosticLen)
 }
 
 // parseStatusZ parses NUL-delimited porcelain v2 output. It returns all
@@ -355,10 +350,15 @@ func stripStatusHeaders(record []byte) []byte {
 	return []byte(strings.Join(kept, "\n"))
 }
 
+// maxErrorFragmentLen bounds one untrusted porcelain fragment embedded in an
+// error diagnostic.
+const maxErrorFragmentLen = 80
+
+// truncateForError bounds one untrusted porcelain fragment (a record, path, or
+// record type) for an error diagnostic. It is rune-safe — it never splits a
+// multi-byte rune the way a byte slice would — and it runs the credential scan
+// before bounding, so a credential straddling the bound is redacted whole and
+// can never survive as a severed fragment.
 func truncateForError(s string) string {
-	const max = 80
-	if len(s) > max {
-		return s[:max] + "..."
-	}
-	return s
+	return redact.RedactBound(s, maxErrorFragmentLen)
 }
