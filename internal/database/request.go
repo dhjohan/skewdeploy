@@ -56,11 +56,13 @@ const (
 // formula rather than a guess (ADR 0013):
 //
 //	server overhead + shared buffers + peak clone memory + WAL slack
+//	    + PGDATA tmpfs
 //	    <= container limit
 //
 // For M5 PeakCloneBytes is zero; M6b supplies measured clone sizes and
 // ADR 0015 records the final numbers. Every term is explicit — no field has a
-// hidden default — and PGDataTmpfsBytes is bounded independently.
+// hidden default — and the PGDATA tmpfs term shares the formula's budget:
+// required plus tmpfs must fit the container limit, not each term alone.
 type MemoryBudget struct {
 	// ContainerLimitBytes is the container's memory limit.
 	ContainerLimitBytes int64
@@ -100,7 +102,9 @@ func (m MemoryBudget) RequiredBytes() (int64, error) {
 }
 
 // Validate classifies a malformed or under-provisioned budget. A budget that
-// fails here is refused before any daemon contact.
+// fails here is refused before any daemon contact. The formula terms and the
+// PGDATA tmpfs must together fit the container limit, because Docker counts
+// tmpfs pages against it: required + tmpfs <= limit, not each term alone.
 func (m MemoryBudget) Validate() error {
 	if m.ContainerLimitBytes <= 0 || m.ContainerLimitBytes > MaxMemoryBoundBytes {
 		return newError(FailureKindInvalidRequest, opValidate, "container memory limit is out of bounds", nil)
@@ -109,16 +113,16 @@ func (m MemoryBudget) Validate() error {
 	if err != nil {
 		return err
 	}
-	if required > m.ContainerLimitBytes {
-		return newError(FailureKindInvalidRequest, opValidate, "memory budget exceeds the container limit", nil)
-	}
 	if m.PGDataTmpfsBytes <= 0 || m.PGDataTmpfsBytes > MaxMemoryBoundBytes {
 		return newError(FailureKindInvalidRequest, opValidate, "PGDATA tmpfs bound is out of bounds", nil)
 	}
-	// tmpfs pages count against the container limit, so a tmpfs larger than
-	// the limit could never be filled and is a configuration defect.
-	if m.PGDataTmpfsBytes > m.ContainerLimitBytes {
-		return newError(FailureKindInvalidRequest, opValidate, "PGDATA tmpfs exceeds the container memory limit", nil)
+	// tmpfs pages count against the container limit, so the formula and the
+	// tmpfs share one budget. Both terms are already bounded by
+	// MaxMemoryBoundBytes, so the subtraction below cannot overflow, and the
+	// comparison fails closed: a budget whose terms each fit the limit alone
+	// but not together is a configuration defect and is refused.
+	if required > m.ContainerLimitBytes-m.PGDataTmpfsBytes {
+		return newError(FailureKindInvalidRequest, opValidate, "memory budget exceeds the container limit", nil)
 	}
 	return nil
 }

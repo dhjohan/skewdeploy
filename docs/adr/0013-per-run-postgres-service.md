@@ -195,11 +195,13 @@ server overhead
 + shared_buffers
 + peak live clone memory
 + WAL slack
++ PGDATA tmpfs
 <= container memory limit
 ```
 
-For M5, peak live clones are zero. The tmpfs size is bounded
-independently and may not exceed the container limit. M6b supplies the
+For M5, peak live clones are zero. The PGDATA tmpfs is bounded and
+counts against the container limit together with the formula: the sum
+above must fit the limit, not each term alone. M6b supplies the
 clone term from measured values, and ADR 0015/M7 records the final
 measured numbers; **M5 does not invent clone sizes**. Every term is
 validated for non-negativity and the sum for overflow before any
