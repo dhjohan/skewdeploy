@@ -454,6 +454,51 @@ func TestCloseChainOrder(t *testing.T) {
 	}
 }
 
+// TestCloseSweepRenewsLeaseAcrossASlowSweep falsifies the close-sweep lease
+// renewal. A slow sweep — many resources, or a degraded daemon — can outlive
+// the lease TTL. Before the sweep renewed the lease per resource, the next
+// RemoveResource failed LEASE_EXPIRED and aborted a close that was already
+// making durable progress. Here a one-minute TTL is consumed by three verifier
+// calls totalling 75s; only the per-resource renewal carries the close to a
+// terminal record with every resource verified removed.
+func TestCloseSweepRenewsLeaseAcrossASlowSweep(t *testing.T) {
+	now := testNow()
+	m, root := newTestManagerWithOptions(t, &now, run.Options{
+		LeaseTTL: time.Minute,
+		CloseVerifier: func(_ context.Context, _ domain.LedgerResource) error {
+			// Each verifier call consumes part of the TTL; three calls push the
+			// cumulative sweep past the one-minute lease.
+			now = now.Add(25 * time.Second)
+			return nil
+		},
+	})
+	lease := startTestRun(t, m)
+	peer := openPeer(t, root, &now)
+	seedResource(t, peer, lease, closeKeyA)
+	seedResource(t, peer, lease, closeKeyB)
+	seedResource(t, peer, lease, closeKeyC)
+
+	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	if err != nil {
+		t.Fatalf("Close across a slow sweep = %v, want nil", err)
+	}
+	if closed.Status != domain.RunStatusCompleted {
+		t.Fatalf("status = %q, want COMPLETED", closed.Status)
+	}
+	set, rerr := peer.ReadResources(testBackground, testRunID)
+	if rerr != nil {
+		t.Fatalf("ReadResources = %v, want nil", rerr)
+	}
+	if len(set) != 3 {
+		t.Fatalf("resource set = %+v, want 3 entries", set)
+	}
+	for _, res := range set {
+		if res.RemovedAt == nil || !res.VerifiedRemoved {
+			t.Fatalf("resource %q = %+v, want verified removal", res.Key, res)
+		}
+	}
+}
+
 func TestCloseDiamondOrderIsInsertionIndependent(t *testing.T) {
 	insertions := map[string][]string{
 		"b-before-c": {closeKeyB, closeKeyC},
