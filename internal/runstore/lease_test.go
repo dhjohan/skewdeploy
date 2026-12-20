@@ -34,11 +34,12 @@ func plantStaleLockDir(t *testing.T, root, id string) {
 	}
 }
 
-// finishRun writes the terminal record, which is how a started run gives up
-// its lease.
-func finishRun(t *testing.T, s *Store, id string, lease *domain.Lease) {
+// finishRun writes the terminal record for the shared test run, which is how
+// a started run gives up its lease. The run id is the package's testRunID; it
+// is not a parameter because every caller finishes that same run.
+func finishRun(t *testing.T, s *Store, lease *domain.Lease) {
 	t.Helper()
-	rec, err := s.ReadRecord(testBackground, id)
+	rec, err := s.ReadRecord(testBackground, testRunID)
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)
 	}
@@ -49,7 +50,7 @@ func finishRun(t *testing.T, s *Store, id string, lease *domain.Lease) {
 	}
 	rec.Lease = nil
 	rec.UpdatedAt = rec.Terminal.FinishedAt
-	if err := s.WriteRecord(testBackground, id, lease, rec); err != nil {
+	if err := s.WriteRecord(testBackground, testRunID, lease, rec); err != nil {
 		t.Fatalf("WriteRecord(terminal) = %v, want nil", err)
 	}
 }
@@ -156,7 +157,7 @@ func TestAcquireLeaseOnTerminalRunIsImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireLease = %v, want nil", err)
 	}
-	finishRun(t, s, testRunID, lease)
+	finishRun(t, s, lease)
 
 	_, err = s.AcquireLease(testBackground, testRunID, "holder-2", testTTL)
 	requireKind(t, err, domain.ErrorKindTerminalImmutable)
@@ -630,7 +631,7 @@ func TestReleaseLeaseOnStartedRunPointsAtTerminalWrite(t *testing.T) {
 	requireKind(t, s.ReleaseLease(testBackground, testRunID, lease), domain.ErrorKindInvalidRecord)
 
 	// The terminal write is the release, and it is fenced too.
-	finishRun(t, s, testRunID, lease)
+	finishRun(t, s, lease)
 	final, err := s.ReadRecord(testBackground, testRunID)
 	if err != nil {
 		t.Fatalf("ReadRecord = %v, want nil", err)

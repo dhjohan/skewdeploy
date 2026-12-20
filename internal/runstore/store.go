@@ -367,6 +367,15 @@ func (s *Store) ensureRunDir(id, op string) (string, error) {
 	if err := s.root.Chmod(dir, 0o700); err != nil {
 		return "", newError(domain.ErrorKindStoreIOFailed, op, "failed to set run directory permissions", err)
 	}
+	// Sync the parent so the new run directory's own entry in runs/ is
+	// durable. Syncing the run directory itself (as the atomic-write path
+	// does) persists the files inside it, not this directory's entry in its
+	// parent; without this a CreateRun that returned success could vanish
+	// entirely on a power loss. This mirrors the ledger-creation and repair
+	// directory syncs.
+	if err := syncDir(s.root, runsDirName); err != nil {
+		return "", newError(domain.ErrorKindStoreIOFailed, op, "failed to sync parent after run directory creation", err)
+	}
 	info, err = s.root.Lstat(dir)
 	if err != nil {
 		return "", newError(domain.ErrorKindStoreIOFailed, op, detailInspectRunDir, err)

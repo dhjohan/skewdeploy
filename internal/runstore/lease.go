@@ -73,12 +73,31 @@ func checkRecordLeaseTransition(durable, next *domain.Lease, op string) error {
 	return nil
 }
 
-// writeRecordGuardedLocked checks ownership and the lease transition against
-// the durable record, then performs the atomic record write.
+// writeRecordGuardedLocked checks that the durable record is not terminal,
+// then checks ownership and the lease transition against it, then performs
+// the atomic record write.
+//
+// The terminal check is what upholds the "terminal is immutable" invariant on
+// the record write path, the same way the event append path carries
+// assertEventAppendable and the resource path carries assertLedgerWritable. A
+// terminal record carries no lease, so without this check a caller presenting
+// a nil lease passes the fence and can overwrite a finished run, resurrecting
+// it. Writing a terminal record while the durable record is non-terminal is
+// the ordinary terminal transition and stays allowed.
 func (s *Store) writeRecordGuardedLocked(id string, lease *domain.Lease, rec domain.RunRecord, payload []byte, op string) error {
-	durable, err := s.durableLease(id, op)
+	durableRec, err := s.readRecordLocked(id, op)
+	var durable *domain.Lease
 	if err != nil {
-		return err
+		if !hasKind(err, domain.ErrorKindRecordNotFound) {
+			return err
+		}
+		// The run has no record yet: an unleased run, and no terminal record
+		// to protect.
+	} else {
+		if durableRec.Status.IsTerminal() {
+			return newError(domain.ErrorKindTerminalImmutable, op, "terminal run record is immutable", nil)
+		}
+		durable = durableRec.Lease
 	}
 	if err := fencedWriteGuard(durable, lease, s.now(), op); err != nil {
 		return err
@@ -87,19 +106,6 @@ func (s *Store) writeRecordGuardedLocked(id string, lease *domain.Lease, rec dom
 		return err
 	}
 	return s.writeRecordLocked(id, payload)
-}
-
-// durableLease returns the lease stored in the run's record, or nil when the
-// run has no record yet, which is an unleased run.
-func (s *Store) durableLease(id, op string) (*domain.Lease, error) {
-	rec, err := s.readRecordLocked(id, op)
-	if err != nil {
-		if hasKind(err, domain.ErrorKindRecordNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return rec.Lease, nil
 }
 
 // AcquireLease takes ownership of a live run, installing a new lease
@@ -280,12 +286,12 @@ func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration, repairT
 	}
 	if reclaimed {
 		if err := s.appendLeaseEventLocked(id, lease, domain.RunEventLeaseReclaimed,
-			fmt.Sprintf("lease reclaimed at generation %d after expiry", generation)); err != nil {
+			fmt.Sprintf("lease reclaimed at generation %d after expiry", generation), opAcquireLease); err != nil {
 			return nil, LedgerRepair{}, err
 		}
 	}
 	if err := s.appendLeaseEventLocked(id, lease, domain.RunEventLeaseAcquired,
-		fmt.Sprintf("lease acquired at generation %d", generation)); err != nil {
+		fmt.Sprintf("lease acquired at generation %d", generation), opAcquireLease); err != nil {
 		return nil, LedgerRepair{}, err
 	}
 	return lease, repair, nil
@@ -362,7 +368,7 @@ func (s *Store) heartbeatLocked(id string, lease *domain.Lease, ttl time.Duratio
 		return err
 	}
 	return s.appendLeaseEventLocked(id, lease, domain.RunEventLeaseHeartbeat,
-		fmt.Sprintf("lease heartbeat at generation %d", renewed.Generation))
+		fmt.Sprintf("lease heartbeat at generation %d", renewed.Generation), opHeartbeat)
 }
 
 // ReleaseLease clears the caller's lease on a run that has not started work.
@@ -447,11 +453,11 @@ func sameLeaseBasis(basis, durable *domain.Lease, now time.Time) bool {
 // appendLeaseEventLocked appends one lease audit event with the next
 // contiguous sequence and the store clock's timestamp. The presented lease is
 // the one just installed or renewed, so the audit append is fenced exactly
-// like any other write.
-func (s *Store) appendLeaseEventLocked(id string, lease *domain.Lease, typ domain.RunEventType, detail string) error {
-	// The lease family labels every failure op-acquire-lease, which is the
-	// operation the caller invoked for these audit events.
-	state, err := s.ledgerState(runDir(id), opAcquireLease)
+// like any other write. op is the caller's operation, so a failure on this
+// path is labelled with the operation the caller actually invoked (acquire
+// versus heartbeat) rather than a fixed lease-family name.
+func (s *Store) appendLeaseEventLocked(id string, lease *domain.Lease, typ domain.RunEventType, detail, op string) error {
+	state, err := s.ledgerState(runDir(id), op)
 	if err != nil {
 		return err
 	}
@@ -461,5 +467,5 @@ func (s *Store) appendLeaseEventLocked(id string, lease *domain.Lease, typ domai
 		Type:     typ,
 		Detail:   detail,
 		Redacted: true,
-	}, opAcquireLease)
+	}, op)
 }
