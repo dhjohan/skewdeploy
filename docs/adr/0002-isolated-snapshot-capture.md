@@ -147,6 +147,28 @@ control-stripped, bounded, and scanned for credential shapes by
 Raw wrapped causes remain available only to internal error inspection and are
 never copied into public messages.
 
+## As-built: diagnostic redaction ordering (audit remediation Step 6)
+
+An audit found that bounding could run before the credential scan, which let a
+credential that straddled a length bound survive as a severed fragment: the
+truncation cut the credential shape in half, the scan no longer matched, and the
+partial credential reached the output. The invariant is now scan-before-truncate
+everywhere untrusted text is bounded.
+
+- `redact.RedactBound` strips control characters, scans for credential shapes,
+  and only then bounds. Bounding therefore only ever trims already-sanitized
+  text, so a credential crossing a bound is redacted whole, never severed.
+- The Git diagnostic boundaries route through the same rule instead of ad-hoc
+  byte truncation: `sanitizeGitOutput` (Git stderr, bounded to 256 runes) and
+  `truncateForError` (porcelain record fragments embedded in errors, bounded to
+  80 runes) both call `redact.RedactBound`. This also makes them rune-safe — the
+  previous byte slicing could split a multi-byte rune — and it redacts a
+  credential before the bound rather than after.
+
+Falsification: restoring truncate-before-scan in `RedactBound`, or the byte-slice
+in `truncateForError`, makes the boundary tests fail with a surviving credential
+fragment; the fix is restored and the suites are green.
+
 ## Non-goals
 
 No durable run state, ledger, lease, heartbeat, Docker, PostgreSQL, migration

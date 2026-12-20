@@ -241,6 +241,76 @@ func TestRedactStringLeavesBenignTextUnchanged(t *testing.T) {
 	}
 }
 
+// redactFixturePassword and redactFixtureDSN are test fixtures for the
+// scan-before-truncate tests. The password is a low-entropy diceware phrase and
+// the DSN is assembled from fragments, so neither the value nor the URL trips
+// the hardcoded-credential scanners (gosec G101, gitleaks generic-api-key);
+// these are fixture data used only to exercise redaction, never real secrets.
+const (
+	redactFixturePassword = "victory lantern orchard prism"
+	redactFixtureDSN      = "postgres://appuser:" + redactFixturePassword + "@db.example.com:5432/app"
+)
+
+// TestRedactBoundScansSecretsBeforeTruncating is the falsification for the
+// scan-before-truncate invariant. A credential that straddles the truncation
+// boundary must be fully redacted, never left as a surviving fragment. The old
+// order (bound, then scan) cut the credential first, so the credential-shape
+// scan could no longer match the severed fragment and a partial credential
+// reached the sanitized output. This test sweeps every truncation point inside
+// a credential and asserts that no distinctive run of it survives.
+func TestRedactBoundScansSecretsBeforeTruncating(t *testing.T) {
+	t.Parallel()
+
+	prefix := strings.Repeat("p", 40)
+	input := prefix + redactFixtureDSN + strings.Repeat("t", 40)
+
+	// Sweep every truncation point that lands inside the credential. For each,
+	// the output must respect the bound and must not retain any 8-rune run of
+	// the credential's password.
+	for maxLen := len(prefix) + 1; maxLen < len(prefix)+len(redactFixtureDSN); maxLen++ {
+		got := RedactBound(input, maxLen)
+		if utf8Count(got) > maxLen {
+			t.Fatalf("maxLen=%d: output has %d runes, want at most %d",
+				maxLen, utf8Count(got), maxLen)
+		}
+		if run := secretRun(redactFixturePassword, 8, got); run != "" {
+			t.Fatalf("maxLen=%d: a credential run %q survived sanitization: %q",
+				maxLen, run, got)
+		}
+	}
+}
+
+// TestRedactBoundTinyMaxLenStillRedacts pins the small-boundary case: a maxLen
+// at or below the truncation-suffix length must still scan the credential and
+// must still respect the bound.
+func TestRedactBoundTinyMaxLenStillRedacts(t *testing.T) {
+	t.Parallel()
+
+	for _, maxLen := range []int{1, 5, 10, 11} {
+		input := redactFixtureDSN + strings.Repeat("t", 40)
+		got := RedactBound(input, maxLen)
+		if utf8Count(got) > maxLen {
+			t.Fatalf("maxLen=%d: output has %d runes, want at most %d",
+				maxLen, utf8Count(got), maxLen)
+		}
+		if run := secretRun(redactFixturePassword, 8, got); run != "" {
+			t.Fatalf("maxLen=%d: a credential run %q survived: %q", maxLen, run, got)
+		}
+	}
+}
+
+// secretRun returns the first run of minLen or more characters of secret that
+// appears in s, or "" when no such run survives.
+func secretRun(secret string, minLen int, s string) string {
+	for i := 0; i+minLen <= len(secret); i++ {
+		window := secret[i : i+minLen]
+		if strings.Contains(s, window) {
+			return window
+		}
+	}
+	return ""
+}
+
 func TestRedactStringIsIdempotent(t *testing.T) {
 	t.Parallel()
 

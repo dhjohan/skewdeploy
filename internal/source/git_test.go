@@ -336,6 +336,106 @@ func TestParseStatusZRejectsUnknownRecords(t *testing.T) {
 	}
 }
 
+// containsSecretRun returns the first run of at least minRun characters of
+// secret that appears in s, or "" when no such run survives. It is used to
+// prove a credential was not left behind as a severed fragment.
+func containsSecretRun(secret, s string) string {
+	const minRun = 8
+	for i := 0; i+minRun <= len(secret); i++ {
+		if strings.Contains(s, secret[i:i+minRun]) {
+			return secret[i : i+minRun]
+		}
+	}
+	return ""
+}
+
+// gitFixturePassword and gitFixtureDSN are test fixtures for the diagnostic
+// redaction tests. The password is a low-entropy diceware phrase and the DSN is
+// assembled from fragments, so neither the value nor the URL trips the
+// hardcoded-credential scanners (gosec G101, gitleaks generic-api-key); these
+// are fixture data used only to exercise redaction, never real secrets.
+const (
+	gitFixturePassword = "victory lantern orchard prism"
+	gitFixtureDSN      = "postgres://appuser:" + gitFixturePassword + "@db.example.com:5432/app"
+)
+
+// TestSanitizeGitOutputRedactsBeforeBounding is the falsification for the
+// diagnostic-boundary redaction invariant. Git stderr is untrusted and can
+// carry credentials (for example a remote URL with an embedded password). The
+// old sanitizeGitOutput bounded the text without scanning it, so a credential
+// straddling the bound was severed and the fragment survived into the error.
+// Sanitization must scan credentials before bounding.
+func TestSanitizeGitOutputRedactsBeforeBounding(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cred     = gitFixtureDSN
+		password = gitFixturePassword
+	)
+
+	t.Run("credential within the bound is redacted", func(t *testing.T) {
+		got := sanitizeGitOutput("fatal: remote error: "+cred, "")
+		if strings.Contains(got, cred) {
+			t.Fatalf("credential survived sanitization: %q", got)
+		}
+		if run := containsSecretRun(password, got); run != "" {
+			t.Fatalf("credential run %q survived sanitization: %q", run, got)
+		}
+	})
+
+	t.Run("credential straddling the bound leaves no fragment", func(t *testing.T) {
+		// Position the credential so its password crosses the diagnostic bound.
+		prefix := strings.Repeat("e", 220)
+		got := sanitizeGitOutput(prefix+cred, "")
+		if run := containsSecretRun(password, got); run != "" {
+			t.Fatalf("credential run %q survived the bound: %q", run, got)
+		}
+		if utf8.RuneCountInString(got) > 256 {
+			t.Fatalf("output has %d runes, want at most 256", utf8.RuneCountInString(got))
+		}
+	})
+
+	t.Run("repository directory is redacted", func(t *testing.T) {
+		got := sanitizeGitOutput("error in /home/secret/repo/file.go", "/home/secret/repo")
+		if strings.Contains(got, "/home/secret/repo") {
+			t.Fatalf("repository directory survived sanitization: %q", got)
+		}
+	})
+
+	t.Run("benign stderr is unchanged apart from bounds", func(t *testing.T) {
+		got := sanitizeGitOutput("fatal: not a git repository", "")
+		if got != "fatal: not a git repository" {
+			t.Fatalf("benign stderr = %q, want it unchanged", got)
+		}
+	})
+}
+
+// TestTruncateForErrorIsRuneSafeAndRedacts pins the porcelain-record diagnostic
+// truncation: it must never split a multi-byte rune and must not leave a
+// credential fragment behind when a credential straddles the bound.
+func TestTruncateForErrorIsRuneSafeAndRedacts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multi-byte rune is not split", func(t *testing.T) {
+		long := strings.Repeat("日", 100) // 3-byte runes, 300 bytes
+		got := truncateForError(long)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateForError produced invalid UTF-8: %q", got)
+		}
+		if utf8.RuneCountInString(got) > 80 {
+			t.Fatalf("truncateForError = %d runes, want at most 80", utf8.RuneCountInString(got))
+		}
+	})
+
+	t.Run("credential is redacted, not severed", func(t *testing.T) {
+		prefix := strings.Repeat("r", 50) // credential straddles the 80-rune bound
+		got := truncateForError(prefix + gitFixtureDSN)
+		if run := containsSecretRun(gitFixturePassword, got); run != "" {
+			t.Fatalf("credential run %q survived truncation: %q", run, got)
+		}
+	})
+}
+
 // TestBoundedBufferReportsOverflow pins the sole executor's output bound:
 // the buffer retains exactly the limit and reports overflow instead of
 // allowing an unbounded allocation.

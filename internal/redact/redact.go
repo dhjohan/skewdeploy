@@ -5,6 +5,10 @@
 // returns unbounded, unredacted, or partially sanitized data. Anything that
 // cannot be sanitized is replaced by a fixed placeholder rather than passed
 // through, so a redaction miss fails closed.
+//
+// The credential scan always runs before any truncation, so a credential that
+// straddles a length bound is redacted whole and can never survive as a
+// severed fragment; bounding only ever trims already-sanitized text.
 package redact
 
 import (
@@ -175,9 +179,14 @@ func scanSecrets(s string) string {
 }
 
 // RedactBound sanitizes one untrusted string to at most maxLen runes.
+//
+// The credential scan runs before the bound, never after: truncating first
+// could sever a credential at the boundary so the credential-shape scan no
+// longer matched it, and a partial credential would reach the output. Scanning
+// the whole string first guarantees every credential is seen intact and
+// replaced, so the subsequent bound can only trim already-sanitized text.
 func RedactBound(s string, maxLen int) string {
 	s = stripControls(s)
-	s = bound(s, maxLen)
 	s = scanSecrets(s)
 	return bound(s, maxLen)
 }
