@@ -134,13 +134,15 @@ func composeDSN(role string, password Credential, host, database string) (DSN, e
 	if err := validateDatabaseShape(database); err != nil {
 		return DSN{}, err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	if net.ParseIP(host) == nil {
 		return DSN{}, newError(FailureKindInvalidRequest, opDSN, "database host is not an IP address", nil)
 	}
 	address := host
-	if ip.To4() == nil {
-		// An IPv6 literal must be bracketed inside a URL authority.
+	if strings.Contains(host, ":") {
+		// An IPv6 literal — including an IPv4-mapped form such as
+		// ::ffff:172.18.0.2, whose To4() is non-nil — must be bracketed
+		// inside a URL authority: its colons would otherwise be parsed as
+		// the port separator and the DSN would be rejected.
 		address = "[" + host + "]"
 	}
 	var b strings.Builder
