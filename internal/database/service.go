@@ -118,17 +118,19 @@ func (s *Service) DSNs() DSNs { return s.dsns }
 
 // String renders only non-secret identity. fmt cannot call DSN.String() on
 // unexported fields reached by reflection, so without this renderer printing
-// a Service would print the raw connection strings. The renderer is pinned
-// by the secret-isolation test.
-func (s *Service) String() string {
-	if s == nil {
-		return "<nil>"
-	}
+// a Service would print the raw connection strings. The receiver is a value,
+// not a pointer: fmt does not call pointer-receiver Stringers when it prints
+// a struct value, so a *Service-only renderer would leave
+// fmt.Sprintf("%v", *svc) leaking the raw DSNs. A nil *Service is rendered
+// by fmt's own nil-pointer handling ("<nil>") before any method dispatch,
+// so no nil check is needed. The renderer is pinned by the secret-isolation
+// test for both value and pointer forms.
+func (s Service) String() string {
 	return fmt.Sprintf("database service %s in %s", s.info.ContainerName, s.info.Database)
 }
 
 // GoString renders the same redacted summary: %#v must never reach a DSN.
-func (s *Service) GoString() string { return s.String() }
+func (s Service) GoString() string { return s.String() }
 
 // credentials bundles the three generated secrets of one start. Exactly two
 // ever leave the package; the bootstrap never does.
