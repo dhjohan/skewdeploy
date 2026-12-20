@@ -569,6 +569,78 @@ func TestCloseSkipsAlreadyRemoved(t *testing.T) {
 	}
 }
 
+// TestCloseRefusesToTerminalizeAndResumesAfterRecovery is the core contract
+// test for the incomplete close: with an unverified resource, Close refuses to
+// write the terminal record (which would make the leak unrecoverable), keeps
+// the durable progress, and a later Close after the verifier recovers removes
+// the remainder and terminalizes — exactly once per resource.
+func TestCloseRefusesToTerminalizeAndResumesAfterRecovery(t *testing.T) {
+	now := testNow()
+	var failB atomic.Bool
+	failB.Store(true)
+	m, root := newTestManagerWithOptions(t, &now, run.Options{
+		CloseVerifier: func(_ context.Context, res domain.LedgerResource) error {
+			if res.Key == closeKeyB && failB.Load() {
+				return errors.New("verifier boom")
+			}
+			return nil
+		},
+	})
+	lease := startTestRun(t, m)
+	peer := openPeer(t, root, &now)
+	seedResource(t, peer, lease, closeKeyA)
+	seedResource(t, peer, lease, closeKeyB)
+
+	// The first close cannot verify B, so the run must stay resumable.
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err == nil {
+		t.Fatal("Close with an unverified resource = nil, want the close-incomplete error")
+	}
+	insp := inspectRun(t, m)
+	if insp.Report.Status != domain.RunStatusRunning || insp.Report.Terminal != nil {
+		t.Fatalf("report = %+v, want RUNNING with no terminal record", insp.Report)
+	}
+	set, err := peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources = %v, want nil", err)
+	}
+	if res := resourceByKey(t, set, closeKeyA); res.RemovedAt == nil {
+		t.Fatalf("resource %q = %+v, want the verified removal kept as durable progress", closeKeyA, res)
+	}
+	if res := resourceByKey(t, set, closeKeyB); res.RemovedAt != nil || res.CloseError == nil {
+		t.Fatalf("resource %q = %+v, want unremoved with the failure recorded", closeKeyB, res)
+	}
+
+	// The verifier recovers; the retry removes the remainder and terminalizes.
+	failB.Store(false)
+	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	if err != nil {
+		t.Fatalf("retry Close = %v, want nil", err)
+	}
+	if closed.Status != domain.RunStatusCompleted || closed.Terminal == nil ||
+		closed.Terminal.Outcome != domain.RunOutcomeCompleted {
+		t.Fatalf("closed = %+v, want the caller's COMPLETED outcome", closed)
+	}
+	set, err = peer.ReadResources(testBackground, testRunID)
+	if err != nil {
+		t.Fatalf("ReadResources after retry = %v, want nil", err)
+	}
+	for _, key := range []string{closeKeyA, closeKeyB} {
+		if res := resourceByKey(t, set, key); res.RemovedAt == nil || !res.VerifiedRemoved || res.CloseError != nil {
+			t.Fatalf("resource %q = %+v, want verified removal with no close error", key, res)
+		}
+	}
+	insp = inspectRun(t, m)
+	if got := countEvents(insp.Events, domain.RunEventResourceRemove); got != 2 {
+		t.Fatalf("removal events = %d, want 2 (one per resource across both attempts)", got)
+	}
+	if got := countEvents(insp.Events, domain.RunEventCloseFinished); got != 1 {
+		t.Fatalf("close-finished events = %d, want exactly 1", got)
+	}
+	if got := countEvents(insp.Events, domain.RunEventResourceCloseFailed); got != 1 {
+		t.Fatalf("close-failed events = %d, want the one recorded failure", got)
+	}
+}
+
 func TestFinishDoesNotRunClose(t *testing.T) {
 	now := testNow()
 	var calls int32
@@ -617,13 +689,17 @@ func TestCloseRecordsVerifierFailure(t *testing.T) {
 	seedResource(t, peer, lease, closeKeyB)
 	seedResource(t, peer, lease, closeKeyC)
 
-	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
-	if err != nil {
-		t.Fatalf("Close = %v, want nil (a cleanup failure is evidence, not a terminal failure)", err)
+	// Close must refuse to terminalize while a resource is unverified: the
+	// terminal record would make the leak unrecoverable, so the run stays
+	// RUNNING and the error names the unverified key.
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindCommandFailed)
+	if !strings.Contains(err.Error(), closeKeyB) {
+		t.Fatalf("Close error = %v, want it to name the unverified resource %q", err, closeKeyB)
 	}
-	if closed.Status != domain.RunStatusCompleted || closed.Terminal == nil ||
-		closed.Terminal.Outcome != domain.RunOutcomeCompleted {
-		t.Fatalf("closed = %+v, want the caller's COMPLETED outcome", closed)
+	insp := inspectRun(t, m)
+	if insp.Report.Status != domain.RunStatusRunning || insp.Report.Terminal != nil {
+		t.Fatalf("report = %+v, want RUNNING with no terminal record after an incomplete close", insp.Report)
 	}
 
 	set, err := peer.ReadResources(testBackground, testRunID)
@@ -642,7 +718,6 @@ func TestCloseRecordsVerifierFailure(t *testing.T) {
 	if failed.CloseError == nil || failed.CloseError.Kind != domain.ErrorKindCommandFailed {
 		t.Fatalf("close error = %+v, want COMMAND_FAILED", failed.CloseError)
 	}
-	insp := inspectRun(t, m)
 	if got := countEvents(insp.Events, domain.RunEventResourceCloseFailed); got != 1 {
 		t.Fatalf("close-failed events = %d, want 1", got)
 	}
@@ -664,8 +739,14 @@ func TestCloseRecordsMultipleFailures(t *testing.T) {
 	seedResource(t, peer, lease, closeKeyB)
 	seedResource(t, peer, lease, closeKeyC)
 
-	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close = %v, want nil", err)
+	// Both failures block terminalization; the error names both unverified keys.
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindCommandFailed)
+	if !strings.Contains(err.Error(), closeKeyB) || !strings.Contains(err.Error(), closeKeyC) {
+		t.Fatalf("Close error = %v, want it to name both unverified resources", err)
+	}
+	if insp := inspectRun(t, m); insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %q, want RUNNING after an incomplete close", insp.Report.Status)
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {
@@ -701,8 +782,12 @@ func TestCloseFailingDependencyKeepsBothStates(t *testing.T) {
 	seedResource(t, peer, lease, closeKeyA)
 	seedResource(t, peer, lease, closeKeyB, closeKeyA)
 
-	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close = %v, want nil", err)
+	// The dependent fails verification, so the close is incomplete and the run
+	// stays resumable even though its dependency was removed.
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindCommandFailed)
+	if insp := inspectRun(t, m); insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %q, want RUNNING after an incomplete close", insp.Report.Status)
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {
@@ -1027,8 +1112,12 @@ func TestCloseRedactsCloseError(t *testing.T) {
 	peer := openPeer(t, root, &now)
 	seedResource(t, peer, lease, closeKeyA)
 
-	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close = %v, want nil", err)
+	// The incomplete close error names the key only; it must never echo the
+	// verifier's raw message.
+	_, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
+	requireDomainKind(t, err, domain.ErrorKindCommandFailed)
+	if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "cleanup failed") {
+		t.Fatalf("Close error echoed the verifier message: %q", err.Error())
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {

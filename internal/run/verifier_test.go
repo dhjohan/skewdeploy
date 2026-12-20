@@ -81,8 +81,8 @@ func TestVerifierAbsentContainerVerifiesWithoutRemove(t *testing.T) {
 
 // TestVerifierDaemonUnavailableLeavesEntryUnremoved: when the daemon cannot
 // be reached, verification fails honestly — the entry stays unremoved with
-// the DAEMON_UNAVAILABLE kind recorded, and the caller's terminal outcome
-// still lands (M1 close semantics).
+// the DAEMON_UNAVAILABLE kind recorded, and the close refuses to terminalize
+// so the run stays resumable until the daemon is reachable again.
 func TestVerifierDaemonUnavailableLeavesEntryUnremoved(t *testing.T) {
 	now := testNow()
 	rt := oci.NewFakeRuntime()
@@ -93,12 +93,11 @@ func TestVerifierDaemonUnavailableLeavesEntryUnremoved(t *testing.T) {
 	peer := openPeer(t, root, &now)
 	seedKindedResource(t, peer, lease, "container", "container:cell-1")
 
-	closed, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done")
-	if err != nil {
-		t.Fatalf("Close = %v, want nil (failed verification does not block the terminal write)", err)
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err == nil {
+		t.Fatal("Close with an unverified resource = nil, want the close-incomplete error")
 	}
-	if closed.Status != domain.RunStatusCompleted {
-		t.Fatalf("status = %s, want COMPLETED (verifier failure must not overwrite the outcome)", closed.Status)
+	if insp := inspectRun(t, m); insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING (an unverified resource must not terminalize the run)", insp.Report.Status)
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {
@@ -124,8 +123,8 @@ func TestVerifierTimeoutMapsToDomainKind(t *testing.T) {
 	peer := openPeer(t, root, &now)
 	seedKindedResource(t, peer, lease, "container", "container:cell-1")
 
-	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close = %v, want nil", err)
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err == nil {
+		t.Fatal("Close with an unverified resource = nil, want the close-incomplete error")
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {
@@ -158,8 +157,11 @@ func TestVerifierStillPresentAfterRemove(t *testing.T) {
 	peer := openPeer(t, root, &now)
 	seedKindedResource(t, peer, lease, "container", "container:cell-1")
 
-	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close = %v, want nil", err)
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err == nil {
+		t.Fatal("Close with an unverified resource = nil, want the close-incomplete error")
+	}
+	if insp := inspectRun(t, m); insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING (an unverified resource must not terminalize the run)", insp.Report.Status)
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {
@@ -241,8 +243,11 @@ func TestVerifierUnknownKindAndMalformedKey(t *testing.T) {
 	seedKindedResource(t, peer, lease, "overlay", "overlay:n1")
 	seedKindedResource(t, peer, lease, "container", "volume:vol-9")
 
-	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err != nil {
-		t.Fatalf("Close = %v, want nil", err)
+	if _, err := m.Close(testBackground, testRunID, domain.RunOutcomeCompleted, "done"); err == nil {
+		t.Fatal("Close with unverifiable entries = nil, want the close-incomplete error")
+	}
+	if insp := inspectRun(t, m); insp.Report.Status != domain.RunStatusRunning {
+		t.Fatalf("status = %s, want RUNNING (unverifiable entries must not terminalize the run)", insp.Report.Status)
 	}
 	set, err := peer.ReadResources(testBackground, testRunID)
 	if err != nil {
