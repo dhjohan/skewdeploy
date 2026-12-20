@@ -277,10 +277,23 @@ func (m *Manager) Start(ctx context.Context, runID string) (domain.RunRecord, er
 // lease lapsed, or a run reclaimed by another holder is a classified failure,
 // never a silent renewal. It is the single renewal; Run is the loop built on
 // the same store operation for a run the caller is actively working.
+//
+// The durable lease is re-read, so the holder check is what keeps the claim
+// honest: a stale caller that re-reads a run another holder has reclaimed must
+// be refused, not hand the new holder's generation back to it. Only this
+// manager's own lease is renewed; an unleased run is left to the store, which
+// classifies it as LEASE_NOT_OWNED.
 func (m *Manager) Heartbeat(ctx context.Context, runID string) error {
 	rec, err := m.store.ReadRecord(ctx, runID)
 	if err != nil {
 		return err
+	}
+	if rec.Lease != nil && rec.Lease.Holder != m.holder {
+		return &domain.RunError{
+			Kind:   domain.ErrorKindLeaseNotOwned,
+			Op:     opRunHeartbeat,
+			Detail: "the run's lease is held by another holder",
+		}
 	}
 	return m.store.Heartbeat(ctx, runID, rec.Lease, m.ttl)
 }
@@ -664,6 +677,19 @@ func (m *Manager) closeResources(ctx context.Context, runID string, lease *domai
 			// Verified removal is already durable: no verifier call and no
 			// duplicate removal event on a resumed close.
 			continue
+		}
+
+		// Renew the lease before each resource. The sweep runs the verifier
+		// and the removal for every entry while holding the lease captured at
+		// preflight, and a slow verifier (a degraded daemon, many resources)
+		// can outlive the lease TTL — after which the next RemoveResource
+		// would fail LEASE_EXPIRED and abort a close that was making real
+		// progress. Renewing per resource keeps the lease alive for the whole
+		// sweep; if the lease was genuinely lost (reclaimed or expired), the
+		// renewal fails classified and the sweep stops rather than writing
+		// into a run it no longer owns.
+		if err := m.store.Heartbeat(ctx, runID, lease, m.ttl); err != nil {
+			return nil, err
 		}
 
 		var verifyErr error

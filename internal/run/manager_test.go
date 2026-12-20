@@ -392,6 +392,27 @@ func TestHeartbeatUnleasedRunIsClassified(t *testing.T) {
 	requireRunstoreKind(t, m.Heartbeat(testBackground, testRunID), domain.ErrorKindLeaseNotOwned)
 }
 
+// TestHeartbeatRefusesAForeignLease pins that a manager only renews its own
+// lease. Heartbeat re-reads the durable record, so without the holder check a
+// stale caller would hand back whichever generation it found — including a run
+// another holder has reclaimed — silently renewing a foreign lease instead of
+// learning it no longer owns the run.
+func TestHeartbeatRefusesAForeignLease(t *testing.T) {
+	now := testNow()
+	m1, root := newTestManagerWithOptions(t, &now, run.Options{HolderID: testHolderPrimary})
+	startTestRun(t, m1)
+	m2 := openManagerOn(t, root, &now, run.Options{})
+
+	// m2 does not own the lease; renewing it must be refused, not silently
+	// renew the primary's lease.
+	requireDomainKind(t, m2.Heartbeat(testBackground, testRunID), domain.ErrorKindLeaseNotOwned)
+
+	// The primary holder can still renew its own lease.
+	if err := m1.Heartbeat(testBackground, testRunID); err != nil {
+		t.Fatalf("m1.Heartbeat = %v, want nil", err)
+	}
+}
+
 // TestCrashRecoveryEndToEnd is the M1 recovery story in one flow: a holder
 // crashes mid-append, the run stays inspectable, a new holder reclaims the
 // next generation, the torn tail is repaired, and work resumes.
