@@ -20,6 +20,9 @@ const (
 	testTimeout = 90 * time.Second
 )
 
+// validBudget is a budget whose formula terms (320 MiB) and PGDATA tmpfs
+// (128 MiB) together fit the container limit (512 MiB): Docker counts tmpfs
+// pages against the limit, so the fixture must satisfy the summed rule.
 func validBudget() database.MemoryBudget {
 	return database.MemoryBudget{
 		ContainerLimitBytes: 512 << 20,
@@ -27,7 +30,7 @@ func validBudget() database.MemoryBudget {
 		SharedBuffersBytes:  128 << 20,
 		PeakCloneBytes:      0,
 		WALSlackBytes:       64 << 20,
-		PGDataTmpfsBytes:    256 << 20,
+		PGDataTmpfsBytes:    128 << 20,
 	}
 }
 
@@ -133,8 +136,13 @@ func TestMemoryBudgetRefusals(t *testing.T) {
 		"sum exceeds limit": func(b *database.MemoryBudget) {
 			b.ContainerLimitBytes = 256 << 20
 		},
-		"zero tmpfs":         func(b *database.MemoryBudget) { b.PGDataTmpfsBytes = 0 },
-		"tmpfs over limit":   func(b *database.MemoryBudget) { b.PGDataTmpfsBytes = b.ContainerLimitBytes + 1 },
+		"zero tmpfs":       func(b *database.MemoryBudget) { b.PGDataTmpfsBytes = 0 },
+		"tmpfs over limit": func(b *database.MemoryBudget) { b.PGDataTmpfsBytes = b.ContainerLimitBytes + 1 },
+		// Each term fits the limit alone (320 and 128 are both <= 384), but
+		// their sum does not: the summed rule must refuse this budget.
+		"formula plus tmpfs exceeds limit": func(b *database.MemoryBudget) {
+			b.ContainerLimitBytes = 384 << 20
+		},
 		"overflowing sum":    func(b *database.MemoryBudget) { b.ServerOverheadBytes = math.MaxInt64 },
 		"overflowing shared": func(b *database.MemoryBudget) { b.SharedBuffersBytes = math.MaxInt64 },
 	}
@@ -146,6 +154,47 @@ func TestMemoryBudgetRefusals(t *testing.T) {
 		} else {
 			requireKind(t, err, database.FailureKindInvalidRequest)
 		}
+	}
+}
+
+// TestMemoryBudgetCountsTmpfsAgainstTheLimit falsifies the corrected
+// arithmetic: required <= limit and tmpfs <= limit individually are not
+// enough, because Docker counts tmpfs pages against the limit. The fixture
+// below satisfies each comparison alone but not their sum, and the old
+// independent checks accepted it.
+func TestMemoryBudgetCountsTmpfsAgainstTheLimit(t *testing.T) {
+	t.Parallel()
+
+	budget := database.MemoryBudget{
+		ContainerLimitBytes: 512 << 20,
+		ServerOverheadBytes: 128 << 20,
+		SharedBuffersBytes:  128 << 20,
+		PeakCloneBytes:      0,
+		WALSlackBytes:       64 << 20,
+		PGDataTmpfsBytes:    256 << 20,
+	}
+	required, err := budget.RequiredBytes()
+	if err != nil {
+		t.Fatalf("RequiredBytes() = %v, want nil", err)
+	}
+	// Preconditions: each term fits the limit alone.
+	if required > budget.ContainerLimitBytes {
+		t.Fatalf("fixture broken: required %d exceeds limit %d", required, budget.ContainerLimitBytes)
+	}
+	if budget.PGDataTmpfsBytes > budget.ContainerLimitBytes {
+		t.Fatalf("fixture broken: tmpfs %d exceeds limit %d", budget.PGDataTmpfsBytes, budget.ContainerLimitBytes)
+	}
+	if err := budget.Validate(); err == nil {
+		t.Fatal("Validate() = nil, want refusal: required + tmpfs exceeds the limit")
+	} else {
+		requireKind(t, err, database.FailureKindInvalidRequest)
+	}
+
+	// The same budget validates once the tmpfs term is brought inside the
+	// remaining headroom; equality with the limit is accepted.
+	budget.PGDataTmpfsBytes = budget.ContainerLimitBytes - required
+	if err := budget.Validate(); err != nil {
+		t.Fatalf("Validate() = %v, want nil once required + tmpfs fits", err)
 	}
 }
 
