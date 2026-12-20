@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"unicode/utf8"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -113,7 +114,7 @@ func validateEventForAppend(e domain.RunEvent, lastSeq uint64) error {
 	if !e.Redacted {
 		return newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event must be marked redacted", nil)
 	}
-	if len(e.Detail) > domain.MaxEventDetailLen {
+	if utf8.RuneCountInString(e.Detail) > domain.MaxEventDetailLen {
 		return newError(domain.ErrorKindInvalidRecord, opAppendEvent, "event detail exceeds the bound", nil)
 	}
 	return nil
@@ -522,6 +523,13 @@ func parseLedgerLine(line []byte, maxLineBytes int, op string) (domain.RunEvent,
 	}
 	if bytes.IndexByte(line, '\r') >= 0 {
 		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line contains a carriage return", nil)
+	}
+	if !utf8.Valid(line) {
+		// The store only writes valid UTF-8 (event details are sanitized by
+		// internal/redact), so invalid UTF-8 here is tampering or damage,
+		// never a shape the store produced. Rejecting it prevents
+		// encoding/json from silently absorbing the corruption as U+FFFD.
+		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line is not valid UTF-8", nil)
 	}
 	if line[len(line)-1] != '}' {
 		return domain.RunEvent{}, newError(domain.ErrorKindInvalidRecord, op, "event ledger line has trailing content", nil)

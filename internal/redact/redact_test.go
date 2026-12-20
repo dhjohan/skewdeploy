@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -142,6 +143,73 @@ func utf8Count(s string) int {
 		count++
 	}
 	return count
+}
+
+// TestFirstRunesInvalidUTF8DoesNotPanic falsifies the crash where an invalid
+// UTF-8 string longer than the bound panicked: the old firstRunes added
+// utf8.RuneLen(RuneError)==3 for each invalid byte while range advanced one
+// byte at a time, so the computed end ran past len(s) and s[:end] panicked.
+func TestFirstRunesInvalidUTF8DoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	invalid := strings.Repeat("\xff", 600)
+	if got := firstRunes(invalid, 501); utf8Count(got) > 501 {
+		t.Fatalf("firstRunes produced %d runes, want at most 501", utf8Count(got))
+	}
+	if got := bound(invalid, 512); utf8Count(got) > 512 {
+		t.Fatalf("bound produced %d runes, want at most 512", utf8Count(got))
+	}
+	// A count larger than the string must still be safe.
+	if got := firstRunes(invalid, 100000); utf8Count(got) > 600 {
+		t.Fatalf("firstRunes produced %d runes, want at most the input's 600", utf8Count(got))
+	}
+}
+
+// TestRedactBoundProducesValidUTF8 falsifies the guarantee that sanitized
+// output is always valid UTF-8, covering the bound early-return path (input
+// within the bound), the truncation path, and RedactValue's string leaves.
+func TestRedactBoundProducesValidUTF8(t *testing.T) {
+	t.Parallel()
+
+	inputs := []string{
+		strings.Repeat("\xff", 600), // longer than the bound
+		"café \xff\xfe trailing",    // invalid bytes within the bound
+		strings.Repeat("\xc3", 300), // truncated multi-byte sequences
+		"\x80\x81 tail",             // stray continuation bytes
+	}
+	for _, in := range inputs {
+		if got := RedactBound(in, 512); !utf8.ValidString(got) {
+			t.Fatalf("RedactBound produced invalid UTF-8 for a %d-byte input", len(in))
+		}
+		if got := RedactString(in); !utf8.ValidString(got) {
+			t.Fatalf("RedactString produced invalid UTF-8 for a %d-byte input", len(in))
+		}
+		if got := RedactValue(map[string]string{"detail": in}); got != nil {
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("RedactValue = %T, want map[string]any", got)
+			}
+			if s, _ := m["detail"].(string); !utf8.ValidString(s) {
+				t.Fatalf("RedactValue produced an invalid UTF-8 detail")
+			}
+		}
+	}
+}
+
+// TestRedactPreservesValidMultibyte ensures sanitization does not damage valid
+// multi-byte text, including a legitimate U+FFFD that must survive untouched
+// rather than being treated as corruption.
+func TestRedactPreservesValidMultibyte(t *testing.T) {
+	t.Parallel()
+
+	in := "café naïve 日本語 — ok"
+	if got := RedactString(in); got != in {
+		t.Fatalf("RedactString(%q) = %q, want unchanged", in, got)
+	}
+	valid := "a\uFFFD b"
+	if got := RedactString(valid); got != valid {
+		t.Fatalf("RedactString(%q) = %q, want the valid U+FFFD preserved", valid, got)
+	}
 }
 
 func TestRedactStringScansSecrets(t *testing.T) {

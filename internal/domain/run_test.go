@@ -430,6 +430,88 @@ func TestValidateRunEventSequence(t *testing.T) {
 	}
 }
 
+// TestFreeTextBoundsCountRunes pins that the free-text bounds are counted in
+// runes, matching internal/redact, which bounds sanitized output by runes. A
+// multi-byte value of exactly the bound is valid even though it encodes to
+// several times the bound in bytes; one rune over is not. Before this the
+// bounds were byte-based, so a bound-sized multi-byte reason or detail — the
+// exact shape redact produces for non-ASCII input — was rejected as out of
+// bounds, failing the terminal or resource write that carried it.
+func TestFreeTextBoundsCountRunes(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var runErr *RunError
+
+	// Terminal reason: MaxTerminalReasonLen multi-byte runes (3 bytes each)
+	// is valid; one rune over is not.
+	record, err := NewRunRecord("0123456789abcdef", now)
+	if err != nil {
+		t.Fatalf("NewRunRecord: %v", err)
+	}
+	record.Status = RunStatusCompleted
+	record.Terminal = &TerminalRecord{
+		Outcome:    RunOutcomeCompleted,
+		FinishedAt: now,
+		Reason:     strings.Repeat("界", MaxTerminalReasonLen),
+	}
+	if err := ValidateRunRecord(record); err != nil {
+		t.Fatalf("terminal reason at the rune bound = %v, want valid", err)
+	}
+	if len(record.Terminal.Reason) <= MaxTerminalReasonLen {
+		t.Fatalf("fixture sanity: %d bytes should exceed the %d-rune bound", len(record.Terminal.Reason), MaxTerminalReasonLen)
+	}
+	over := record
+	over.Terminal = &TerminalRecord{
+		Outcome:    RunOutcomeCompleted,
+		FinishedAt: now,
+		Reason:     strings.Repeat("界", MaxTerminalReasonLen+1),
+	}
+	if err := ValidateRunRecord(over); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("terminal reason one rune over = %v, want INVALID_RECORD", err)
+	}
+
+	// Event detail: same rune semantics.
+	ts := now
+	from := RunStatusCreated
+	to := RunStatusRunning
+	event := RunEvent{
+		Seq:      1,
+		TS:       ts,
+		Type:     RunEventStatusChanged,
+		From:     &from,
+		To:       &to,
+		Detail:   strings.Repeat("界", MaxEventDetailLen),
+		Redacted: true,
+	}
+	if err := ValidateRunEvent(event, 0); err != nil {
+		t.Fatalf("event detail at the rune bound = %v, want valid", err)
+	}
+	event.Detail = strings.Repeat("界", MaxEventDetailLen+1)
+	if err := ValidateRunEvent(event, 0); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("event detail one rune over = %v, want INVALID_RECORD", err)
+	}
+
+	// Ledger close-error message: same rune semantics. A container kind keeps
+	// this fixture's literals distinct from the volume-kind cases below.
+	resource := LedgerResource{
+		Key:       "container:0123456789abcdef",
+		Kind:      "container",
+		CreatedAt: now,
+		CloseError: &ReportError{
+			Kind:    ErrorKindCommandFailed,
+			Message: strings.Repeat("界", MaxEventDetailLen),
+		},
+	}
+	if err := ValidateLedgerResource(resource); err != nil {
+		t.Fatalf("close error at the rune bound = %v, want valid", err)
+	}
+	resource.CloseError.Message = strings.Repeat("界", MaxEventDetailLen+1)
+	if err := ValidateLedgerResource(resource); !errors.As(err, &runErr) || runErr.Kind != ErrorKindInvalidRecord {
+		t.Fatalf("close error one rune over = %v, want INVALID_RECORD", err)
+	}
+}
+
 func TestValidateLedgerResource(t *testing.T) {
 	t.Parallel()
 

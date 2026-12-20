@@ -9,6 +9,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -34,7 +35,17 @@ func encodeJSONLine(v any) ([]byte, error) {
 // because "null" and other scalar documents decode successfully into a
 // zero-value struct. Such a file is corruption: it must never surface as a
 // usable record that merely failed validation.
+//
+// Invalid UTF-8 is rejected as corruption. The store only ever writes valid
+// UTF-8 (free text is sanitized by internal/redact, identities are
+// charset-restricted), so invalid UTF-8 in a durable file is tampering or
+// damage, not a shape the store produced. Without this check encoding/json
+// would silently replace the invalid bytes with U+FFFD, absorbing the
+// corruption and returning a value that differs from the bytes on disk.
 func decodeJSONValue(data []byte, v any) error {
+	if !utf8.Valid(data) {
+		return errors.New("JSON document is not valid UTF-8")
+	}
 	if !topLevelIsObject(data) {
 		return errors.New("JSON document is not an object")
 	}
