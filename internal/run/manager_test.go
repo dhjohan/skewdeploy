@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 	"github.com/dhjohan/skewdeploy/internal/run"
@@ -219,6 +220,41 @@ func TestFinishUsesTerminalRecordAfterStatusEvent(t *testing.T) {
 	}
 	if len(finished.Terminal.Reason) > domain.MaxTerminalReasonLen {
 		t.Fatalf("terminal reason = %d bytes, want at most %d", len(finished.Terminal.Reason), domain.MaxTerminalReasonLen)
+	}
+}
+
+// TestFinishAcceptsMultiByteReasonAtTheBound falsifies the rune-vs-byte bound
+// mismatch end to end. A reason that internal/redact bounds to
+// MaxTerminalReasonLen multi-byte runes encodes to several times that many
+// bytes. Before the domain bound was counted in runes, the terminal write
+// rejected it as out of bounds and Finish failed, leaving the run RUNNING with
+// no way to record its outcome. Here the reason is persisted and the run
+// reaches its terminal status.
+func TestFinishAcceptsMultiByteReasonAtTheBound(t *testing.T) {
+	now := testNow()
+	m, _ := newTestManager(t, &now)
+	if _, err := m.Create(testBackground, testRunID); err != nil {
+		t.Fatalf("Create = %v, want nil", err)
+	}
+	if _, err := m.Start(testBackground, testRunID); err != nil {
+		t.Fatalf("Start = %v, want nil", err)
+	}
+
+	// 600 multi-byte runes: redact trims to MaxTerminalReasonLen runes, which
+	// encode to far more bytes than the bound.
+	reason := strings.Repeat("界", 600)
+	finished, err := m.Finish(testBackground, testRunID, domain.RunOutcomeCompleted, reason)
+	if err != nil {
+		t.Fatalf("Finish with a multi-byte reason = %v, want nil", err)
+	}
+	if finished.Terminal == nil {
+		t.Fatal("finished terminal record is nil")
+	}
+	if got := utf8.RuneCountInString(finished.Terminal.Reason); got > domain.MaxTerminalReasonLen {
+		t.Fatalf("terminal reason = %d runes, want at most %d", got, domain.MaxTerminalReasonLen)
+	}
+	if finished.Status != domain.RunStatusCompleted {
+		t.Fatalf("status = %q, want COMPLETED", finished.Status)
 	}
 }
 

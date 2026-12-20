@@ -37,7 +37,21 @@ const (
 	placeholderDepth    = "[MAX_DEPTH]"
 	placeholderInvalid  = "[UNSUPPORTED]"
 	truncatedSuffix     = "[truncated]"
+	// replacementRune is the Unicode replacement character, substituted for
+	// every invalid UTF-8 byte sequence so sanitized output is always valid
+	// UTF-8. It matches what encoding/json and strings.ToValidUTF8 use.
+	replacementRune = "\uFFFD"
 )
+
+// sanitizeUTF8 replaces every invalid UTF-8 sequence with the replacement
+// character, so a sanitized string is always valid UTF-8. Valid input (which
+// includes any legitimate U+FFFD) is returned unchanged. This runs first so
+// every downstream step — control stripping, the credential scan, and the
+// bound — operates on well-formed text, and so persisted output is guaranteed
+// valid: the durable store treats invalid UTF-8 in a record as corruption.
+func sanitizeUTF8(s string) string {
+	return strings.ToValidUTF8(s, replacementRune)
+}
 
 // secretKeyDenylist matches credential-like mapping and struct field names
 // at any nesting depth. Matching is case-insensitive substring matching so a
@@ -154,17 +168,20 @@ func bound(s string, maxLen int) string {
 	return firstRunes(s, maxLen-len(truncatedSuffix)) + truncatedSuffix
 }
 
+// firstRunes returns the first count runes of s. It advances by the decoded
+// rune width rather than utf8.RuneLen: an invalid byte decodes as one byte
+// (RuneError of size 1), so end can never run past len(s). The previous
+// version added utf8.RuneLen(RuneError)==3 for each invalid byte while range
+// advanced one byte at a time, so an invalid-UTF-8 string longer than the
+// bound computed an end beyond the string and s[:end] panicked.
 func firstRunes(s string, count int) string {
 	if count <= 0 {
 		return ""
 	}
 	end := 0
-	seen := 0
-	for _, r := range s {
-		if seen == count {
-			break
-		}
-		end += utf8.RuneLen(r)
+	for seen := 0; seen < count && end < len(s); {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		end += size
 		seen++
 	}
 	return s[:end]
@@ -180,12 +197,15 @@ func scanSecrets(s string) string {
 
 // RedactBound sanitizes one untrusted string to at most maxLen runes.
 //
-// The credential scan runs before the bound, never after: truncating first
-// could sever a credential at the boundary so the credential-shape scan no
-// longer matched it, and a partial credential would reach the output. Scanning
-// the whole string first guarantees every credential is seen intact and
-// replaced, so the subsequent bound can only trim already-sanitized text.
+// Invalid UTF-8 is replaced first so every later step sees well-formed text
+// and the result is guaranteed valid UTF-8. The credential scan runs before
+// the bound, never after: truncating first could sever a credential at the
+// boundary so the credential-shape scan no longer matched it, and a partial
+// credential would reach the output. Scanning the whole string first
+// guarantees every credential is seen intact and replaced, so the subsequent
+// bound can only trim already-sanitized text.
 func RedactBound(s string, maxLen int) string {
+	s = sanitizeUTF8(s)
 	s = stripControls(s)
 	s = scanSecrets(s)
 	return bound(s, maxLen)

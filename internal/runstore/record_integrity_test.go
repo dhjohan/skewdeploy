@@ -108,6 +108,51 @@ func TestHeartbeatLedgerFailureIsLabelledHeartbeat(t *testing.T) {
 	}
 }
 
+// TestDurableInvalidUTF8RejectedAsCorruption pins that invalid UTF-8 in a
+// durable file is classified as corruption instead of being absorbed. The
+// store only ever writes valid UTF-8 (free text is sanitized by
+// internal/redact), so invalid bytes here mean tampering or damage; before
+// this check encoding/json silently replaced them with U+FFFD, returning a
+// value that differs from the bytes on disk and hiding the damage.
+func TestDurableInvalidUTF8RejectedAsCorruption(t *testing.T) {
+	t.Parallel()
+
+	t.Run("event line", func(t *testing.T) {
+		t.Parallel()
+		s, root, _ := newClockedStore(t)
+		seedRunRecord(t, s)
+		invalidLine := append(
+			[]byte(`{"seq":1,"ts":"2026-12-10T12:00:00Z","type":"RUN_CREATED","detail":"`),
+			0xff,
+		)
+		invalidLine = append(invalidLine, []byte(`","redacted":true}`)...)
+		invalidLine = append(invalidLine, '\n')
+		plantLedger(t, root, eventsFileName, invalidLine)
+		if _, err := s.ReadEvents(testBackground, testRunID); err == nil {
+			t.Fatal("ReadEvents = nil, want INVALID_RECORD for an invalid-UTF-8 line")
+		} else {
+			requireKind(t, err, domain.ErrorKindInvalidRecord)
+		}
+	})
+
+	t.Run("run record", func(t *testing.T) {
+		t.Parallel()
+		s, root, _ := newClockedStore(t)
+		seedRunRecord(t, s)
+		invalid := append(
+			[]byte(`{"schemaVersion":"skewdeploy.run.v1","runId":"run-0001-abcd","status":"CREATED","createdAt":"2026-12-10T12:00:00Z","updatedAt":"2026-12-10T12:00:00Z","error":{"kind":"COMMAND_FAILED","message":"`),
+			0xff, 0xfe,
+		)
+		invalid = append(invalid, []byte(`"}}`)...)
+		plantLedger(t, root, recordFileName, invalid)
+		if _, err := s.ReadRecord(testBackground, testRunID); err == nil {
+			t.Fatal("ReadRecord = nil, want INVALID_RECORD for an invalid-UTF-8 record")
+		} else {
+			requireKind(t, err, domain.ErrorKindInvalidRecord)
+		}
+	})
+}
+
 // TestCaseVariantDuplicateKeysRejected pins that the duplicate-key guard
 // compares keys the way encoding/json resolves them to struct fields:
 // case-insensitively. "runId" and "RunID" address the same field, so a

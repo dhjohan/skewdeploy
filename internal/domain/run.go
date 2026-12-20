@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Durable run state schema versions for the M1 contract layer. The run
@@ -20,6 +21,15 @@ const (
 
 // Bounded field limits for durable run state. Every persisted string is
 // bounded so unbounded untrusted text cannot be serialized into state.
+//
+// The free-text bounds (MaxEventDetailLen, MaxTerminalReasonLen) are counted
+// in runes, matching internal/redact, which bounds sanitized output by runes.
+// A multi-byte reason or detail therefore occupies its rune count against the
+// bound regardless of how many bytes it encodes to; the physical file-size
+// limits (runstore maxRecordBytes / maxEventBytes) remain byte-based and are
+// the backstop that keeps the encoded document small. The identity bounds
+// (run id, lease holder, ledger key and kind) are charset-restricted to
+// ASCII, so for those a byte count and a rune count are the same number.
 const (
 	RunIDMinLen = 8
 	RunIDMaxLen = 64
@@ -351,7 +361,7 @@ func ValidateRunRecord(r RunRecord) error {
 		if r.Terminal.FinishedAt.Before(r.CreatedAt) {
 			return newRunError(ErrorKindInvalidRecord, "terminal finishedAt precedes createdAt")
 		}
-		if len(r.Terminal.Reason) > MaxTerminalReasonLen {
+		if utf8.RuneCountInString(r.Terminal.Reason) > MaxTerminalReasonLen {
 			return newRunError(ErrorKindInvalidRecord, "terminal reason is out of bounds")
 		}
 	} else if r.Lease == nil && r.Status != RunStatusCreated {
@@ -365,7 +375,7 @@ func ValidateRunRecord(r RunRecord) error {
 			return err
 		}
 	}
-	if r.Error != nil && len(r.Error.Message) > MaxEventDetailLen {
+	if r.Error != nil && utf8.RuneCountInString(r.Error.Message) > MaxEventDetailLen {
 		return newRunError(ErrorKindInvalidRecord, "run error message is out of bounds")
 	}
 	return nil
@@ -428,7 +438,7 @@ func ValidateRunEvent(e RunEvent, prevSeq uint64) error {
 	if !e.Type.IsValid() {
 		return newRunError(ErrorKindInvalidRecord, "unknown event type")
 	}
-	if len(e.Detail) > MaxEventDetailLen {
+	if utf8.RuneCountInString(e.Detail) > MaxEventDetailLen {
 		return newRunError(ErrorKindInvalidRecord, "event detail is out of bounds")
 	}
 	if !e.Redacted {
@@ -499,7 +509,7 @@ func ValidateLedgerResource(r LedgerResource) error {
 	if r.VerifiedRemoved && r.RemovedAt == nil {
 		return newRunError(ErrorKindInvalidRecord, "verified removal requires removedAt")
 	}
-	if r.CloseError != nil && len(r.CloseError.Message) > MaxEventDetailLen {
+	if r.CloseError != nil && utf8.RuneCountInString(r.CloseError.Message) > MaxEventDetailLen {
 		return newRunError(ErrorKindInvalidRecord, "ledger close error is out of bounds")
 	}
 	return nil
