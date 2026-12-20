@@ -131,7 +131,7 @@ func (s *Store) AcquireLease(ctx context.Context, runID, holder string, ttl time
 	if ttl <= 0 {
 		return nil, newError(domain.ErrorKindInvalidLease, opAcquireLease, "lease TTL must be positive", nil)
 	}
-	lock, err := s.withLockForAcquire(ctx, id, opAcquireLease)
+	lock, err := s.withLockForAcquire(ctx, id, opAcquireLease, holder)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +170,7 @@ func (s *Store) ReclaimLease(ctx context.Context, runID, holder string, ttl time
 	if ttl <= 0 {
 		return nil, LedgerRepair{}, newError(domain.ErrorKindInvalidLease, opAcquireLease, "lease TTL must be positive", nil)
 	}
-	lock, err := s.withLockForAcquire(ctx, id, opAcquireLease)
+	lock, err := s.withLockForAcquire(ctx, id, opAcquireLease, holder)
 	if err != nil {
 		return nil, LedgerRepair{}, err
 	}
@@ -211,6 +211,7 @@ func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration, repairT
 		return nil, LedgerRepair{}, newError(domain.ErrorKindLeaseNotOwned, opAcquireLease, "run lease is held by another holder", nil)
 	}
 
+	basis := rec.Lease
 	generation := uint64(1)
 	reclaimed := false
 	if rec.Lease != nil {
@@ -235,6 +236,35 @@ func (s *Store) acquireLeaseLocked(id, holder string, ttl time.Duration, repairT
 	}
 	if int64(len(payload)) > s.maxRecordBytes {
 		return nil, LedgerRepair{}, newError(domain.ErrorKindCaptureLimit, opAcquireLease, "encoded run record exceeds the size bound", nil)
+	}
+	// Compare-and-swap re-check: the durable lease must still be the exact
+	// one this decision was based on. If another writer installed a
+	// generation between the read at the top of this function and this
+	// write, installing ours would silently overwrite theirs, and the
+	// fencing guard cannot distinguish two same-generation writers after
+	// the fact. A moved lease fails the acquisition instead.
+	recheck, rerr := s.readRecordLocked(id, opAcquireLease)
+	if rerr != nil {
+		return nil, LedgerRepair{}, rerr
+	}
+	if !sameLeaseBasis(basis, recheck.Lease, now) {
+		if recheck.Lease != nil && recheck.Lease.Holder == holder && !recheck.Lease.Expired(now) {
+			// The caller (or a retry of it) already installed a live lease:
+			// idempotent success, mirroring the live-same-holder path above.
+			existing := *recheck.Lease
+			if repairTail {
+				repair, rerr := s.repairLedgerLocked(id, &existing)
+				if rerr != nil {
+					return nil, LedgerRepair{}, rerr
+				}
+				return &existing, repair, nil
+			}
+			return &existing, LedgerRepair{}, nil
+		}
+		if recheck.Lease != nil && !recheck.Lease.Expired(now) {
+			return nil, LedgerRepair{}, newError(domain.ErrorKindLeaseNotOwned, opAcquireLease, "run lease is held by another holder", nil)
+		}
+		return nil, LedgerRepair{}, newError(domain.ErrorKindStaleLease, opAcquireLease, "lease changed during acquisition; retry", nil)
 	}
 	if err := s.writeRecordLocked(id, payload); err != nil {
 		return nil, LedgerRepair{}, err
@@ -282,7 +312,7 @@ func (s *Store) Heartbeat(ctx context.Context, runID string, lease *domain.Lease
 	if ttl <= 0 {
 		return newError(domain.ErrorKindInvalidLease, opHeartbeat, "lease TTL must be positive", nil)
 	}
-	lock, err := s.withLock(ctx, id, opHeartbeat, false)
+	lock, err := s.withLock(ctx, id, opHeartbeat, false, leaseHolderOf(lease))
 	if err != nil {
 		return err
 	}
@@ -353,7 +383,7 @@ func (s *Store) ReleaseLease(ctx context.Context, runID string, lease *domain.Le
 	if err != nil {
 		return err
 	}
-	lock, err := s.withLock(ctx, id, opReleaseLease, false)
+	lock, err := s.withLock(ctx, id, opReleaseLease, false, leaseHolderOf(lease))
 	if err != nil {
 		return err
 	}
@@ -399,6 +429,19 @@ func (s *Store) releaseLeaseLocked(id string, lease *domain.Lease) error {
 		return newError(domain.ErrorKindCaptureLimit, opReleaseLease, "encoded run record exceeds the size bound", nil)
 	}
 	return s.writeRecordLocked(id, payload)
+}
+
+// sameLeaseBasis reports whether the durable lease is still the exact one a
+// decision was based on: same presence, same generation, same holder, and the
+// same expiry state at now. Any difference means another writer moved the
+// lease since the read, so the decision must not be written.
+func sameLeaseBasis(basis, durable *domain.Lease, now time.Time) bool {
+	if basis == nil || durable == nil {
+		return basis == nil && durable == nil
+	}
+	return basis.Generation == durable.Generation &&
+		basis.Holder == durable.Holder &&
+		basis.Expired(now) == durable.Expired(now)
 }
 
 // appendLeaseEventLocked appends one lease audit event with the next

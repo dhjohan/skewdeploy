@@ -19,8 +19,13 @@ const (
 	eventsFileName         = "events.jsonl"
 	eventsPreviousFileName = "events.previous.jsonl"
 	lockDirName            = "lock"
-	tempFilePrefix         = ".skewdeploy-"
-	tempFileSuffix         = ".tmp"
+	// lockOwnerFileName holds the random ownership token inside a lock
+	// directory. Only the handle whose token matches may remove the
+	// directory, so a stale or reclaimed lock can never delete a live
+	// holder's lock.
+	lockOwnerFileName = "owner"
+	tempFilePrefix    = ".skewdeploy-"
+	tempFileSuffix    = ".tmp"
 )
 
 // validateRunID validates one run identifier for use as a directory name and
@@ -44,20 +49,30 @@ func lockDirPath(runID string) string { return path.Join(runsDirName, runID, loc
 // reclaimer prove it removed the original: a contender that loses the rename
 // race sees the source path gone and must win the subsequent Mkdir instead.
 func reclaimedLockPath(runID string) (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	token, err := randomToken()
+	if err != nil {
 		return "", err
 	}
-	return path.Join(runDir(runID), lockDirName+".reclaim-"+hex.EncodeToString(b[:])), nil
+	return path.Join(runDir(runID), lockDirName+".reclaim-"+token), nil
 }
 
 // tempFileName returns a fresh, unpredictable temp file name for one atomic
 // write attempt inside a run directory. The caller creates it with
 // O_CREATE|O_EXCL so the name can never collide with an existing file.
 func tempFileName() (string, error) {
+	token, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	return tempFilePrefix + token + tempFileSuffix, nil
+}
+
+// randomToken returns one unpredictable 32-character hex token. It backs both
+// atomic-write temp names and lock-directory ownership tokens.
+func randomToken() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return tempFilePrefix + hex.EncodeToString(b[:]) + tempFileSuffix, nil
+	return hex.EncodeToString(b[:]), nil
 }

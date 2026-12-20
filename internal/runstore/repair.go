@@ -60,7 +60,7 @@ func (s *Store) RepairLedger(ctx context.Context, runID string, lease *domain.Le
 	if err != nil {
 		return LedgerRepair{}, err
 	}
-	lock, err := s.withLock(ctx, id, opRepairLedger, false)
+	lock, err := s.withLock(ctx, id, opRepairLedger, false, leaseHolderOf(lease))
 	if err != nil {
 		return LedgerRepair{}, err
 	}
