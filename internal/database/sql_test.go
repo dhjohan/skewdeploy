@@ -74,6 +74,36 @@ func TestDSNParsesWithTheRealDriver(t *testing.T) {
 	}
 }
 
+// TestBuildDSNBracketMapsIPv4Host pins the URL authority rule for IPv4-mapped
+// IPv6 hosts. net.ParseIP("::ffff:172.18.0.2").To4() is non-nil, but the host
+// still contains colons: unbracketed, the port separator is ambiguous and
+// pgconn rejects the DSN ("invalid port"), so the host must be bracketed
+// whatever form it arrives in.
+func TestBuildDSNBracketMapsIPv4Host(t *testing.T) {
+	t.Parallel()
+
+	cred, err := database.NewCredentialFrom(repeatReader('A'))
+	if err != nil {
+		t.Fatalf("NewCredentialFrom = %v, want nil", err)
+	}
+	const mappedHost = "::ffff:172.18.0.2"
+	dsn, err := database.BuildDSN(database.RoleMigrator, cred, mappedHost, database.DatabaseName)
+	if err != nil {
+		t.Fatalf("BuildDSN = %v, want nil", err)
+	}
+	value := dsn.Reveal()
+	if !strings.Contains(value, "@["+mappedHost+"]:5432/"+database.DatabaseName) {
+		t.Fatalf("DSN does not bracket the IPv4-mapped host: %q", value)
+	}
+	cfg, err := pgconn.ParseConfig(value)
+	if err != nil {
+		t.Fatalf("pgconn.ParseConfig = %v, want nil", err)
+	}
+	if cfg.Host != mappedHost || cfg.Port != 5432 {
+		t.Fatalf("parsed host/port = %q/%d, want %q/5432", cfg.Host, cfg.Port, mappedHost)
+	}
+}
+
 // repeatReader yields b forever (tests only).
 type repeatReader byte
 
