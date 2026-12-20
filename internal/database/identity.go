@@ -78,6 +78,17 @@ func mismatchErr(detail string, cause error) *Error {
 // maintenance database. The migrator must exist before CREATE DATABASE can
 // name it as owner.
 func bootstrapIdentities(ctx context.Context, s Session, migrator, app Credential) error {
+	// Defense in depth: the CREATE ROLE statements below interpolate the
+	// credentials directly (DDL password clauses accept only a string
+	// constant), so the restricted alphabet is re-proved at the DDL site
+	// instead of being trusted from the generator. A credential that fails
+	// here never reaches the wire.
+	if err := validateCredential(migrator); err != nil {
+		return newError(FailureKindInvalidRequest, opRoles, "the migrator credential does not have the service shape", err)
+	}
+	if err := validateCredential(app); err != nil {
+		return newError(FailureKindInvalidRequest, opRoles, "the application credential does not have the service shape", err)
+	}
 	for _, st := range []struct {
 		statement string
 		detail    string
