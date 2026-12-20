@@ -309,12 +309,20 @@ func (s *Store) ledgerFirstSeq(dir, name string, op string) (uint64, bool, error
 	}
 	line, ok := firstLedgerLine(data)
 	if !ok {
-		// The window is one byte wider than a legal line, so a first line
-		// with no newline inside it is a line that exceeds the bound rather
-		// than a truncated head.
 		if len(data) == 0 {
 			return 0, false, newError(domain.ErrorKindInvalidRecord, op, "event ledger is empty", nil)
 		}
+		if int64(len(data)) < window {
+			// The whole file fit inside the window and carries no newline,
+			// so the first line is incomplete — a torn head from a crash
+			// between the write and its newline. That is truncation, exactly
+			// as the tail reader and the repair path classify it, not an
+			// oversized line.
+			return 0, false, newError(domain.ErrorKindInvalidRecord, op, "event ledger head is truncated", nil)
+		}
+		// The file is at least a full window wide and the window is one byte
+		// wider than a legal line, so a first line with no newline inside it
+		// is a line that exceeds the bound.
 		return 0, false, newError(domain.ErrorKindCaptureLimit, op, "first event ledger line exceeds the size bound", nil)
 	}
 	e, err := parseLedgerLine(line, s.maxEventBytes, op)

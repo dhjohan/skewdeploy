@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strings"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
@@ -55,7 +56,10 @@ func decodeJSONValue(data []byte, v any) error {
 }
 
 // checkNoDuplicateKeys walks the whole JSON token stream and rejects any
-// object that contains the same key twice, at any nesting depth.
+// object that contains the same key twice, at any nesting depth. Comparison
+// is case-insensitive, matching how encoding/json resolves object keys to
+// struct fields: "runId" and "RunID" address the same field, so a document
+// carrying both is the same smuggling attempt as an exact duplicate.
 // encoding/json silently keeps the last value of a duplicated key, which
 // would let a crafted durable document smuggle a second value past
 // validation; that is classified as corruption, never accepted.
@@ -84,7 +88,12 @@ func walkJSONValue(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
-		seen := make(map[string]struct{})
+		// Keys are compared case-insensitively because that is how
+		// encoding/json maps them onto struct fields; two keys that differ
+		// only by case address the same field and are a duplicate. The key
+		// count per object is small (a bounded struct's fields), so the
+		// linear scan is cheap.
+		var seen []string
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -94,10 +103,17 @@ func walkJSONValue(dec *json.Decoder) error {
 			if !ok {
 				return errors.New("malformed JSON object key")
 			}
-			if _, dup := seen[key]; dup {
+			dup := false
+			for _, prior := range seen {
+				if strings.EqualFold(prior, key) {
+					dup = true
+					break
+				}
+			}
+			if dup {
 				return errors.New("duplicate JSON object key")
 			}
-			seen[key] = struct{}{}
+			seen = append(seen, key)
 			if err := walkJSONValue(dec); err != nil {
 				return err
 			}
@@ -192,10 +208,18 @@ func (s *Store) writeFileAtomic(dir, name string, payload []byte, op string) err
 }
 
 // syncDir flushes a directory entry so a completed rename is durable. On
-// POSIX this is a real fsync of the directory. On Windows, directory handles
+// POSIX this is a real fsync of the directory. On Windows a directory handle
 // cannot be fsynced (Sync fails with "Access is denied"), so the sync is
-// deliberately best-effort there and its error is ignored; durability on
-// Windows relies on the write-through rename semantics instead.
+// deliberately best-effort there and its error is ignored.
+//
+// This is a real platform limitation, not a formality: Go's rename on Windows
+// goes through NtSetInformationFile with replace-if-exists and POSIX
+// semantics but does not request write-through, so after a power loss a
+// recent rename — or a new ledger file's directory entry — can be lost.
+// Windows durability therefore rests on the OS flushing directory metadata on
+// its own schedule, which is weaker than the POSIX fsync guarantee. Callers
+// that need the strongest guarantee run on POSIX; this no-op is honest about
+// that rather than claiming a write-through property the rename does not have.
 func syncDir(root *os.Root, dir string) error {
 	f, err := root.Open(dir)
 	if err != nil {

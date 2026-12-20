@@ -77,6 +77,12 @@ func (s *Store) CreateRun(ctx context.Context, rec domain.RunRecord) error {
 	if rec.Status != domain.RunStatusCreated {
 		return newError(domain.ErrorKindInvalidRecord, opCreateRun, "a new run must start in CREATED", nil)
 	}
+	if rec.Lease != nil {
+		// AcquireLease is the only operation that installs a lease, and it
+		// mints the first generation itself. Accepting a lease here would let
+		// a crafted record bypass that generation discipline.
+		return newError(domain.ErrorKindInvalidRecord, opCreateRun, "a new run must not carry a lease; acquire it with AcquireLease", nil)
+	}
 
 	lock, err := s.withLock(ctx, id, opCreateRun, true, "")
 	if err != nil {

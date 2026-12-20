@@ -288,7 +288,7 @@ func TestResourceWritesOnTerminalRunAreRejected(t *testing.T) {
 	if err := s.AddResource(testBackground, testRunID, lease, testLedgerResource(t)); err != nil {
 		t.Fatalf("AddResource = %v, want nil", err)
 	}
-	finishRun(t, s, testRunID, lease)
+	finishRun(t, s, lease)
 
 	res := testLedgerResource(t)
 	res.Key = secondResourceKey
