@@ -511,11 +511,20 @@ func TestSecretIsolation(t *testing.T) {
 	}
 	allSecrets := append(append([]string{}, passwords...), svc.DSNs().Migrator.Reveal(), svc.DSNs().AppRuntime.Reveal())
 
-	rendered := make([]string, 0, 10)
+	rendered := make([]string, 0, 16)
 	rendered = append(rendered,
 		fmt.Sprintf("%v", svc),
 		fmt.Sprintf("%+v", svc),
 		fmt.Sprintf("%#v", svc),
+		// The value form is the regression this suite pins: fmt does not
+		// call pointer-receiver Stringers when it prints a struct value,
+		// so *svc stays redacted only if String/GoString are value
+		// receivers. A nil *Service goes through fmt's nil-pointer
+		// handling and must render "<nil>", never a DSN.
+		fmt.Sprintf("%v", *svc),
+		fmt.Sprintf("%+v", *svc),
+		fmt.Sprintf("%#v", *svc),
+		fmt.Sprintf("%v", (*database.Service)(nil)),
 		fmt.Sprintf("%v", svc.DSNs()),
 		fmt.Sprintf("%+v", svc.DSNs()),
 		fmt.Sprintf("%+v", svc.Info()),
