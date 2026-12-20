@@ -10,6 +10,12 @@ import (
 // It carries identities, the resolved image, the database name, the readiness
 // instant, and the applied bounds — never a credential, a DSN, or a
 // compatibility verdict.
+//
+// The frozen v1 JSON mixes camelCase field names with the PascalCase keys of
+// the embedded oci.ResolvedImage / oci.Platform, which carry no JSON tags. That
+// casing is part of the frozen skewdeploy.database-service.v1 schema: changing
+// it requires a schema bump, so the nested image keys stay PascalCase even
+// though their camelCase siblings do not.
 type ServiceInfo struct {
 	SchemaVersion    string            `json:"schemaVersion"`
 	RunID            string            `json:"runId"`

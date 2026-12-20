@@ -45,6 +45,12 @@ const (
 )
 
 // requireDockerRuntime returns a daemon-backed runtime or skips the test.
+//
+// The skip fires only when no daemon is reachable. A Docker Desktop daemon is
+// reachable but its container IPs are not host-addressable, so on such a host
+// these tests fail rather than skip; ADR 0013 scopes the real-PostgreSQL
+// integration to a Linux daemon with direct container addressing, and Desktop
+// is out of that scope by design.
 func requireDockerRuntime(t *testing.T) oci.Runtime {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
