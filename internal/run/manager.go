@@ -14,6 +14,8 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
@@ -156,8 +158,16 @@ func (m *Manager) CloseStore(ctx context.Context) error { return m.store.Close(c
 // swept outside store locks, one durable critical section per resource, so a
 // crash or cancellation leaves resumable progress: verified removals are
 // durable, and failed ones stay recorded with their error instead of being
-// dropped. A resource that cannot be verified is not marked removed, but it
-// does not overwrite the caller's terminal outcome either.
+// dropped.
+//
+// Close terminalizes only when every resource was verified removed. If any
+// resource could not be verified, no terminal record is written: the run stays
+// RUNNING and Close returns a classified error naming the unverified keys, so
+// the leak remains recoverable. Terminalizing would otherwise make it
+// permanent — a terminal run rejects every later Close, Reclaim, and
+// RecordResource — and would hide the leak behind the caller's outcome. The
+// caller fixes the underlying problem and closes again; the retry skips the
+// already-removed entries and re-attempts only the unverified ones.
 //
 // The terminal write is one final transaction that also revalidates the
 // resource set against the preflight snapshot: every swept entry must be in the
@@ -213,7 +223,39 @@ func (m *Manager) Close(
 	if err != nil {
 		return domain.RunRecord{}, err
 	}
+	// Refuse to terminalize while any resource is unverified. Writing the
+	// terminal record here would make the leak unrecoverable: a terminal run
+	// rejects every later Close, Reclaim, and RecordResource, so the resource
+	// that could not be verified could never be removed through the API again,
+	// and the caller's COMPLETED outcome would hide it. Instead the run stays
+	// resumable — the sweep's durable progress (verified removals, recorded
+	// failures) is kept, no terminal record is written, and a classified error
+	// tells the caller to fix the underlying problem and close again. The retry
+	// skips already-removed entries and re-attempts only the unverified ones.
+	if unverified := unverifiedResourceKeys(managed); len(unverified) > 0 {
+		detail := "close incomplete: " + strconv.Itoa(len(unverified)) +
+			" resource(s) could not be verified as removed: " + strings.Join(unverified, ", ")
+		return domain.RunRecord{}, &domain.RunError{
+			Kind:   domain.ErrorKindCommandFailed,
+			Op:     opRunClose,
+			Detail: redact.RedactString(detail),
+		}
+	}
 	return m.finalizeClose(ctx, runID, rec.Lease, outcome, reason, resources, managed)
+}
+
+// unverifiedResourceKeys returns the sorted ledger keys whose verification
+// failed in the most recent sweep. A key the sweep removed, or one a
+// concurrent close already removed, is not unverified and is not listed.
+func unverifiedResourceKeys(managed map[string]closeMutation) []string {
+	keys := make([]string, 0, len(managed))
+	for key, mutation := range managed {
+		if mutation.closeError != nil {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // Create brings a run into existence in CREATED and records the creation
