@@ -52,7 +52,7 @@ func (s *Store) Mutate(ctx context.Context, runID string, lease *domain.Lease, f
 	if err != nil {
 		return err
 	}
-	lock, err := s.withLock(ctx, id, opMutate, true)
+	lock, err := s.withLock(ctx, id, opMutate, true, leaseHolderOf(lease))
 	if err != nil {
 		return err
 	}

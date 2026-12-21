@@ -3,22 +3,43 @@ package runstore
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
+	"os"
+	"path"
 	"sync"
 
 	"github.com/dhjohan/skewdeploy/internal/domain"
 )
 
+// maxLockTokenBytes bounds the ownership-token read during removal; the token
+// is a fixed 32-character hex string, so this is pure defense.
+const maxLockTokenBytes = 128
+
+// errReclaimContended marks one reclaim attempt whose lock directory moved
+// or reappeared underneath it. The reclaim loop retries against the current
+// state instead of treating any particular directory as stale.
+var errReclaimContended = errors.New("run lock changed during reclaim")
+
+// reclaimMaxAttempts bounds how many times one reclaim retries after the lock
+// directory moved or reappeared underneath it. The bound keeps two
+// aggressively contending processes from ping-ponging forever; after it is
+// exhausted the caller gets the last classified contention failure.
+const reclaimMaxAttempts = 5
+
 // lockSlot is the in-process half of one per-run lock: a buffered channel of
 // capacity one that holds the single acquisition token. Goroutines using the
 // same Store for the same run wait on this channel, so there is no polling and
-// no sleep. waiters counts the goroutines that are queued for, or hold, this
-// run's slot; a slot with no waiters left is removed from the store's slot
-// map so a long-lived store's map is bounded by its concurrency rather than by
-// the number of runs it ever touched.
+// no sleep. waiters counts the goroutines queued for this run's slot, and held
+// records that a goroutine currently owns the token; a slot is removed from
+// the store's slot map only when no waiter is queued and no holder is active,
+// so a long-lived store's map is bounded by its concurrency rather than by the
+// number of runs it ever touched, and a cancelled waiter can never discard the
+// slot out from under a live holder.
 type lockSlot struct {
 	ch      chan struct{}
 	waiters int
+	held    bool
 }
 
 // RunLock is a held per-run lock.
@@ -37,6 +58,11 @@ type RunLock struct {
 	runID    string
 	slot     *lockSlot
 	lockPath string
+	// token is the random ownership token written inside the lock directory
+	// at acquisition. Unlock removes the directory only while this token
+	// still matches, so a handle can never delete a lock directory that a
+	// reclaim installed for someone else.
+	token string
 
 	mu       sync.Mutex
 	released bool
@@ -52,11 +78,15 @@ func (l *RunLock) RunID() string { return l.runID }
 
 // Unlock releases the lock. It is idempotent: a duplicate Unlock is a no-op
 // and can never remove a lock directory acquired by another holder after this
-// handle was released. The cross-process lock directory is removed first and
-// the in-process token is handed back second, so a waiter never observes a
-// stale lock directory. Unlock also retires the in-flight admission that
-// WithLock transferred to this handle, so a Close waits for the caller's whole
-// critical section rather than only for the acquisition itself.
+// handle was released. Removal is ownership-verified: the lock directory is
+// removed only while its ownership token still matches this handle's, so a
+// stale holder whose lock was reclaimed in the meantime leaves the new
+// holder's directory untouched. The cross-process lock directory is released
+// first and the in-process token is handed back second, so a waiter never
+// observes a stale lock directory. Unlock also retires the in-flight
+// admission that WithLock transferred to this handle, so a Close waits for
+// the caller's whole critical section rather than only for the acquisition
+// itself.
 func (l *RunLock) Unlock() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -64,7 +94,7 @@ func (l *RunLock) Unlock() error {
 		return nil
 	}
 	l.released = true
-	err := l.store.root.Remove(l.lockPath)
+	err := l.store.removeLockDirIfOwned(l.lockPath, l.token)
 	if l.slot != nil {
 		l.store.releaseSlot(l.runID, l.slot)
 	}
@@ -92,7 +122,7 @@ func (s *Store) WithLock(ctx context.Context, runID string) (*RunLock, error) {
 		s.release()
 		return nil, err
 	}
-	lock, err := s.withLock(ctx, id, opLock, true)
+	lock, err := s.withLock(ctx, id, opLock, true, "")
 	if err != nil {
 		s.release()
 		return nil, err
@@ -106,7 +136,27 @@ func (s *Store) WithLock(ctx context.Context, runID string) (*RunLock, error) {
 // withLock is the internal lock acquisition used by every public store
 // operation. When create is true the run directory is created if absent;
 // read-only operations pass false and fail with RECORD_NOT_FOUND instead.
-func (s *Store) withLock(ctx context.Context, id, op string, create bool) (*RunLock, error) {
+//
+// Every acquired lock directory carries a random ownership token (see
+// lockOwnerFileName). An existing lock directory is reclaimed instead of
+// reported as contention in exactly one case: holder is the holder of the
+// run's live durable lease. The presented lease is the caller's ownership
+// proof — the same proof the write fence uses — so the caller is the run's
+// true owner, and whoever holds the directory in that moment cannot make
+// legitimate use of it (every other writer is fenced). Reclaiming here keeps
+// the true owner from being stranded behind a directory a failed contender or
+// a crashed predecessor left in the way.
+//
+// A lock directory in front of a run with no record is deliberately NOT
+// reclaimed: a live CreateRun or Mutate critical section legitimately holds
+// the lock before any record exists, and the store cannot tell that apart
+// from a crashed holder. Such a directory fails closed as STORE_LOCKED; run
+// identifiers are generated fresh per invocation, so the affected identifier
+// is abandoned rather than blocking anything that matters.
+//
+// holder is empty for callers without a lease identity (public WithLock,
+// reads, run creation).
+func (s *Store) withLock(ctx context.Context, id, op string, create bool, holder string) (*RunLock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classifyContext(op, err)
 	}
@@ -132,24 +182,119 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool) (*RunL
 	if err := s.root.Mkdir(lp, 0o700); err != nil {
 		s.releaseSlot(id, slot)
 		if errors.Is(err, fs.ErrExist) {
+			if holder != "" && s.holdsLiveLease(id, op, holder) {
+				return s.reclaimStaleLock(ctx, id, op, holder)
+			}
 			return nil, newError(domain.ErrorKindStoreLocked, op, "run lock is already held", nil)
 		}
 		return nil, classifyFS(op, err)
 	}
-	return &RunLock{store: s, runID: id, slot: slot, lockPath: lp}, nil
+	token, terr := randomToken()
+	if terr != nil {
+		s.releaseSlot(id, slot)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to generate lock token", terr)
+	}
+	if err := s.writeLockToken(lp, token); err != nil {
+		// The directory exists but carries no ownership token. Deleting it
+		// here could race a concurrent reclaim into removing a directory
+		// that reclaim installed for someone else, so it is left in place:
+		// a tokenless directory is reclaimable once the lease lapses and
+		// never blocks recovery.
+		s.releaseSlot(id, slot)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to write lock ownership token", err)
+	}
+	return &RunLock{store: s, runID: id, slot: slot, lockPath: lp, token: token}, nil
+}
+
+// writeLockToken writes one ownership token into a freshly created lock
+// directory.
+func (s *Store) writeLockToken(lockPath, token string) error {
+	f, err := s.root.OpenFile(path.Join(lockPath, lockOwnerFileName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, werr := f.Write([]byte(token)); werr != nil {
+		_ = f.Close()
+		return werr
+	}
+	return f.Close()
+}
+
+// removeLockDirIfOwned removes one lock directory only while its ownership
+// token still matches the token the caller installed at acquisition. A
+// directory whose token is missing or foreign belongs to someone else — a
+// reclaim replaced it — so it is left untouched: removing it would steal the
+// live holder's lock. Removing the directory that the caller just created but
+// failed to token-fully is not attempted here for the same reason; tokenless
+// directories are reclaimable state, not removal targets.
+func (s *Store) removeLockDirIfOwned(lockPath, token string) error {
+	f, err := s.root.Open(path.Join(lockPath, lockOwnerFileName))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// No token: a foreign or legacy directory. Not ours to remove.
+			return nil
+		}
+		return err
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, maxLockTokenBytes))
+	closeErr := f.Close()
+	if rerr != nil {
+		return rerr
+	}
+	if closeErr != nil && len(data) == 0 {
+		return closeErr
+	}
+	if string(data) != token {
+		// The directory now belongs to another holder. Leave it alone.
+		return nil
+	}
+	if err := s.root.Remove(path.Join(lockPath, lockOwnerFileName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// The token is gone, so the directory is empty by construction; a
+	// failure to remove it (a planted file, or a concurrent reclaim that
+	// already moved it) is reported, and a directory that is already gone
+	// counts as success.
+	return s.root.Remove(lockPath)
+}
+
+// holdsLiveLease reports whether the run's durable lease is live and held by
+// holder. A read failure is treated as "not the holder": contention stands
+// until the record can be read and proves otherwise.
+func (s *Store) holdsLiveLease(id, op, holder string) bool {
+	rec, err := s.readRecordLocked(id, op)
+	if err != nil {
+		return false
+	}
+	return rec.Lease != nil && !rec.Lease.Expired(s.now()) && rec.Lease.Holder == holder
+}
+
+// leaseHolderOf extracts the holder identity of a presented lease, or the
+// empty string when the caller presents no lease.
+func leaseHolderOf(lease *domain.Lease) string {
+	if lease == nil {
+		return ""
+	}
+	return lease.Holder
 }
 
 // withLockForAcquire acquires the per-run lock for lease acquisition, and is
 // the only path that may reclaim a lock directory left by a crashed process.
 //
-// Reclamation is gated on the durable lease. A valid lease means a live
-// holder, so the lock is genuine contention and STORE_LOCKED stands. An
-// expired or absent lease means the holder is gone, because a process holding
-// the lock directory must have installed a valid lease before it could write.
+// Reclamation is gated on the durable lease. A valid lease held by someone
+// else means a live holder, so the lock is genuine contention and
+// STORE_LOCKED stands. An expired or absent lease means the holder is gone,
+// because a process holding the lock directory must have installed a valid
+// lease before it could write. A valid lease held by the calling holder is
+// the exception: every other process is fenced, so no one else can make use
+// of the directory they see, and the acquirer reclaims it — this is what
+// keeps a lease's own owner from being blocked by a directory a failed
+// contender or a crashed predecessor left behind.
+//
 // Nothing else in the store steals a lock: reads bypass a stale one without
 // touching it, and every other write fails fenced.
-func (s *Store) withLockForAcquire(ctx context.Context, id, op string) (*RunLock, error) {
-	lock, err := s.withLock(ctx, id, op, false)
+func (s *Store) withLockForAcquire(ctx context.Context, id, op, holder string) (*RunLock, error) {
+	lock, err := s.withLock(ctx, id, op, false, holder)
 	if err == nil {
 		return lock, nil
 	}
@@ -160,18 +305,48 @@ func (s *Store) withLockForAcquire(ctx context.Context, id, op string) (*RunLock
 	if rerr != nil {
 		return nil, rerr
 	}
-	if rec.Lease != nil && !rec.Lease.Expired(s.now()) {
+	if rec.Lease != nil && !rec.Lease.Expired(s.now()) && rec.Lease.Holder != holder {
 		return nil, err
 	}
-	return s.reclaimStaleLock(ctx, id, op)
+	return s.reclaimStaleLock(ctx, id, op, holder)
 }
 
-// reclaimStaleLock takes a lock directory whose lease has lapsed. The stale
-// directory is first renamed aside, which is atomic: only one contender can
-// move the original, and the others observe it gone. The fresh Mkdir then
-// decides the single winner, so two processes that both found the lease
-// expired cannot both end up holding the run.
-func (s *Store) reclaimStaleLock(ctx context.Context, id, op string) (*RunLock, error) {
+// contendedError builds one classified STORE_LOCKED failure that marks the
+// reclaim loop for a retry.
+func contendedError(op, detail string) error {
+	return newError(domain.ErrorKindStoreLocked, op, detail, errReclaimContended)
+}
+
+// reclaimStaleLock takes a lock directory whose lease has lapsed. One attempt
+// renames the directory aside — which is atomic, so only one contender can
+// move any particular directory — creates a fresh one carrying an ownership
+// token, and re-checks the durable lease before returning it. If the
+// directory moved or reappeared underneath the attempt (a concurrent
+// reclaim), the whole acquisition retries against the current state instead
+// of assuming any particular directory is stale, bounded by
+// reclaimMaxAttempts.
+func (s *Store) reclaimStaleLock(ctx context.Context, id, op, holder string) (*RunLock, error) {
+	var lastErr error
+	for attempt := 0; attempt < reclaimMaxAttempts; attempt++ {
+		lock, err := s.reclaimStaleLockOnce(ctx, id, op, holder)
+		if err == nil {
+			return lock, nil
+		}
+		lastErr = err
+		if !errors.Is(err, errReclaimContended) {
+			return nil, err
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, contendedError(op, "run lock contention during reclaim")
+}
+
+// reclaimStaleLockOnce performs one reclaim attempt. It returns an error
+// wrapping errReclaimContended when the directory moved or reappeared
+// underneath it, which the caller retries.
+func (s *Store) reclaimStaleLockOnce(ctx context.Context, id, op, holder string) (*RunLock, error) {
 	slot := s.acquireSlot(id)
 	select {
 	case <-slot.ch:
@@ -190,22 +365,56 @@ func (s *Store) reclaimStaleLock(ctx context.Context, id, op string) (*RunLock, 
 		s.releaseSlot(id, slot)
 		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to generate reclaim path", err)
 	}
-	if err := s.root.Rename(stale, aside); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := s.root.Rename(stale, aside); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// The directory this attempt planned to reclaim is gone: another
+			// process reclaimed it between the lease read and this rename.
+			// Retry against the current state instead of creating a second
+			// lock for the same run.
+			s.releaseSlot(id, slot)
+			return nil, contendedError(op, "lock directory disappeared during reclaim")
+		}
 		s.releaseSlot(id, slot)
 		return nil, classifyFS(op, err)
 	}
 	if err := s.root.Mkdir(stale, 0o700); err != nil {
-		s.releaseSlot(id, slot)
 		if errors.Is(err, fs.ErrExist) {
-			return nil, newError(domain.ErrorKindStoreLocked, op, "run lock is already held", nil)
+			// The path reappeared between this rename and the mkdir: another
+			// process is reclaiming too. Retry.
+			s.releaseSlot(id, slot)
+			return nil, contendedError(op, "lock directory reappeared during reclaim")
 		}
+		s.releaseSlot(id, slot)
 		return nil, classifyFS(op, err)
+	}
+	token, terr := randomToken()
+	if terr != nil {
+		s.releaseSlot(id, slot)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to generate lock token", terr)
+	}
+	if err := s.writeLockToken(stale, token); err != nil {
+		// The fresh directory carries no ownership token. It is left in
+		// place rather than deleted: deleting it could race a concurrent
+		// reclaim into removing a directory that reclaim installed for
+		// someone else, and a tokenless directory is reclaimable state.
+		s.releaseSlot(id, slot)
+		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to write lock ownership token", err)
+	}
+	// Re-check the durable lease now that this attempt holds the directory:
+	// if another writer acquired the run between the lease read and this
+	// point, they own it now. Stand down and release exactly what this
+	// attempt took, instead of installing a competing generation.
+	rec, rerr := s.readRecordLocked(id, op)
+	if rerr == nil && rec.Lease != nil && !rec.Lease.Expired(s.now()) && rec.Lease.Holder != holder {
+		_ = s.removeLockDirIfOwned(stale, token)
+		s.releaseSlot(id, slot)
+		return nil, newError(domain.ErrorKindLeaseNotOwned, op, "run lease is held by another holder", nil)
 	}
 	// The moved-aside directory is empty by construction. Removing it is
 	// cleanup, never part of the safety argument, so a failure to remove it
 	// does not fail an acquisition that already succeeded.
 	_ = s.root.Remove(aside)
-	return &RunLock{store: s, runID: id, slot: slot, lockPath: stale}, nil
+	return &RunLock{store: s, runID: id, slot: slot, lockPath: stale, token: token}, nil
 }
 
 // readLock acquires the per-run lock for a read-only operation. A lock
@@ -221,7 +430,7 @@ func (s *Store) reclaimStaleLock(ctx context.Context, id, op string) (*RunLock, 
 // valid, which is precisely the case that still takes the lock, so the only
 // new exposure is reading state a crashed process left behind.
 func (s *Store) readLock(ctx context.Context, id, op string) (*RunLock, error) {
-	lock, err := s.withLock(ctx, id, op, false)
+	lock, err := s.withLock(ctx, id, op, false, "")
 	if err == nil {
 		return lock, nil
 	}
@@ -253,16 +462,22 @@ func (s *Store) acquireSlot(id string) *lockSlot {
 	return slot
 }
 
-// markAcquired retires one waiter that took the token. The slot stays in the
-// map: its holder owns it until release.
+// markAcquired retires one waiter that took the token: it leaves the queued
+// count and becomes the slot's holder. The slot stays in the map for as long
+// as the holder owns it.
 func (s *Store) markAcquired(slot *lockSlot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	slot.waiters--
+	slot.held = true
 }
 
-// abandonSlot retires one waiter whose acquisition was cancelled, discarding
-// the slot when it was the last interested goroutine.
+// abandonSlot retires one waiter whose acquisition was cancelled without
+// taking the token. The slot is discarded only when no waiter is queued and
+// no holder is active; a cancelled waiter must never discard the slot out
+// from under a live holder, which would let the next acquisition jump the
+// in-process queue and meet the cross-process lock as a spurious
+// STORE_LOCKED instead of waiting.
 func (s *Store) abandonSlot(id string, slot *lockSlot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -277,6 +492,7 @@ func (s *Store) abandonSlot(id string, slot *lockSlot) {
 func (s *Store) releaseSlot(id string, slot *lockSlot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	slot.held = false
 	if slot.waiters > 0 {
 		slot.ch <- struct{}{}
 		return
@@ -284,10 +500,13 @@ func (s *Store) releaseSlot(id string, slot *lockSlot) {
 	s.discardIfIdle(id, slot)
 }
 
-// discardIfIdle removes a slot with no remaining waiters. The identity check
-// keeps a stale handle from removing a newer slot created for the same run
-// after this one was already discarded.
+// discardIfIdle removes a slot with no remaining waiters and no active
+// holder. The identity check keeps a stale handle from removing a newer slot
+// created for the same run after this one was already discarded.
 func (s *Store) discardIfIdle(id string, slot *lockSlot) {
+	if slot.waiters > 0 || slot.held {
+		return
+	}
 	if cur, ok := s.locks[id]; ok && cur == slot {
 		delete(s.locks, id)
 	}

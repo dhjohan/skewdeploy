@@ -59,7 +59,7 @@ func (s *Store) AddResource(ctx context.Context, runID string, lease *domain.Lea
 	// create=false: a resource write never creates the run directory. The run
 	// must already exist, because recording a resource before its run exists
 	// would be the one ordering the ledger exists to prevent.
-	lock, err := s.withLock(ctx, id, opAddResource, false)
+	lock, err := s.withLock(ctx, id, opAddResource, false, leaseHolderOf(lease))
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func (s *Store) RemoveResource(ctx context.Context, runID string, lease *domain.
 	}
 	// create=false, for the same reason as AddResource: a removal can never
 	// bring a run directory into existence.
-	lock, err := s.withLock(ctx, id, opRemoveResource, false)
+	lock, err := s.withLock(ctx, id, opRemoveResource, false, leaseHolderOf(lease))
 	if err != nil {
 		return err
 	}
@@ -218,6 +218,16 @@ func (s *Store) ReadResources(ctx context.Context, runID string) ([]domain.Ledge
 	}
 	dir, derr := s.requireRunDirAndRecord(id, opReadResources)
 	if derr != nil {
+		// The lock is released on the error path too: leaking it here would
+		// wedge every later operation on the run in this store (the
+		// in-process token is never returned) and leave the cross-process
+		// directory on disk, which is exactly the damaged-state recovery
+		// scenario this read exists for.
+		if lock != nil {
+			if uerr := lock.Unlock(); uerr != nil {
+				return nil, errors.Join(derr, uerr)
+			}
+		}
 		return nil, derr
 	}
 	set, rerr := readResourcesLocked(s, dir, opReadResources)
