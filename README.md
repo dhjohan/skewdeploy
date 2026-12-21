@@ -108,10 +108,15 @@ removal is durable; a failed verification is retained on the entry as a
 bounded, redacted close error with a close-failed audit event, never dropped
 and never presented as removal. Cancellation or a crash leaves resumable
 progress: a retry skips already-removed entries without duplicating events.
-Only after the sweep does one final fenced transaction verify each resource
-entry against its preflight identity and the allowed close outcome, reject the
-terminal write if any entry was added, dropped, or left in a state the sweep
-cannot vouch for, and record the terminal outcome.
+Close terminalizes only when every resource is verified removed: if any
+verification failed it returns a classified error naming the unverified keys
+and writes **no** terminal record, so the run stays `RUNNING` and resumable
+instead of leaving a leak behind a success-shaped outcome. Only after the
+sweep does one final fenced transaction verify each resource entry against its
+preflight identity and the allowed close outcome, reject the terminal write if
+any entry was added, dropped, or left in a state the sweep cannot vouch for,
+and record the terminal outcome. See
+[`docs/adr/0015-close-refuses-unverified-resources.md`](./docs/adr/0015-close-refuses-unverified-resources.md).
 `Finish` keeps its narrower audit sequence and does not run the sweep.
 
 `Run` holds a live run's lease while the caller does its work: it renews once
@@ -176,7 +181,7 @@ re-inspect — so a removal is only marked once the daemon proves the
 object gone. A real-Docker integration suite (lifecycle, OOM kill,
 image-not-found, double-resolution stability) runs in its own CI step on
 Linux; elsewhere it skips with a written reason. Contracts are recorded
-in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md), [`docs/adr/0009-run-cli-surface.md`](./docs/adr/0009-run-cli-surface.md), and [`docs/adr/0010-oci-runtime-contract.md`](./docs/adr/0010-oci-runtime-contract.md).
+in [`docs/adr/0003-durable-run-state.md`](./docs/adr/0003-durable-run-state.md), [`docs/adr/0004-runstore-durability.md`](./docs/adr/0004-runstore-durability.md), [`docs/adr/0005-resource-ledger.md`](./docs/adr/0005-resource-ledger.md), [`docs/adr/0006-run-shutdown-path.md`](./docs/adr/0006-run-shutdown-path.md), and [`docs/adr/0007-heartbeat-loop.md`](./docs/adr/0007-heartbeat-loop.md), [`docs/adr/0008-crash-reconciliation.md`](./docs/adr/0008-crash-reconciliation.md), [`docs/adr/0009-run-cli-surface.md`](./docs/adr/0009-run-cli-surface.md), [`docs/adr/0010-oci-runtime-contract.md`](./docs/adr/0010-oci-runtime-contract.md), and [`docs/adr/0015-close-refuses-unverified-resources.md`](./docs/adr/0015-close-refuses-unverified-resources.md).
 
 The M3 hardened sandbox is in [`internal/sandbox`](./internal/sandbox):
 `Compile` is the only path from a policy `Spec` to a runnable container

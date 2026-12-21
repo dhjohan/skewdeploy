@@ -79,6 +79,13 @@ assert that every resource was removed. Cleanup failures never overwrite the
 caller's outcome. They stay visible through unremoved entries, `CloseError`,
 and close-failed events.
 
+> **Amended by [ADR 0015](./0015-close-refuses-unverified-resources.md).**
+> Cleanup failures no longer coexist with a terminal record: `Close` now
+> refuses to write one while any resource is unverified, returning a
+> classified error naming the unverified keys and leaving the run `RUNNING`
+> and resumable. The final-transaction postconditions described below are
+> unchanged; only the precondition on terminalizing is added.
+
 **Final resource-set postconditions.** `validateCloseSetFinal` decides whether
 the set the close is about to terminalize is still the set it swept. It is a
 postcondition per entry, not a membership test, because "this sweep touched
