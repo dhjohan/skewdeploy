@@ -64,6 +64,9 @@ func NewDockerRuntimeFromEnv(ctx context.Context) (*DockerRuntime, error) {
 	}
 	r := &DockerRuntime{api: cli}
 	if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
+		// Construction failed, so the caller never receives (and never closes)
+		// this client; release its connection pool here instead of leaking it.
+		_ = cli.Close()
 		return nil, mapDaemonError(opBase, FailureKindDaemonUnavailable, FailureKindDaemonUnavailable, err)
 	}
 	return r, nil
@@ -510,7 +513,13 @@ func (r *DockerRuntime) Stop(ctx context.Context, id string, timeout time.Durati
 	if err := ctx.Err(); err != nil {
 		return classifyContext(opStop, err)
 	}
-	seconds := int(timeout / time.Second)
+	// Round up: truncating a sub-second grace period to zero seconds would
+	// hand the daemon a different (default or immediate) deadline than the
+	// caller asked for. A negative duration is a caller error, clamped to zero.
+	seconds := int(math.Ceil(timeout.Seconds()))
+	if seconds < 0 {
+		seconds = 0
+	}
 	if _, err := r.api.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &seconds}); err != nil {
 		return mapDaemonError(opStop, FailureKindStopFailed, FailureKindStopFailed, err)
 	}

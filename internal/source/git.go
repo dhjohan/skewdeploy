@@ -88,16 +88,25 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 		return StatusResult{}, classifyContextError("git status", err)
 	}
 
-	root, err := c.runGit(ctx, dir, "rev-parse", "--is-bare-repository", "--is-inside-work-tree", "--show-toplevel")
+	// Only the two boolean flags are requested. --show-toplevel is deliberately
+	// absent: in a bare repository it fails the whole command with exit 128
+	// ("this operation must be run in a work tree") before the results are
+	// parsed, so a bare repo was misclassified as a generic command failure
+	// instead of the intended UNSUPPORTED_REPOSITORY. The toplevel path is not
+	// used here, and --is-inside-work-tree already guarantees a work tree has
+	// one, so the two boolean flags classify every case on their own: a bare
+	// repo answers "true/false" with exit 0, a work tree "false/true", and a
+	// non-repository fails with "not a git repository".
+	root, err := c.runGit(ctx, dir, "rev-parse", "--is-bare-repository", "--is-inside-work-tree")
 	if err != nil {
 		return StatusResult{}, err
 	}
 	lines := strings.Split(strings.TrimRight(string(root.Stdout), "\n"), "\n")
-	if len(lines) != 3 {
+	if len(lines) != 2 {
 		return StatusResult{}, &Error{
 			Kind:   domain.ErrorKindMalformedOutput,
 			Op:     "git rev-parse",
-			Detail: "expected bare, work-tree, and toplevel lines",
+			Detail: "expected bare and work-tree lines",
 		}
 	}
 	if lines[0] == "true" {
@@ -107,7 +116,7 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 			Detail: "bare repositories are unsupported",
 		}
 	}
-	if lines[1] != "true" || lines[2] == "" {
+	if lines[1] != "true" {
 		return StatusResult{}, &Error{
 			Kind:   domain.ErrorKindNotRepository,
 			Op:     opStatus,
@@ -156,6 +165,20 @@ func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (Res
 	return result, nil
 }
 
+// repoRedirectVars can point Git's repository discovery, index, or object
+// storage somewhere other than the -C <dir> this package passes, so a value
+// inherited from the caller's environment could redirect a read-only
+// inspection at a different repository. They are stripped from the base
+// environment; the snapshot path supplies its own isolated values through
+// Request.Env, which applyEnv overlays on top afterward.
+var repoRedirectVars = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+}
+
 func gitEnv() []string {
 	overrides := map[string]string{
 		"GIT_OPTIONAL_LOCKS":  "0",
@@ -170,6 +193,9 @@ func gitEnv() []string {
 			key = kv[:idx]
 		}
 		if _, ok := overrides[key]; ok {
+			continue
+		}
+		if repoRedirectVars[key] {
 			continue
 		}
 		out = append(out, kv)

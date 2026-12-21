@@ -42,7 +42,8 @@ func newTestClient(runner *fakeRunner) *GitClient {
 }
 
 func revParseResult() Result {
-	return Result{Stdout: []byte("false\ntrue\n/repo\n")}
+	// is-bare-repository=false, is-inside-work-tree=true: a normal work tree.
+	return Result{Stdout: []byte("false\ntrue\n")}
 }
 
 func statusResult(records ...string) Result {
@@ -90,7 +91,9 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 		{
 			name: "bare repository",
 			runner: &fakeRunner{results: map[string]Result{
-				cmdRevParse: {Stdout: []byte("true\ntrue\n/repo\n")},
+				// What real git prints for the two boolean flags in a bare
+				// repository: is-bare-repository=true, is-inside-work-tree=false.
+				cmdRevParse: {Stdout: []byte("true\nfalse\n")},
 			}},
 			kind: domain.ErrorKindUnsupportedRepository,
 		},
@@ -448,5 +451,77 @@ func TestBoundedBufferReportsOverflow(t *testing.T) {
 	}
 	if got := buf.String(); got != "1234" {
 		t.Fatalf("buffer = %q, want exactly %q", got, "1234")
+	}
+}
+
+// TestGitEnvStripsRepoRedirectVariables pins that repository discovery
+// variables inherited from the caller's environment are removed from the git
+// environment, so they cannot redirect the read-only inspection at a different
+// repository or object store. The safe overrides are still installed.
+func TestGitEnvStripsRepoRedirectVariables(t *testing.T) {
+	for _, key := range []string{
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	} {
+		t.Setenv(key, "/unrelated/target")
+	}
+
+	env := gitEnv()
+	for _, kv := range env {
+		name := kv
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			name = kv[:idx]
+		}
+		if repoRedirectVars[name] {
+			t.Fatalf("gitEnv leaked repo-redirect variable %s into the git environment", name)
+		}
+	}
+	// The deterministic overrides are still present and correct.
+	want := map[string]string{
+		"GIT_OPTIONAL_LOCKS":  "0",
+		"GIT_TERMINAL_PROMPT": "0",
+		"LC_ALL":              "C",
+	}
+	seen := map[string]string{}
+	for _, kv := range env {
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			seen[kv[:idx]] = kv[idx+1:]
+		}
+	}
+	for key, value := range want {
+		if seen[key] != value {
+			t.Fatalf("gitEnv %s = %q, want %q", key, seen[key], value)
+		}
+	}
+}
+
+// TestApplyEnvOverlaysRequestEnvOnStrippedBase pins the composition the
+// snapshot path relies on: a request-supplied isolated object directory
+// survives the base environment's stripping, because applyEnv overlays the
+// request env on top of the stripped base.
+func TestApplyEnvOverlaysRequestEnvOnStrippedBase(t *testing.T) {
+	t.Setenv("GIT_OBJECT_DIRECTORY", "/caller/base/objects")
+
+	base := gitEnv()
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GIT_OBJECT_DIRECTORY=") {
+			t.Fatal("gitEnv leaked the caller's GIT_OBJECT_DIRECTORY")
+		}
+	}
+	overlaid := applyEnv(base, map[string]string{"GIT_OBJECT_DIRECTORY": "/isolated/objects"})
+	found := false
+	for _, kv := range overlaid {
+		if kv == "GIT_OBJECT_DIRECTORY=/isolated/objects" {
+			found = true
+		}
+		if strings.HasPrefix(kv, "GIT_OBJECT_DIRECTORY=") && kv != "GIT_OBJECT_DIRECTORY=/isolated/objects" {
+			t.Fatalf("applyEnv left a stale GIT_OBJECT_DIRECTORY entry: %q", kv)
+		}
+	}
+	if !found {
+		t.Fatal("applyEnv did not install the request-supplied GIT_OBJECT_DIRECTORY")
 	}
 }
