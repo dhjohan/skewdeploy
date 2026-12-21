@@ -128,6 +128,20 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 		return 2
 	}
 
+	// Validate the terminal outcome before any daemon or store work. A
+	// malformed --outcome must be a usage error, not a daemon ping or a
+	// created state root: otherwise `run close --outcome BOGUS` on a host
+	// without a daemon reports "daemon unreachable" and leaves a state-root
+	// directory behind for a command that could never run.
+	var closeOutcome domain.RunOutcome
+	if sub == subClose {
+		var ok bool
+		closeOutcome, ok = parseCloseOutcome(*outcome, stderr)
+		if !ok {
+			return 2
+		}
+	}
+
 	// Only `run close` needs a verifier, and only close builds one: other
 	// subcommands never pay a daemon ping. A construction failure refuses
 	// the command before the manager opens — nothing is written.
@@ -164,11 +178,7 @@ func RunRun(ctx context.Context, sub string, args []string, deps RunDeps, stdout
 		}
 		return encodeRunJSON(stdout, inspection, stderr)
 	case subClose:
-		parsed, ok := parseCloseOutcome(*outcome, stderr)
-		if !ok {
-			return 2
-		}
-		rec, err := manager.Close(ctx, runID, parsed, *reason)
+		rec, err := manager.Close(ctx, runID, closeOutcome, *reason)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "skewdeploy run close: %v\n", err)
 			return exitCodeForError(err)

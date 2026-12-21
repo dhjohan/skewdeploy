@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -470,5 +471,45 @@ func TestRunListRejectsARunID(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "takes no run id") {
 		t.Fatalf("stderr = %q, want the no-positional explanation", errOut.String())
+	}
+}
+
+// TestRunCloseValidatesOutcomeBeforeDaemonAndStore falsifies the validation
+// ordering fix: an invalid --outcome must be a usage error and must not reach
+// the close verifier factory (the daemon ping) or open the manager (which
+// creates the state root). Before the fix, `run close --outcome BOGUS` on a
+// host without a daemon reported "daemon unreachable" and left a state-root
+// directory behind for a command that could never run.
+func TestRunCloseValidatesOutcomeBeforeDaemonAndStore(t *testing.T) {
+	root := t.TempDir()
+	guardRunStateCleanup(t, root)
+	verifierCalled := false
+	managerCalled := false
+	deps := RunDeps{
+		NewCloseVerifier: func(context.Context) (func(context.Context, domain.LedgerResource) error, error) {
+			verifierCalled = true
+			return nil, nil
+		},
+		NewManager: func(string, func(context.Context, domain.LedgerResource) error) (*run.Manager, error) {
+			managerCalled = true
+			return nil, errors.New("the manager must not be opened for an invalid outcome")
+		},
+	}
+	var out, errOut bytes.Buffer
+	code := RunRun(testBackground, subClose, []string{flagStateRoot, root, flagOutcome, "BOGUS", testRunID}, deps, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (usage error for an invalid outcome)", code)
+	}
+	if verifierCalled {
+		t.Fatal("the close verifier factory was invoked for an invalid --outcome")
+	}
+	if managerCalled {
+		t.Fatal("the manager was opened for an invalid --outcome")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout = %q, want it empty on failure", out.String())
+	}
+	if !strings.Contains(errOut.String(), "outcome") {
+		t.Fatalf("stderr = %q, want it to explain the outcome problem", errOut.String())
 	}
 }
