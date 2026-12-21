@@ -121,7 +121,7 @@ func Capture(ctx context.Context, opts Options) (*Snapshot, error) {
 
 // capture is Capture with injectable limits, used only by package tests to
 // prove limit enforcement without creating oversized fixtures.
-func capture(ctx context.Context, opts Options, limits captureLimits) (*Snapshot, error) {
+func capture(ctx context.Context, opts Options, limits captureLimits) (snap *Snapshot, err error) {
 	if opts.RepoDir == "" {
 		return nil, &Error{Kind: domain.ErrorKindMalformedOutput, Op: opSnapshot, Detail: "repo is required"}
 	}
@@ -172,11 +172,18 @@ func capture(ctx context.Context, opts Options, limits captureLimits) (*Snapshot
 	if err != nil {
 		return nil, &Error{Kind: domain.ErrorKindManifestWriteFailed, Op: opSnapshot, Detail: "failed to create snapshot root", Err: err}
 	}
-	snap := &Snapshot{root: root}
+	snap = &Snapshot{root: root}
+	// snapshot is a local alias for the cleanup defer below. The closure must
+	// not use the named snap return directly: the error returns set the named
+	// snap to nil, and the cleanup still has to run against the directory that
+	// was created. The error return is named so a cleanup failure is joined
+	// into the value the function returns — with an unnamed return the join had
+	// no effect and a failed snapshot-root removal was silently dropped.
+	snapshot := snap
 	committed := false
 	defer func() {
 		if !committed {
-			if closeErr := snap.Close(); closeErr != nil {
+			if closeErr := snapshot.Close(); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
 		}

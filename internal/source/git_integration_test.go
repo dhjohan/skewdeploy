@@ -199,6 +199,18 @@ func TestGitClientIntegrationUnsupportedAndNotRepository(t *testing.T) {
 		t.Fatalf("submodule error = %v, want %q", err, domain.ErrorKindUnsupportedRepository)
 	}
 
+	// A real bare repository is the falsification for the classification fix:
+	// with --show-toplevel in the probe, git failed the whole command with
+	// exit 128 and a bare repo was misclassified as a generic command failure.
+	// The two boolean flags answer "true/false" with exit 0, so the intended
+	// UNSUPPORTED_REPOSITORY kind is what a bare repo must get.
+	bareDir := t.TempDir()
+	runGitFixture(t, bareDir, "init", "--bare", "-q")
+	_, err = NewGitClient().Status(context.Background(), bareDir)
+	if !errors.As(err, &sourceErr) || sourceErr.Kind != domain.ErrorKindUnsupportedRepository {
+		t.Fatalf("bare repo error = %v, want %q", err, domain.ErrorKindUnsupportedRepository)
+	}
+
 	notRepo := t.TempDir()
 	_, err = NewGitClient().Status(context.Background(), notRepo)
 	if !errors.As(err, &sourceErr) || sourceErr.Kind != domain.ErrorKindNotRepository {
