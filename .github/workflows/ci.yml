@@ -45,6 +45,23 @@ jobs:
       - name: Unit tests
         run: go test ./... -count=1 -skip Integration
 
+      # Authenticate image pulls when the repository provides Docker Hub
+      # credentials. Anonymous pulls are rate limited per shared runner IP,
+      # which fails the real-Docker tests for reasons unrelated to the code.
+      # The guard keeps forks and fresh clones working anonymously: the step
+      # logs in only when the secrets are set, and the login persists for
+      # every later Docker step in the job.
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME}" ]; then
+            echo "${DOCKERHUB_TOKEN}" | docker login --username "${DOCKERHUB_USERNAME}" --password-stdin
+          else
+            echo "Docker Hub credentials not configured; pulls stay anonymous"
+          fi
+
       - name: OCI integration tests (real Docker)
         run: go test ./internal/oci ./internal/sandbox ./internal/execution ./internal/database -run Integration -count=1 -timeout 10m
 
