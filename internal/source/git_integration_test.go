@@ -98,6 +98,45 @@ func snapshotRepoState(t *testing.T, dir string) string {
 	return b.String()
 }
 
+// TestGitClientRepoRootFromSubdirectoryIsRepoRoot is the falsification for the
+// containment fix: the work-tree root must be the same whether the probe starts
+// at the repository or at a nested subdirectory, and it must not be the start
+// directory itself. The pre-fix containment check used the process working
+// directory, so running from a subdirectory misplaced the boundary.
+func TestGitClientRepoRootFromSubdirectoryIsRepoRoot(t *testing.T) {
+	requireGit(t)
+	repo := initRepo(t)
+	sub := filepath.Join(repo, "deep", "nested")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatalf("MkdirAll(sub) = %v, want nil", err)
+	}
+
+	client := NewGitClient()
+	fromRoot, err := client.RepoRoot(context.Background(), repo)
+	if err != nil {
+		t.Fatalf("RepoRoot(repo) = %v, want nil", err)
+	}
+	fromSub, err := client.RepoRoot(context.Background(), sub)
+	if err != nil {
+		t.Fatalf("RepoRoot(sub) = %v, want nil", err)
+	}
+
+	// The root is identical no matter which subdirectory the probe starts from.
+	if filepath.Clean(fromRoot) != filepath.Clean(fromSub) {
+		t.Fatalf("RepoRoot differs by start directory: root=%q sub=%q", fromRoot, fromSub)
+	}
+	// The boundary is the repository, not the directory the process was started
+	// in (the pre-fix behaviour used the working directory itself).
+	if filepath.Clean(fromSub) == filepath.Clean(sub) {
+		t.Fatalf("RepoRoot(sub) = %q, want the repository root, not the subdirectory", fromSub)
+	}
+	// And it is a proper ancestor of the subdirectory.
+	rel, rerr := filepath.Rel(fromSub, sub)
+	if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("RepoRoot(sub) = %q is not an ancestor of %q (rel=%q err=%v)", fromSub, sub, rel, rerr)
+	}
+}
+
 func TestGitClientIntegrationFixturesDoNotMutateRepository(t *testing.T) {
 	requireGit(t)
 
