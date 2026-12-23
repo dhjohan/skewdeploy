@@ -65,8 +65,12 @@ func TestRunSubcommandsRejectEscapeRunIDs(t *testing.T) {
 }
 
 // TestRunRejectsStateRootInsideWorkingRepo: with the production deps the
-// working directory is the containment root, so a state root inside it is
-// rejected with PATH_ESCAPE before anything is created.
+// repository root containing the working directory is the containment root, so
+// a state root inside the repository is rejected with PATH_ESCAPE before
+// anything is created. The subdirectory case — starting inside the repository so
+// the boundary must resolve to the repository root rather than the working
+// directory — is pinned by TestGitClientRepoRootFromSubdirectoryIsRepoRoot in
+// internal/source, which the containment root is discovered through.
 func TestRunRejectsStateRootInsideWorkingRepo(t *testing.T) {
 	wd, err := os.Getwd()
 	if err != nil {

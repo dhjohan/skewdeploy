@@ -18,6 +18,9 @@ const (
 	cmdStatus               = "status"
 	unitMigrationPath       = "db/migrations/001_init.sql"
 	unitSpacedMigrationPath = "db/migrations/001 add users.sql"
+	// gitNotRepositoryStderr is the stderr real git prints when the directory is
+	// not inside a repository; the fake runner replays it to drive classification.
+	gitNotRepositoryStderr = "fatal: not a git repository"
 )
 
 type fakeRunner struct {
@@ -100,7 +103,7 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 		{
 			name: "not a repository",
 			runner: &fakeRunner{
-				results: map[string]Result{cmdRevParse: {Stderr: "fatal: not a git repository"}},
+				results: map[string]Result{cmdRevParse: {Stderr: gitNotRepositoryStderr}},
 				errs:    map[string]error{cmdRevParse: errors.New("exit status 128")},
 			},
 			kind: domain.ErrorKindNotRepository,
@@ -128,6 +131,61 @@ func TestGitClientRejectsUnsupportedRepositories(t *testing.T) {
 				t.Fatalf("Kind = %q, want %q", sourceErr.Kind, tc.kind)
 			}
 		})
+	}
+}
+
+func TestGitClientRepoRootReturnsTrimmedToplevel(t *testing.T) {
+	t.Parallel()
+
+	runner := &fakeRunner{results: map[string]Result{
+		cmdRevParse: {Stdout: []byte("/srv/repo\n")},
+	}}
+	client := newTestClient(runner)
+
+	// Git resolves the repository by walking upward, so any subdirectory of the
+	// same repo yields the identical work-tree root. The fake ignores the
+	// directory; the real-git integration test pins the upward resolution.
+	root, err := client.RepoRoot(context.Background(), "/srv/repo/a/b/c")
+	if err != nil {
+		t.Fatalf("RepoRoot = %v, want nil", err)
+	}
+	if root != "/srv/repo" {
+		t.Fatalf("RepoRoot = %q, want %q (trailing newline trimmed)", root, "/srv/repo")
+	}
+}
+
+func TestGitClientRepoRootClassifiesNotRepository(t *testing.T) {
+	t.Parallel()
+
+	runner := &fakeRunner{
+		results: map[string]Result{cmdRevParse: {Stderr: gitNotRepositoryStderr}},
+		errs:    map[string]error{cmdRevParse: errors.New("exit status 128")},
+	}
+	client := newTestClient(runner)
+
+	_, err := client.RepoRoot(context.Background(), "/tmp/not-a-repo")
+	var sourceErr *Error
+	if !errors.As(err, &sourceErr) {
+		t.Fatalf("error type = %T, want *source.Error", err)
+	}
+	if sourceErr.Kind != domain.ErrorKindNotRepository {
+		t.Fatalf("Kind = %q, want %q", sourceErr.Kind, domain.ErrorKindNotRepository)
+	}
+}
+
+func TestGitClientRepoRootClassifiesCancelled(t *testing.T) {
+	t.Parallel()
+
+	client := newTestClient(&fakeRunner{})
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.RepoRoot(expired, ".")
+	var sourceErr *Error
+	if !errors.As(err, &sourceErr) {
+		t.Fatalf("error type = %T, want *source.Error", err)
+	}
+	if sourceErr.Kind != domain.ErrorKindCancelled {
+		t.Fatalf("Kind = %q, want %q", sourceErr.Kind, domain.ErrorKindCancelled)
 	}
 }
 
