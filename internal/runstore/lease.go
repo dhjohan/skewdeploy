@@ -318,7 +318,7 @@ func (s *Store) Heartbeat(ctx context.Context, runID string, lease *domain.Lease
 	if ttl <= 0 {
 		return newError(domain.ErrorKindInvalidLease, opHeartbeat, "lease TTL must be positive", nil)
 	}
-	lock, err := s.withLock(ctx, id, opHeartbeat, false, leaseHolderOf(lease))
+	lock, err := s.withLock(ctx, id, opHeartbeat, false, leaseHolderOf(lease), false)
 	if err != nil {
 		return err
 	}
@@ -389,7 +389,7 @@ func (s *Store) ReleaseLease(ctx context.Context, runID string, lease *domain.Le
 	if err != nil {
 		return err
 	}
-	lock, err := s.withLock(ctx, id, opReleaseLease, false, leaseHolderOf(lease))
+	lock, err := s.withLock(ctx, id, opReleaseLease, false, leaseHolderOf(lease), false)
 	if err != nil {
 		return err
 	}

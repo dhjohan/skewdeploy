@@ -757,7 +757,7 @@ func TestAdversarialRotationLeavesNoStrayTempFiles(t *testing.T) {
 		switch e.Name() {
 		case eventsFileName, eventsPreviousFileName:
 			ledgers++
-		case recordFileName, lockDirName:
+		case recordFileName, lockDirName, acquireMuName:
 			// The seeded record and the lock directory are expected durable
 			// state; only stray temp files are a defect.
 		default:

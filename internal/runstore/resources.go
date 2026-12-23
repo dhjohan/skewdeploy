@@ -59,7 +59,7 @@ func (s *Store) AddResource(ctx context.Context, runID string, lease *domain.Lea
 	// create=false: a resource write never creates the run directory. The run
 	// must already exist, because recording a resource before its run exists
 	// would be the one ordering the ledger exists to prevent.
-	lock, err := s.withLock(ctx, id, opAddResource, false, leaseHolderOf(lease))
+	lock, err := s.withLock(ctx, id, opAddResource, false, leaseHolderOf(lease), false)
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func (s *Store) RemoveResource(ctx context.Context, runID string, lease *domain.
 	}
 	// create=false, for the same reason as AddResource: a removal can never
 	// bring a run directory into existence.
-	lock, err := s.withLock(ctx, id, opRemoveResource, false, leaseHolderOf(lease))
+	lock, err := s.withLock(ctx, id, opRemoveResource, false, leaseHolderOf(lease), false)
 	if err != nil {
 		return err
 	}
