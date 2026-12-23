@@ -41,7 +41,7 @@ func (s *Store) WriteRecord(ctx context.Context, runID string, lease *domain.Lea
 	if int64(len(payload)) > s.maxRecordBytes {
 		return newError(domain.ErrorKindCaptureLimit, opWriteRecord, "encoded run record exceeds the size bound", nil)
 	}
-	lock, err := s.withLock(ctx, id, opWriteRecord, true, leaseHolderOf(lease))
+	lock, err := s.withLock(ctx, id, opWriteRecord, true, leaseHolderOf(lease), false)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,7 @@ func (s *Store) CreateRun(ctx context.Context, rec domain.RunRecord) error {
 		return newError(domain.ErrorKindInvalidRecord, opCreateRun, "a new run must not carry a lease; acquire it with AcquireLease", nil)
 	}
 
-	lock, err := s.withLock(ctx, id, opCreateRun, true, "")
+	lock, err := s.withLock(ctx, id, opCreateRun, true, "", false)
 	if err != nil {
 		return err
 	}
