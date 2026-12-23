@@ -27,6 +27,15 @@ var errReclaimContended = errors.New("run lock changed during reclaim")
 // exhausted the caller gets the last classified contention failure.
 const reclaimMaxAttempts = 5
 
+// reclaimInterpose, when non-nil, is invoked inside reclaimStaleLockOnce
+// immediately after the stale lock directory has been moved aside and before
+// the replacement directory is created. Tests use it to pin the interleaving
+// in which another acquire observes the moved-aside state; production code
+// never sets it. The call runs under the run acquire mutex, so an interposed
+// competitor observes a blocked or failed acquire rather than a half-finished
+// reclaim.
+var reclaimInterpose func()
+
 // lockSlot is the in-process half of one per-run lock: a buffered channel of
 // capacity one that holds the single acquisition token. Goroutines using the
 // same Store for the same run wait on this channel, so there is no polling and
@@ -58,6 +67,15 @@ type RunLock struct {
 	runID    string
 	slot     *lockSlot
 	lockPath string
+	// acqMu is the per-run acquire mutex, and it is non-nil only on the
+	// lease-acquisition path (withLock with reclaimExpired). That path holds
+	// it across the reclaim and the lease install and releases it in Unlock,
+	// which the acquire caller runs immediately, so the mutex serialises
+	// competing generations without ever being held across a long-lived
+	// handle. Every other path leaves it nil, so a public WithLock handle the
+	// caller holds for an arbitrary time cannot block a legitimate reclaim.
+	// release is nil-safe, so Unlock tolerates the nil case.
+	acqMu *acquireMu
 	// token is the random ownership token written inside the lock directory
 	// at acquisition. Unlock removes the directory only while this token
 	// still matches, so a handle can never delete a lock directory that a
@@ -95,6 +113,7 @@ func (l *RunLock) Unlock() error {
 	}
 	l.released = true
 	err := l.store.removeLockDirIfOwned(l.lockPath, l.token)
+	muErr := l.acqMu.release()
 	if l.slot != nil {
 		l.store.releaseSlot(l.runID, l.slot)
 	}
@@ -103,6 +122,9 @@ func (l *RunLock) Unlock() error {
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return newError(domain.ErrorKindStoreIOFailed, opUnlock, "failed to remove run lock", err)
+	}
+	if muErr != nil {
+		return newError(domain.ErrorKindStoreIOFailed, opUnlock, "failed to release the run acquire mutex", muErr)
 	}
 	return nil
 }
@@ -122,7 +144,7 @@ func (s *Store) WithLock(ctx context.Context, runID string) (*RunLock, error) {
 		s.release()
 		return nil, err
 	}
-	lock, err := s.withLock(ctx, id, opLock, true, "")
+	lock, err := s.withLock(ctx, id, opLock, true, "", false)
 	if err != nil {
 		s.release()
 		return nil, err
@@ -136,6 +158,15 @@ func (s *Store) WithLock(ctx context.Context, runID string) (*RunLock, error) {
 // withLock is the internal lock acquisition used by every public store
 // operation. When create is true the run directory is created if absent;
 // read-only operations pass false and fail with RECORD_NOT_FOUND instead.
+//
+// Only the lease-acquisition paths (reclaimExpired) take the per-run acquire
+// mutex before touching the lock directory, and that path carries the mutex on
+// the returned handle until Unlock, so a whole acquire-or-reclaim-and-install
+// sequence is one machine-wide critical section per run. Without it, two
+// contenders could both validate the same stale directory and both install a
+// lease generation: the lock directory alone cannot serialise a rename against
+// a concurrent Mkdir. Ordinary operations never take the mutex, so a handle
+// they hold for an arbitrary time cannot block a legitimate reclaim.
 //
 // Every acquired lock directory carries a random ownership token (see
 // lockOwnerFileName). An existing lock directory is reclaimed instead of
@@ -155,8 +186,19 @@ func (s *Store) WithLock(ctx context.Context, runID string) (*RunLock, error) {
 // is abandoned rather than blocking anything that matters.
 //
 // holder is empty for callers without a lease identity (public WithLock,
-// reads, run creation).
-func (s *Store) withLock(ctx context.Context, id, op string, create bool, holder string) (*RunLock, error) {
+// reads, run creation). reclaimExpired selects the acquisition semantics:
+// true, used by the lease-acquire paths, reclaims the directory when the
+// durable lease is absent or expired; false, used by ordinary operations,
+// reclaims only a directory orphaned beside the caller's own live lease and
+// otherwise fails closed as STORE_LOCKED.
+//
+// On the reclaimExpired path the acquire mutex is taken before any filesystem
+// decision and is carried by the returned handle, so a whole
+// acquire-or-reclaim-and-install sequence is one machine-wide critical section
+// per run; Unlock is where it is released, after the directory is gone. A
+// contended mutex fails fast as STORE_LOCKED, exactly like the directory
+// contention it subsumes. The non-reclaimExpired path takes no mutex.
+func (s *Store) withLock(ctx context.Context, id, op string, create bool, holder string, reclaimExpired bool) (*RunLock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, classifyContext(op, err)
 	}
@@ -168,6 +210,10 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool, holder
 		s.abandonSlot(id, slot)
 		return nil, classifyContext(op, ctx.Err())
 	}
+	fail := func(err error) (*RunLock, error) {
+		s.releaseSlot(id, slot)
+		return nil, err
+	}
 	var err error
 	if create {
 		_, err = s.ensureRunDir(id, op)
@@ -175,24 +221,66 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool, holder
 		_, err = s.requireRunDir(id, op)
 	}
 	if err != nil {
+		return fail(err)
+	}
+	// The acquire mutex serialises the lease-acquisition critical section, so
+	// it is taken only on the paths that may reclaim an expired or absent
+	// durable lease (reclaimExpired). Those are the only paths where two
+	// processes can race to install a competing lease generation and tear the
+	// event ledger. Ordinary operations — public WithLock, reads, Mutate,
+	// WriteRecord, Heartbeat, ReleaseLease, resource updates — never take the
+	// mutex: a long-held handle from one of those paths must never block a
+	// legitimate reclaim, which is exactly the regression the mutex-at-full
+	// -lifetime design caused. The mutex is taken after the run directory is
+	// known to exist and before any Mkdir or rename inside it, and it is
+	// carried by the returned handle only on the acquire path, where the
+	// caller unlocks it immediately after installing the lease.
+	var mu *acquireMu
+	if reclaimExpired {
+		var muErr error
+		mu, muErr = acquireRunMu(s.root, id)
+		if muErr != nil {
+			if mu != nil {
+				_ = mu.release()
+			}
+			return fail(acquireRunMuError(op, muErr))
+		}
+	}
+	releaseMu := func() {
+		if mu != nil {
+			_ = mu.release()
+		}
+	}
+	failWithMu := func(err error) (*RunLock, error) {
+		releaseMu()
 		s.releaseSlot(id, slot)
 		return nil, err
 	}
 	lp := lockDirPath(id)
 	if err := s.root.Mkdir(lp, 0o700); err != nil {
-		s.releaseSlot(id, slot)
 		if errors.Is(err, fs.ErrExist) {
-			if holder != "" && s.holdsLiveLease(id, op, holder) {
-				return s.reclaimStaleLock(ctx, id, op, holder)
+			s.releaseSlot(id, slot)
+			if holder != "" {
+				reclaimable, rerr := s.reclaimDecision(id, op, holder, reclaimExpired)
+				if rerr != nil {
+					releaseMu()
+					return nil, rerr
+				}
+				if reclaimable {
+					// The mutex stays with the reclaim; the caller never
+					// sees it. On the non-acquire reclaim path mu is nil and
+					// reclaimStaleLock tolerates that.
+					return s.reclaimStaleLock(ctx, id, op, holder, mu)
+				}
 			}
+			releaseMu()
 			return nil, newError(domain.ErrorKindStoreLocked, op, "run lock is already held", nil)
 		}
-		return nil, classifyFS(op, err)
+		return failWithMu(classifyFS(op, err))
 	}
 	token, terr := randomToken()
 	if terr != nil {
-		s.releaseSlot(id, slot)
-		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to generate lock token", terr)
+		return failWithMu(newError(domain.ErrorKindStoreIOFailed, op, "failed to generate lock token", terr))
 	}
 	if err := s.writeLockToken(lp, token); err != nil {
 		// The directory exists but carries no ownership token. Deleting it
@@ -200,10 +288,9 @@ func (s *Store) withLock(ctx context.Context, id, op string, create bool, holder
 		// that reclaim installed for someone else, so it is left in place:
 		// a tokenless directory is reclaimable once the lease lapses and
 		// never blocks recovery.
-		s.releaseSlot(id, slot)
-		return nil, newError(domain.ErrorKindStoreIOFailed, op, "failed to write lock ownership token", err)
+		return failWithMu(newError(domain.ErrorKindStoreIOFailed, op, "failed to write lock ownership token", err))
 	}
-	return &RunLock{store: s, runID: id, slot: slot, lockPath: lp, token: token}, nil
+	return &RunLock{store: s, runID: id, slot: slot, lockPath: lp, token: token, acqMu: mu}, nil
 }
 
 // writeLockToken writes one ownership token into a freshly created lock
@@ -294,21 +381,34 @@ func leaseHolderOf(lease *domain.Lease) string {
 // Nothing else in the store steals a lock: reads bypass a stale one without
 // touching it, and every other write fails fenced.
 func (s *Store) withLockForAcquire(ctx context.Context, id, op, holder string) (*RunLock, error) {
-	lock, err := s.withLock(ctx, id, op, false, holder)
-	if err == nil {
-		return lock, nil
+	// Acquire paths alone may reclaim a directory left by an expired or
+	// absent durable lease; ordinary operations pass reclaimExpired=false
+	// and get contention instead. The decision and the reclaim happen
+	// inside withLock so the acquire mutex is never released and retaken
+	// between them.
+	return s.withLock(ctx, id, op, false, holder, true)
+}
+
+// reclaimDecision reports whether a caller that found the lock directory
+// present may reclaim it. A live lease held by the caller makes the
+// directory a stale remnant the caller may clear. With allowExpired — the
+// lease-acquisition paths — an expired or absent durable lease likewise
+// permits reclaim, because a process holding the lock directory must have
+// installed a valid lease before it could write, so a lapsed lease proves
+// the holder is gone. A live lease held by anyone else, or an unreadable
+// record, fails closed.
+func (s *Store) reclaimDecision(id, op, holder string, allowExpired bool) (bool, error) {
+	if s.holdsLiveLease(id, op, holder) {
+		return true, nil
 	}
-	if !hasKind(err, domain.ErrorKindStoreLocked) {
-		return nil, err
+	if !allowExpired {
+		return false, nil
 	}
-	rec, rerr := s.readRecordLocked(id, op)
-	if rerr != nil {
-		return nil, rerr
+	rec, err := s.readRecordLocked(id, op)
+	if err != nil {
+		return false, err
 	}
-	if rec.Lease != nil && !rec.Lease.Expired(s.now()) && rec.Lease.Holder != holder {
-		return nil, err
-	}
-	return s.reclaimStaleLock(ctx, id, op, holder)
+	return rec.Lease == nil || rec.Lease.Expired(s.now()), nil
 }
 
 // contendedError builds one classified STORE_LOCKED failure that marks the
@@ -325,18 +425,29 @@ func contendedError(op, detail string) error {
 // reclaim), the whole acquisition retries against the current state instead
 // of assuming any particular directory is stale, bounded by
 // reclaimMaxAttempts.
-func (s *Store) reclaimStaleLock(ctx context.Context, id, op, holder string) (*RunLock, error) {
+//
+// On the lease-acquire path the caller (withLock) holds the acquire mutex and
+// passes ownership of it here; it is handed to the returned handle on success
+// and released here on failure, so the rename, the replacement mkdir, the
+// re-check, and — via the returned handle — the caller's subsequent lease
+// install are one critical section. On the non-acquire reclaim path (a live
+// lease holder clearing a directory orphaned beside it) mu is nil: lease
+// exclusivity already serialises that case, and release is nil-safe.
+func (s *Store) reclaimStaleLock(ctx context.Context, id, op, holder string, mu *acquireMu) (*RunLock, error) {
 	var lastErr error
 	for attempt := 0; attempt < reclaimMaxAttempts; attempt++ {
 		lock, err := s.reclaimStaleLockOnce(ctx, id, op, holder)
 		if err == nil {
+			lock.acqMu = mu
 			return lock, nil
 		}
 		lastErr = err
 		if !errors.Is(err, errReclaimContended) {
+			_ = mu.release()
 			return nil, err
 		}
 	}
+	_ = mu.release()
 	if lastErr != nil {
 		return nil, lastErr
 	}
@@ -376,6 +487,12 @@ func (s *Store) reclaimStaleLockOnce(ctx context.Context, id, op, holder string)
 		}
 		s.releaseSlot(id, slot)
 		return nil, classifyFS(op, err)
+	}
+	if reclaimInterpose != nil {
+		// Test hook: the stale directory is now aside and the replacement
+		// does not exist yet, the exact interleaving the acquire mutex
+		// makes unreachable for a second process.
+		reclaimInterpose()
 	}
 	if err := s.root.Mkdir(stale, 0o700); err != nil {
 		if errors.Is(err, fs.ErrExist) {
@@ -430,7 +547,7 @@ func (s *Store) reclaimStaleLockOnce(ctx context.Context, id, op, holder string)
 // valid, which is precisely the case that still takes the lock, so the only
 // new exposure is reading state a crashed process left behind.
 func (s *Store) readLock(ctx context.Context, id, op string) (*RunLock, error) {
-	lock, err := s.withLock(ctx, id, op, false, "")
+	lock, err := s.withLock(ctx, id, op, false, "", false)
 	if err == nil {
 		return lock, nil
 	}

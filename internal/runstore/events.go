@@ -40,7 +40,7 @@ func (s *Store) AppendEvent(ctx context.Context, runID string, lease *domain.Lea
 	}
 	// create=false: appending must never bring a run into existence, because an
 	//// event is a fact about a run that already has a record.
-	lock, err := s.withLock(ctx, id, opAppendEvent, false, leaseHolderOf(lease))
+	lock, err := s.withLock(ctx, id, opAppendEvent, false, leaseHolderOf(lease), false)
 	if err != nil {
 		return err
 	}
