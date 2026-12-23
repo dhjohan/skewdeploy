@@ -157,6 +157,39 @@ func (c *GitClient) Status(ctx context.Context, dir string) (StatusResult, error
 	return StatusResult{Paths: paths}, nil
 }
 
+// opRevParse is the stable operation name for the rev-parse probes.
+const opRevParse = "git rev-parse"
+
+// RepoRoot returns the absolute path of the work-tree root that contains dir.
+// Git resolves the repository by walking upward from dir, so calling this from
+// any subdirectory returns the same root — which is what a path-containment
+// check needs: the boundary is the repository, not the directory the process
+// happens to be started in.
+//
+// A directory outside any repository, or inside a bare repository (which has no
+// work tree), fails here: --show-toplevel exits non-zero for both. Callers that
+// want a best-effort boundary treat any error as "no repository" and choose
+// their own fallback; the error is classified so a caller that needs to
+// distinguish "not a repository" from an infrastructure failure can.
+func (c *GitClient) RepoRoot(ctx context.Context, dir string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", classifyContextError(opRevParse, err)
+	}
+	result, err := c.runGit(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	root := strings.TrimSpace(string(result.Stdout))
+	if root == "" {
+		return "", &Error{
+			Kind:   domain.ErrorKindMalformedOutput,
+			Op:     opRevParse,
+			Detail: "git rev-parse --show-toplevel returned an empty path",
+		}
+	}
+	return root, nil
+}
+
 func (c *GitClient) runGit(ctx context.Context, dir string, args ...string) (Result, error) {
 	result, err := c.runner(ctx, Request{Dir: dir, Args: args})
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/dhjohan/skewdeploy/internal/domain"
 	"github.com/dhjohan/skewdeploy/internal/oci"
 	"github.com/dhjohan/skewdeploy/internal/run"
+	"github.com/dhjohan/skewdeploy/internal/source"
 )
 
 // runCloseTimeout bounds the store drain at the end of a run command, so a
@@ -42,9 +43,25 @@ type RunDeps struct {
 	NewCloseVerifier func(ctx context.Context) (func(context.Context, domain.LedgerResource) error, error)
 }
 
-// DefaultRunDeps wires the production manager factory. The working directory
-// is the containment root, so a state root inside the target repository is
-// rejected rather than silently writing durable state into it.
+// containmentRoot returns the repository root that contains dir, discovered
+// through the source boundary, so the containment boundary is the repository
+// and not merely the directory the process happened to be started in. Git
+// resolves the repository by walking upward, so a state root anywhere inside
+// the repository is caught even when the CLI runs from a subdirectory. When dir
+// is not inside a discoverable work tree — outside any repository, inside a
+// bare repository, or git unavailable — it falls back to dir itself, which
+// preserves the previous conservative behaviour.
+func containmentRoot(ctx context.Context, dir string) string {
+	if root, err := source.NewGitClient().RepoRoot(ctx, dir); err == nil && root != "" {
+		return root
+	}
+	return dir
+}
+
+// DefaultRunDeps wires the production manager factory. The repository root
+// containing the working directory is the containment root, so a state root
+// inside the target repository is rejected rather than silently writing durable
+// state into it.
 func DefaultRunDeps() RunDeps {
 	return RunDeps{
 		NewManager: func(stateRoot string, verify func(context.Context, domain.LedgerResource) error) (*run.Manager, error) {
@@ -52,7 +69,8 @@ func DefaultRunDeps() RunDeps {
 			if err != nil {
 				return nil, err
 			}
-			return run.OpenManager(stateRoot, run.Options{RepoDir: wd, CloseVerifier: verify})
+			repoDir := containmentRoot(context.Background(), wd)
+			return run.OpenManager(stateRoot, run.Options{RepoDir: repoDir, CloseVerifier: verify})
 		},
 		NewCloseVerifier: func(ctx context.Context) (func(context.Context, domain.LedgerResource) error, error) {
 			rt, err := oci.NewDockerRuntimeFromEnv(ctx)
