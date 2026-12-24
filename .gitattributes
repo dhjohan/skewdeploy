@@ -20,6 +20,7 @@
 *.json      text eol=lf
 *.txt       text eol=lf
 .gitignore  text eol=lf
+.repomixignore text eol=lf
 
 # Anything not matched above is left alone rather than guessed at: binary
 # artefacts must never be normalized.
