@@ -264,6 +264,8 @@ Run the canonical verification and security commands from [`AGENTS.md`](./AGENTS
 
 Secret scanning runs locally through `.githooks/pre-commit` and in CI against both the working tree and complete Git history. Report security findings privately as documented in [`SECURITY.md`](./SECURITY.md).
 
+When packing this repository for AI tools, Repomix applies `.gitignore` and `.repomixignore` on top of its built-in defaults. `.repomixignore` is the pack-specific exclusion list: environment files, keys, certificates, local databases, customer data, lockfiles, build output, generated files, and large static assets. Keep it in sync with `.gitignore` whenever either one changes.
+
 ## License
 
 This repository is licensed under the Apache License, Version 2.0.

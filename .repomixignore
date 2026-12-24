@@ -1,0 +1,127 @@
+# .repomixignore — Repomix pack exclusions (gitignore format).
+#
+# Repomix reads .gitignore, .ignore, and its built-in default list in addition
+# to this file (defaults already cover node_modules, dist/, build/, out/,
+# target/, .next/, tmp/, coverage/, logs, repomix-output.*, and most
+# lockfiles including go.sum). This file closes the gaps the defaults miss and
+# repeats the secret patterns from .gitignore so credential material cannot
+# ride along in a packed output even when a pack is run with --no-gitignore
+# or --no-default-patterns.
+#
+# Keep this file in sync with .gitignore whenever either one changes.
+# Negation (!) is deliberately absent: real environment files must never be
+# packed, and whether a placeholder .env.example is packed stays governed by
+# .gitignore's own !.env.example rule.
+
+# --- Environment files ---
+.env
+.env.*
+*.env.local
+
+# --- Keys and certificates ---
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa
+id_ed25519
+
+# --- Secrets and credentials ---
+secrets.yaml
+secrets.yml
+secrets.json
+
+# --- Local agent/MCP configuration that may hold tokens ---
+.claude/settings.local.json
+.agent/settings.local.json
+.mcp.local.json
+.mcp.json.local
+
+# --- Customer data ---
+customer-data/
+customers/
+
+# --- Local database files ---
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+
+# --- Lockfiles (Repomix defaults cover most of these; listed so packs stay
+# --- lean under --no-default-patterns as well)
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+bun.lock
+bun.lockb
+uv.lock
+poetry.lock
+Pipfile.lock
+go.sum
+Cargo.lock
+composer.lock
+Gemfile.lock
+
+# --- Build output and Go artifacts ---
+dist/
+build/
+out/
+target/
+.next/
+.nuxt/
+bin/
+coverage/
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.out
+
+# --- Local worktree artifacts (full repository copies) ---
+worktrees/
+
+# --- Generated files ---
+*_generated.go
+*_gen.go
+zz_generated*
+*.pb.go
+*.pb.gw.go
+
+# --- Large static assets (Repomix already omits binary file content; these
+# --- keep them out of the packed structure as well)
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.ico
+*.svg
+*.webp
+*.bmp
+*.woff
+*.woff2
+*.ttf
+*.otf
+*.eot
+*.mp3
+*.wav
+*.mp4
+*.mov
+*.webm
+*.zip
+*.tar
+*.gz
+*.tgz
+*.bz2
+*.xz
+*.7z
+*.rar
+*.pdf
+
+# --- Repomix's own output (never repack the pack) ---
+repomix-output.*
+repopack-output.*
+
+# --- Local session notes (gitignored; excluded even under --no-gitignore) ---
+HANDOFF.md
