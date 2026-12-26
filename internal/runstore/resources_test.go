@@ -49,7 +49,7 @@ func TestAddResourceRecordsEntryBeforeAnyResourceExists(t *testing.T) {
 	}
 	for _, e := range entries {
 		switch e.Name() {
-		case recordFileName, eventsFileName, resourcesFileName, lockDirName:
+		case recordFileName, eventsFileName, resourcesFileName, lockDirName, acquireMuName:
 		default:
 			t.Fatalf("unexpected durable artifact %q in the run directory; the ledger is the only record of a resource", e.Name())
 		}

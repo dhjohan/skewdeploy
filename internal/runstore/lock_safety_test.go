@@ -356,3 +356,77 @@ func TestTrueLeaseOwnerReclaimsLockLeftByFailedContender(t *testing.T) {
 	}
 	_ = now
 }
+
+// TestReclaimExcludesConcurrentAcquire pins the acquire mutex end to end.
+// While a reclaim is between renaming the stale directory aside and creating
+// its replacement — the exact window that previously let a second acquire
+// create a fresh directory and install a competing lease generation — every
+// concurrent acquirer must observe the mutex and fail fast as STORE_LOCKED,
+// and the ledger must stay contiguous. Before the acquire mutex existed, the
+// competitor created its own directory in the gap and both reclaimers
+// installed a generation, tearing the event ledger.
+func TestReclaimExcludesConcurrentAcquire(t *testing.T) {
+	t.Parallel()
+
+	root, now, newStore := openClockedRoot(t)
+	seed := newStore()
+	id := testRunID
+	if err := seed.WriteRecord(testBackground, id, nil, testRecord(t, id)); err != nil {
+		t.Fatalf("seed WriteRecord = %v, want nil", err)
+	}
+	if _, err := seed.AcquireLease(testBackground, id, "holder-seed", testTTL); err != nil {
+		t.Fatalf("seed AcquireLease = %v, want nil", err)
+	}
+	plantStaleLockDir(t, root, id)
+	*now = now.Add(2 * testTTL)
+
+	reclaimer := newStore()
+	competitor := newStore()
+
+	entered := make(chan struct{})
+	constructed := make(chan struct{})
+	var once sync.Once
+	reclaimInterpose = func() {
+		// Only the first reclaim parks; others proceed. The competitor
+		// asserted below never reaches this hook regardless of order.
+		once.Do(func() { close(entered); <-constructed })
+	}
+	defer func() { reclaimInterpose = nil }()
+
+	type result struct {
+		lease *domain.Lease
+		err   error
+	}
+	claimed := make(chan result, 1)
+	go func() {
+		lease, err := reclaimer.AcquireLease(testBackground, id, "holder-reclaimer", testTTL)
+		claimed <- result{lease: lease, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("reclaimer never reached the interposed reclaim window")
+	}
+	// The stale directory is aside and the replacement does not exist yet;
+	// the reclaim is parked inside the critical section. The competitor must
+	// not be able to slip a fresh directory in beside it. The outcome is
+	// captured before asserting so the reclaim is always unblocked and the
+	// test can never wedge the package teardown.
+	_, compErr := competitor.AcquireLease(testBackground, id, "holder-competitor", testTTL)
+	close(constructed)
+
+	res := <-claimed
+	if !hasKind(compErr, domain.ErrorKindStoreLocked) {
+		t.Fatalf("competitor acquire during reclaim = %v, want STORE_LOCKED", compErr)
+	}
+	if res.err != nil {
+		t.Fatalf("reclaim = %v, want nil", res.err)
+	}
+	if res.lease == nil || res.lease.Generation != 2 {
+		t.Fatalf("reclaimed generation = %+v, want generation 2", res.lease)
+	}
+	if _, err := seed.ReadEvents(testBackground, id); err != nil {
+		t.Fatalf("ReadEvents after reclaim race = %v, want a healthy ledger", err)
+	}
+}
