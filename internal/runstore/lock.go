@@ -27,15 +27,6 @@ var errReclaimContended = errors.New("run lock changed during reclaim")
 // exhausted the caller gets the last classified contention failure.
 const reclaimMaxAttempts = 5
 
-// reclaimInterpose, when non-nil, is invoked inside reclaimStaleLockOnce
-// immediately after the stale lock directory has been moved aside and before
-// the replacement directory is created. Tests use it to pin the interleaving
-// in which another acquire observes the moved-aside state; production code
-// never sets it. The call runs under the run acquire mutex, so an interposed
-// competitor observes a blocked or failed acquire rather than a half-finished
-// reclaim.
-var reclaimInterpose func()
-
 // lockSlot is the in-process half of one per-run lock: a buffered channel of
 // capacity one that holds the single acquisition token. Goroutines using the
 // same Store for the same run wait on this channel, so there is no polling and
@@ -488,11 +479,11 @@ func (s *Store) reclaimStaleLockOnce(ctx context.Context, id, op, holder string)
 		s.releaseSlot(id, slot)
 		return nil, classifyFS(op, err)
 	}
-	if reclaimInterpose != nil {
+	if s.reclaimInterpose != nil {
 		// Test hook: the stale directory is now aside and the replacement
 		// does not exist yet, the exact interleaving the acquire mutex
 		// makes unreachable for a second process.
-		reclaimInterpose()
+		s.reclaimInterpose()
 	}
 	if err := s.root.Mkdir(stale, 0o700); err != nil {
 		if errors.Is(err, fs.ErrExist) {
