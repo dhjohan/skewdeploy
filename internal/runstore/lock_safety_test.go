@@ -386,12 +386,16 @@ func TestReclaimExcludesConcurrentAcquire(t *testing.T) {
 	entered := make(chan struct{})
 	constructed := make(chan struct{})
 	var once sync.Once
-	reclaimInterpose = func() {
-		// Only the first reclaim parks; others proceed. The competitor
-		// asserted below never reaches this hook regardless of order.
+	// The hook is installed on the reclaimer's own store rather than a
+	// package global, so the parallel TestTrueLeaseOwnerReclaimsLockLeftByFailedContender
+	// reclaiming on its own store never observes it. That previously shared
+	// state and caused both a data race and a cross-test hang. The competitor
+	// is excluded by the acquire mutex and never reaches this hook.
+	reclaimer.reclaimInterpose = func() {
+		// Only this reclaimer's reclaim parks; the competitor asserted below
+		// must never reach the hook.
 		once.Do(func() { close(entered); <-constructed })
 	}
-	defer func() { reclaimInterpose = nil }()
 
 	type result struct {
 		lease *domain.Lease

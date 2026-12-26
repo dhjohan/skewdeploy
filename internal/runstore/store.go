@@ -115,6 +115,16 @@ type Store struct {
 	afterRename  func() error
 	beforeRotate func() error
 	afterAppend  func() error
+
+	// reclaimInterpose, when non-nil, is invoked inside reclaimStaleLockOnce
+	// immediately after the stale lock directory has been moved aside and before
+	// the replacement directory is created. It is a package-internal test seam,
+	// nil in a Store returned by Open, so production callers can never inject
+	// it. It is per-store rather than a package global so parallel tests each
+	// own their hook and cannot race or leak into one another. The call runs
+	// under the run acquire mutex, so an interposed competitor observes a
+	// blocked or failed acquire rather than a half-finished reclaim.
+	reclaimInterpose func()
 }
 
 // Open resolves, validates, and creates the state root, then opens it with
