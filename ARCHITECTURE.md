@@ -96,7 +96,7 @@ skewdeploy/
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── dependabot.yml
 ├── cmd/skewdeploy/main.go    Process wiring only; no domain rules
-├── docs/adr/                 ADR 0001–0014, one decision each
+├── docs/adr/                 ADR 0001–0015, one decision each
 └── internal/                 All product code
 ```
 
@@ -442,9 +442,13 @@ are mutation-tested.
 11. **The database identity boundary is proven at startup.** Migrator DDL works;
     application DDL is denied with `42501`; the maintenance database is locked
     out.
-12. **The close path is resumable.** A crash or cancellation mid-sweep leaves
-    durable partial progress; a retry skips already-removed entries and finishes
-    the rest.
+12. **The close path is resumable and refuses to terminalize on unverified
+    resources.** A crash or cancellation mid-sweep leaves durable partial
+    progress; a retry skips already-removed entries and re-attempts only the
+    unverified ones. `Close` terminalizes only when every ledger resource is
+    verified removed; if any verification failed, it returns a classified error
+    and writes no terminal record (the run stays `RUNNING` and resumable, with
+    its lease renewed across the sweep). See ADR 0015.
 13. **The store is closed once.** `Store.Close` rejects new work with
     `STORE_CLOSED`, drains in-flight operations, then closes the root. No
     operation retires admission twice.

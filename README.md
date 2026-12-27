@@ -19,11 +19,9 @@ The goal is to catch common database migration skew *before* rollout by combinin
 
 ## Current status
 
-This repository contains the full engineering plan in [`PLAN.md`](./PLAN.md), repository guardrails in [`AGENTS.md`](./AGENTS.md), and the first product vertical slice: a read-only Tier 0 diff gate.
+This repository contains the full engineering plan in [`PLAN.md`](./PLAN.md), guardrails in [`AGENTS.md`](./AGENTS.md), and a technical reference in [`ARCHITECTURE.md`](./ARCHITECTURE.md). The audit-remediation stack (#64-#71) and follow-ups #80/#81 (run-lock reclaim serialization; state-root containment) and #82/#83 (`.repomixignore` pack exclusions; per-store reclaim test hook) are merged.
 
-Phase 0 added public-repository hygiene: exact CI commands, pinned tooling, secret scanning, governance files, and an Apache-2.0 license.
-
-`internal/version` remains a minimal baseline package only. It is not product functionality.
+M1's durable run-state foundation is in place: the pure contract layer (`internal/domain`, `internal/redact`) and the durable store primitives (`internal/runstore`) — lifecycle/leases, the event and resource ledgers, per-run locking, and a resource-aware shutdown that refuses to terminalize while any resource is unverified (ADR 0015). `internal/version` remains a minimal baseline package, not product functionality. M6a (ADR 0014, raw-SQL migration engine) is paused pending prioritization.
 
 ## Tier 0 diff gate (M0A)
 
